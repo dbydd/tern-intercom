@@ -11,7 +11,7 @@ import {
 } from "./paths.ts";
 import { IntercomService, type SpawnAgentInput, type AgentAction } from "./service.ts";
 import { importImage } from "./attachments.ts";
-import type { RpcReply, ServerInfo, WindowEventPayload, WindowSyncPayload } from "./types.ts";
+import { isSessionId, type RpcReply, type ServerInfo, type WindowEventPayload, type WindowSyncPayload } from "./types.ts";
 
 export interface CompanionServerOptions {
 	dataDir: string;
@@ -48,11 +48,24 @@ async function readJsonBody<T = Record<string, unknown>>(req: Request): Promise<
 	return JSON.parse(text) as T;
 }
 
-function parsePaneHeader(req: Request): number | null {
-	const raw = req.headers.get("x-tern-pane")?.trim();
-	if (!raw) return null;
-	const n = Number(raw);
-	return Number.isFinite(n) && n > 0 ? n : null;
+function numericHeader(req: Request, key: string): number | undefined {
+	const raw = req.headers.get(key);
+	if (raw === null) return undefined;
+	const id = Number(raw);
+	if (!/^\d+$/.test(raw) || !isSessionId(id) || (id === 0 && key !== "x-tern-session")) throw new Error("Invalid " + key);
+	return id;
+}
+
+function requestSession(service: IntercomService, req: Request, pane?: number) {
+	const block = numericHeader(req, "x-intercom-block");
+	const session = numericHeader(req, "x-tern-session");
+	if (block !== undefined) {
+		const owner = service.bridge.sessionForPane(block);
+		if (owner === undefined || (session !== undefined && session !== owner)) throw new Error("Block session is not bound");
+		return service.resolveSession(pane, owner);
+	}
+	if (pane === undefined && session === undefined && service.bridge.hasNamedSessions()) throw new Error("Missing Tern session or caller pane");
+	return service.resolveSession(pane, session);
 }
 
 function isAuthorized(req: Request, token: string): boolean {
@@ -73,7 +86,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 
 	let lastTouchAt = Date.now();
 	let stopped = false;
-	const mcpSessions = new Map<string, { pane: number | null; createdAt: number }>();
+	const mcpSessions = new Map<string, { pane: number | null }>();
 
 	const server = Bun.serve({
 		hostname: host,
@@ -99,14 +112,16 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 			try {
 				// ---- Window Bridge ----
 				if (method === "GET" && (path === "/bridge/stream" || path === "/api/hub/stream")) {
-					const snapshot = service.getHubSnapshot();
+
 					let stream: ReadableStream<Uint8Array>;
 					if (path === "/api/hub/stream") {
-						stream = bridge.createHubStream(snapshot);
+						const block = numericHeader(req, "x-intercom-block");
+						const id = block !== undefined ? bridge.sessionForPane(block) : requestSession(service, req, numericHeader(req, "x-tern-pane"));
+						stream = bridge.createHubStream(id === undefined ? undefined : service.getHubSnapshot(id), block);
 					} else {
 						const windowId = url.searchParams.get("window_id")?.trim() || "default";
 						const connId = url.searchParams.get("conn_id")?.trim() || `${windowId}-${Date.now()}-${randomBytes(2).toString("hex")}`;
-						stream = bridge.createSseStream(windowId, connId, snapshot);
+						stream = bridge.createSseStream(windowId, connId);
 					}
 					return new Response(stream, {
 						status: 200,
@@ -136,14 +151,20 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					return json({ ok: true, matched });
 				}
 
+				const headerPane = numericHeader(req, "x-tern-pane");
+				// The host supervisor probes status without a pane; it must not see any room data.
+				const probe = path === "/api/status" && headerPane === undefined && !req.headers.has("x-tern-session");
+				if (probe) return json({ ok: true, version: PROTOCOL_VERSION, pid: process.pid });
+				const sessionId = path === "/mcp" || path === "/api/shutdown" ? null : requestSession(service, req, headerPane);
+
 				// ---- Status & Lifecycle ----
 				if (method === "GET" && path === "/api/status") {
-					const hub = service.getHubSnapshot();
+					const hub = service.getHubSnapshot(sessionId);
 					return json({
 						ok: true,
 						version: PROTOCOL_VERSION,
 						pid: process.pid,
-						windows: bridge.listConnections(),
+						windows: bridge.listConnections(sessionId),
 						counts: hub.counts,
 						settings: hub.settings,
 					});
@@ -155,14 +176,14 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 				}
 
 				if (method === "GET" && path === "/api/hub") {
-					return json(service.getHubSnapshot());
+					return json(service.getHubSnapshot(sessionId));
 				}
 
 				// ---- Agents ----
 				if (method === "GET" && path === "/api/agents") {
 					const refresh = url.searchParams.get("refresh") === "1";
 					const includeExited = url.searchParams.get("all") === "1";
-					const agents = await service.listAgents({ refresh, aliveOnly: !includeExited });
+					const agents = await service.listAgents({ refresh, aliveOnly: !includeExited }, sessionId);
 					return json({ agents });
 				}
 
@@ -176,13 +197,13 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						muted?: boolean;
 						cwd?: string | null;
 					}>(req);
-					const agent = service.registerAgent(body);
+					const agent = service.registerAgent(body, sessionId);
 					return json({ ok: true, agent });
 				}
 
 				if (method === "POST" && path === "/api/agents/spawn") {
 					const body = await readJsonBody<SpawnAgentInput>(req);
-					const spawned = await service.spawnAgent({ ...body, caller_pane: parsePaneHeader(req) });
+					const spawned = await service.spawnAgent({ ...body, caller_pane: headerPane }, sessionId);
 					return json({ ok: true, ...spawned });
 				}
 
@@ -193,7 +214,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						lines?: number;
 						max_chars?: number;
 					}>(req);
-					const res = await service.readAgent(body);
+					const res = await service.readAgent(body, sessionId);
 					return json({ ok: true, ...res });
 				}
 
@@ -202,7 +223,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						target: number | string;
 						action: AgentAction;
 					}>(req);
-					const res = await service.controlAgent(body);
+					const res = await service.controlAgent(body, sessionId);
 					return json(res);
 				}
 
@@ -212,19 +233,21 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					if (body.path !== undefined && (typeof body.path !== "string" || !body.path.trim())) {
 						throw new Error("Expected an image path");
 					}
-					return json(await importImage(dataDir, body.path));
+					const image = await importImage(dataDir, body.path);
+					db.recordAttachment(image.id, sessionId);
+					return json(image);
+				}
+
+				if (method === "POST" && path === "/api/history/clear") {
+					const body = await readJsonBody(req);
+					if (body.confirm !== true || sessionId === null) throw new Error("Confirm a specific Tern session before clearing history");
+					return json({ ok: true, ...service.clearHistory(sessionId) });
 				}
 
 				if (method === "POST" && path === "/api/messages/send") {
 					const body = await readJsonBody<Record<string, unknown>>(req);
-					const headerPane = parsePaneHeader(req);
 					const res = await service.sendMessage({
-						from_pane:
-							typeof body.from_pane === "number"
-								? body.from_pane
-								: body.from_pane === null
-									? null
-									: headerPane,
+						from_pane: headerPane ?? (typeof body.from_pane === "number" ? body.from_pane : null),
 						from_label: typeof body.from_label === "string" ? body.from_label : undefined,
 						to: body.to as number | string,
 						targets: body.targets as (number | string)[] | undefined,
@@ -235,26 +258,26 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						thread_id: typeof body.thread_id === "string" ? body.thread_id : undefined,
 						in_reply_to: typeof body.in_reply_to === "string" ? body.in_reply_to : undefined,
 						human: body.human === true,
-					});
+					}, sessionId);
 					return json({ ok: true, ...res });
 				}
 
 				if (method === "GET" && path === "/api/messages/inbox") {
 					const paneStr = url.searchParams.get("pane");
-					const pane = paneStr && /^\d+$/.test(paneStr) ? Number(paneStr) : parsePaneHeader(req) ?? undefined;
+					const pane = paneStr && /^\d+$/.test(paneStr) ? Number(paneStr) : headerPane ?? undefined;
 					const items = service.getInbox({
 						pane,
 						alias: url.searchParams.get("alias") ?? undefined,
 						thread_id: url.searchParams.get("thread_id") ?? undefined,
 						unread_only: url.searchParams.get("unread_only") !== "0",
 						limit: url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined,
-					});
+					}, sessionId);
 					return json({ ok: true, count: items.length, messages: items });
 				}
 
 				if (method === "POST" && path === "/api/messages/ack") {
 					const body = await readJsonBody<{ pane?: number; message_ids: string[] }>(req);
-					const res = service.ackMessages(body.message_ids ?? [], body.pane ?? parsePaneHeader(req) ?? undefined);
+					const res = service.ackMessages(body.message_ids ?? [], body.pane ?? headerPane, sessionId);
 					return json({ ok: true, ...res });
 				}
 
@@ -267,16 +290,16 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					}>(req);
 					const item = await service.waitReply({
 						thread_id: body.thread_id,
-						pane: body.pane ?? parsePaneHeader(req) ?? undefined,
+						pane: body.pane ?? headerPane ?? undefined,
 						after_message_id: body.after_message_id,
 						timeout_ms: body.timeout_ms,
-					});
+					}, sessionId);
 					return json({ ok: true, received: item !== null, message: item });
 				}
 
 				if (method === "POST" && path === "/api/messages/flush") {
 					const body = await readJsonBody<{ pane?: number }>(req);
-					const res = await service.flushQueued(body.pane);
+					const res = await service.flushQueued(body.pane, sessionId);
 					return json({ ok: true, ...res });
 				}
 
@@ -288,13 +311,13 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						default_board_path?: string | null;
 						reset_thread_id?: string;
 					}>(req);
-					const settings = service.updateSettings(body);
+					const settings = service.updateSettings(body, sessionId);
 					return json({ ok: true, settings });
 				}
 
 				// ---- Board ----
 				if (method === "GET" && path === "/api/board/list") {
-					return json({ ok: true, ...(await service.listBoards()) });
+					return json({ ok: true, ...(await service.listBoards(sessionId)) });
 				}
 
 				if (method === "POST" && path === "/api/board/open") {
@@ -303,12 +326,12 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						how?: "default" | "beside" | "below" | "tab" | "pip" | "preview";
 						set_default?: boolean;
 					}>(req);
-					return json({ ok: true, ...(await service.openBoard(body)) });
+					return json({ ok: true, ...(await service.openBoard(body, sessionId)) });
 				}
 
 				if (method === "POST" && path === "/api/board/read") {
 					const body = await readJsonBody<{ board?: string | number; rows?: number; from?: number; max_chars?: number }>(req);
-					const snap = await service.readBoard({ ...body, caller_pane: parsePaneHeader(req) });
+					const snap = await service.readBoard({ ...body, caller_pane: headerPane }, sessionId);
 					return json({ ok: true, snapshot: snap });
 				}
 
@@ -316,7 +339,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					const body = await readJsonBody<Record<string, unknown>>(req);
 					const res = await service.addBoardCard({
 						board: body.board as string | number | undefined,
-						caller_pane: parsePaneHeader(req),
+						caller_pane: headerPane,
 						lane: String(body.lane ?? ""),
 						text: String(body.text ?? ""),
 						tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
@@ -324,7 +347,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						subtasks: Array.isArray(body.subtasks) ? (body.subtasks as string[]) : undefined,
 						notify: body.notify === true,
 						from_label: typeof body.from_label === "string" ? body.from_label : undefined,
-					});
+					}, sessionId);
 					return json({ ok: true, ...res });
 				}
 
@@ -332,7 +355,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					const body = await readJsonBody<Record<string, unknown>>(req);
 					const res = await service.updateBoardCard({
 						board: body.board as string | number | undefined,
-						caller_pane: parsePaneHeader(req),
+						caller_pane: headerPane,
 						op: body.op as "move" | "check" | "edit" | "remove",
 						card_id: typeof body.card_id === "string" ? body.card_id : undefined,
 						card_match: typeof body.card_match === "string" ? body.card_match : undefined,
@@ -344,7 +367,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						due: typeof body.due === "string" || body.due === false ? body.due : undefined,
 						notify: body.notify === true,
 						from_label: typeof body.from_label === "string" ? body.from_label : undefined,
-					});
+					}, sessionId);
 					return json(res);
 				}
 
@@ -352,14 +375,14 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					const body = await readJsonBody<Record<string, unknown>>(req);
 					const res = await service.claimBoardCard({
 						board: body.board as string | number | undefined,
-						caller_pane: typeof body.from_pane === "number" ? body.from_pane : parsePaneHeader(req),
+						caller_pane: headerPane,
 						card_id: typeof body.card_id === "string" ? body.card_id : undefined,
 						card_match: typeof body.card_match === "string" ? body.card_match : undefined,
 						owner: typeof body.owner === "string" ? body.owner : undefined,
 						lane: typeof body.lane === "string" ? body.lane : undefined,
 						notify_to: typeof body.notify_to === "string" ? body.notify_to : undefined,
 						from_label: typeof body.from_label === "string" ? body.from_label : undefined,
-					});
+					}, sessionId);
 					return json(res);
 				}
 
@@ -367,12 +390,12 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					const body = await readJsonBody<Record<string, unknown>>(req);
 					const res = await service.manageBoardLane({
 						board: body.board as string | number | undefined,
-						caller_pane: parsePaneHeader(req),
+						caller_pane: headerPane,
 						op: body.op as "add" | "rename" | "remove",
 						title: typeof body.title === "string" ? body.title : undefined,
 						lane: typeof body.lane === "string" ? body.lane : undefined,
 						position: typeof body.position === "number" ? body.position : undefined,
-					});
+					}, sessionId);
 					return json({ ok: true, ...res });
 				}
 
@@ -386,13 +409,13 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						focus: typeof body.focus === "boolean" ? body.focus : undefined,
 						query: body.query as Record<string, unknown> | undefined,
 						edits: body.edits as Array<Record<string, unknown>> | undefined,
-					});
+					}, sessionId);
 					return json({ ok: true, ...res });
 				}
 
 				if (method === "POST" && path === "/api/hub/open") {
 					const body = await readJsonBody<{ how?: string; focus?: boolean }>(req);
-					const res = await service.openDashboard(body);
+					const res = await service.openDashboard(body, sessionId);
 					return json({ ok: true, ...res });
 				}
 
@@ -409,24 +432,27 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					if (method === "POST") {
 						const payload = await readJsonBody<JsonRpcRequest | JsonRpcRequest[]>(req);
 						let sid = req.headers.get("mcp-session-id") ?? undefined;
-						const headerPane = parsePaneHeader(req);
-
+						const existing = sid ? mcpSessions.get(sid) : undefined;
+						if (sid && !existing) return json({ error: "Unknown MCP session" }, 404);
+						if (existing?.pane != null && headerPane !== undefined && existing.pane !== headerPane) {
+							return json({ error: "MCP caller pane mismatch" }, 403);
+						}
+						const ctx = existing ?? { pane: null };
+						ctx.pane ??= headerPane ?? null;
+						if (!sid && (Array.isArray(payload) ? payload.some(item => item.method === "initialize") : payload.method === "initialize")) {
+							sid = "mcp_" + randomBytes(16).toString("hex");
+							mcpSessions.set(sid, ctx);
+						}
 						if (Array.isArray(payload)) {
 							const responses = [];
 							for (const item of payload) {
-								const resp = await handleMcpJsonRpc(service, item, { pane: headerPane });
+								const resp = await handleMcpJsonRpc(service, item, ctx);
 								if (resp) responses.push(resp);
 							}
-							if (responses.length === 0) return new Response(null, { status: 202 });
+							if (!responses.length) return new Response(null, { status: 202 });
 							return json(responses, 200, sid ? { "mcp-session-id": sid } : {});
 						}
-
-						if (payload.method === "initialize" && !sid) {
-							sid = `mcp_${randomBytes(8).toString("hex")}`;
-							mcpSessions.set(sid, { pane: headerPane, createdAt: Date.now() });
-						}
-						const sessionPane = headerPane ?? (sid ? mcpSessions.get(sid)?.pane ?? null : null);
-						const resp = await handleMcpJsonRpc(service, payload, { pane: sessionPane });
+						const resp = await handleMcpJsonRpc(service, payload, ctx);
 						if (!resp) return new Response(null, { status: 202 });
 						return json(resp, 200, sid ? { "mcp-session-id": sid } : {});
 					}

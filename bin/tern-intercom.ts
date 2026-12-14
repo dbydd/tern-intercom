@@ -75,6 +75,7 @@ Commands:
   send <target|@all> <message...> [--kind K] [--delivery D] [--thread T] [--human]
   inbox [--pane N] [--all]                         Show inbox messages
   ack <msg_id...>                                  Acknowledge messages
+  history clear --yes                              Delete this Tern session's chat and pending messages
   spawn <cwd> <prompt...> [--agent omp|agy|...] [--alias A] [--how split|tab] [--parent <alias|id|none>] [--visible|--parked]
   park <alias|id> | unpark <alias|id>              Move an agent into or out of the parked deck
   flush [--pane N]                                 Flush queued deliveries to idle panes
@@ -175,6 +176,13 @@ async function main(): Promise<void> {
 			if (typeof flags.pane === "string") params.set("pane", flags.pane);
 			if (flags.all === true) params.set("unread_only", "0");
 			console.log(JSON.stringify(await apiCall("GET", `/api/messages/inbox?${params}`), null, 2));
+			break;
+		}
+		case "history": {
+			if (positionals.length !== 2 || positionals[1] !== "clear" || flags.yes !== true) {
+				throw new Error("Usage: history clear --yes (deletes this session's messages, queued deliveries and history image copies)");
+			}
+			console.log(JSON.stringify(await apiCall("POST", "/api/history/clear", { confirm: true }), null, 2));
 			break;
 		}
 		case "ack": {

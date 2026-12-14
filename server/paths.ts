@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ServerInfo } from "./types.ts";
 
 export const PLUGIN_ID = "tern-intercom";
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export function resolveDataDir(env: Record<string, string | undefined> = process.env): string {
 	const override = env.TERN_INTERCOM_DATA?.trim();

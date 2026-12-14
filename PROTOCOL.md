@@ -1,4 +1,4 @@
-# tern-intercom Protocol Specification (v1)
+# tern-intercom Protocol Specification (v2)
 
 Single Source of Truth contract between:
 - **Track A (Bun Companion + MCP + CLI)**: `package.json`, `tsconfig.json`, `server/**`, `bin/**`, `tests/server/**`
@@ -18,7 +18,7 @@ Single Source of Truth contract between:
   - `server.json` (mode `0600`, written atomically via temp file + rename):
     ```json
     {
-      "version": 1,
+      "version": 2,
       "pid": 12345,
       "host": "127.0.0.1",
       "port": 49152,
@@ -82,6 +82,9 @@ Sent immediately upon SSE connect, after `pane_created`/`pane_closed`, and every
 {
   "window_id": "default",
   "conn_id": "default-1797226-4812",
+  "session_id": 4,
+  "session_ids": [4, 5],
+  "pane_sessions": [{ "pane": 56938381443084, "session": 4 }],
   "focused_pane": 56938381443084,
   "last_active_at": 1797226000000,
   "hub_pane": null,
@@ -132,7 +135,10 @@ POST /bridge/event
 }
 ```
 
+Events include the current window `session_id` and, when known, the affected pane’s `payload.session`.
+
 Supported event `type` values:
+- `"session_ended"`: `{ session }` retires the roster and transient work, not persistent history.
 - `"agent_state"`: `{ pane, old, new, last_message?, delivery_error?, cwd?, title?, command?, model? }`
 - `"agent_finished"`: `{ pane, result: "done"|"failed"|"exited"|"closed", last_message? }`
 - `"pane_created"`: `{ pane }`
@@ -157,8 +163,8 @@ Failure:
 
 ### 2.5 Multi-Window Routing Rules (Companion)
 
-1. **Pane-targeted RPCs** (`agents.ask`, `agents.read`, `agents.interrupt`, `agents.stop`, `layout.focus`, `whiteboard.read`/`edit` with `pane`): routed ONLY to the connected window that reported owning that `pane` (fallback: most recently active window).
-2. **Global / Creation RPCs** (`agents.start`, `agents.list`, `board.*`, `whiteboard.open`, `hub.open`, `ui.toast`): routed ONLY to the single connected window with the highest `last_active_at` (tie-break: `window_id == "default"`). Never broadcast creation RPCs.
+1. Route scoped RPCs to a window displaying the requested session, preferring the caller or target pane. Only use recency to break ties. Agent operations can target an attached background session; never use a window with an unrelated session as a fallback.
+2. `agents.start` carries the originating `session_id` independently of `parent` and placement. Verify the actual session before launch, temporarily switching and restoring the previous session when necessary. Bind the new pane immediately so a tabless parked sync preserves its owner. Refuse a foreign parent or unavailable session before starting an agent.
 3. **50ms Budget Rule**: every async Tern API (`cx.board:*`, `cx.whiteboard:open`, `cx.agents:wait`) MUST be executed asynchronously via `:next(function(res, err, fresh_cx) ... end)` and post `POST /bridge/reply` inside the callback.
 
 ### 2.6 Window RPC Method Table
@@ -200,7 +206,7 @@ Failure:
   - `pane INTEGER PRIMARY KEY`
   - `parent_pane INTEGER REFERENCES agents(pane)` (nullable; stable across layout sync and alias changes)
   - `parked INTEGER NOT NULL DEFAULT 0` (reported by Tern; parked agents have no tab)
-  - `alias TEXT UNIQUE` (nullable; human-readable name e.g. `omp-left`, `agy-right`, `reviewer`)
+  - `alias TEXT` (case-insensitive unique per session) (nullable; human-readable name e.g. `omp-left`, `agy-right`, `reviewer`)
   - `role TEXT` (nullable; e.g. `backend`, `luau-plugin`)
   - `tags_json TEXT NOT NULL DEFAULT '[]'`
   - `title TEXT`, `cwd TEXT`, `command TEXT`, `program TEXT`, `model TEXT`
@@ -211,6 +217,7 @@ Failure:
   - `alive INTEGER NOT NULL DEFAULT 1`
   - `updated_at INTEGER NOT NULL`
 - `threads`:
+  - `session_id INTEGER`: immutable room ownership inherited by messages and deliveries. Null is isolated legacy storage, never a wildcard.
   - `id TEXT PRIMARY KEY` (e.g. `thr_<shortid>`)
   - `subject TEXT`
   - `auto_hops INTEGER NOT NULL DEFAULT 0`
@@ -236,7 +243,8 @@ Failure:
   - `attempts INTEGER NOT NULL DEFAULT 0`
   - `last_error TEXT`
   - `pushed_at INTEGER`, `acked_at INTEGER`, `created_at INTEGER NOT NULL`
-- `settings`:
+- `attachments`: managed image ID and owning session. History cleanup derives file names only from validated IDs and preserves copies referenced by remaining messages.
+- `settings` (keys prefixed by `session/<id>/` for named sessions, including `history_revision`):
   - `key TEXT PRIMARY KEY`, `value_json TEXT NOT NULL`
   - Keys: `auto_push_paused` (`boolean`, default `false`), `max_auto_hops` (`number`, default `8`), `default_board_path` (`string|null`).
 
@@ -266,7 +274,7 @@ Failure:
 
 ### 3.3 `HubSnapshot` Shape (pushed over SSE `event: hub` & returned by `GET /api/hub`)
 
-`host.luau` subscribes once to `GET /api/hub/stream` for all mounted blocks. The authenticated stream sends `: connected`, the current `hub` event, debounced updates and a `: ping` comment every 15 seconds. Subscribers receive snapshots only and never count as RPC windows. On reconnect the first event replaces the old snapshot.
+`host.luau` subscribes to `GET /api/hub/stream` per mounted block with `X-Intercom-Block: <pane>`. The companion binds it from window `pane_sessions`, sends no room data before binding, and sends `unbound` on loss of ownership. Window streams receive snapshots for their current session after sync. Each snapshot includes `session_id` and `history_revision`. The authenticated stream sends `: connected`, the current `hub` event, debounced updates and a `: ping` comment every 15 seconds. Subscribers receive snapshots only and never count as RPC windows. On reconnect the first event replaces the old snapshot.
 
 The latest 30 messages are ordered newest first with insertion order breaking timestamp ties. Each message carries at most 4,096 Unicode characters followed by an ellipsis if shortened. The inbox retains full bodies. Chat reverses this order for display and routes replies by `from_pane`, preserving `thread_id` and using the selected message ID as `in_reply_to`. A null sender pane has no reply target.
 
@@ -312,6 +320,7 @@ The latest 30 messages are ordered newest first with insertion order breaking ti
       "thread_id": "thr_xy90",
       "in_reply_to": null,
       "from_pane": 56938381443084,
+      "from_alive": true,
       "from_label": "omp-left",
       "to_target": "agy-right",
       "kind": "request",
@@ -338,7 +347,7 @@ The latest 30 messages are ordered newest first with insertion order breaking ti
 
 ## 4. Companion HTTP API (for CLI, Window Hub Actions, Carly Exports)
 
-All endpoints except `/healthz` require `X-Intercom-Token`.
+All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent requests use `X-Tern-Pane`; windows use `X-Tern-Session`; host actions use `X-Intercom-Block`. A conflicting pane and session are rejected. The shared local token authenticates the plugin; room routing does not sandbox arbitrary local processes with token or database access.
 
 | Endpoint | Method | Purpose |
 |---|---|---|
@@ -357,6 +366,7 @@ All endpoints except `/healthz` require `X-Intercom-Token`.
 | `/api/messages/inbox` | `GET` | Query `?pane=&alias=&thread_id=&unread_only=&limit=` |
 | `/api/messages/ack` | `POST` | `{ pane?: number, message_ids: string[] }` |
 | `/api/messages/wait` | `POST` | `{ pane?: number, thread_id: string, after_message_id?: string, timeout_ms?: number }` |
+| `/api/history/clear` | `POST` | `{ confirm: true }` for the caller’s named session only; deletes threads, messages and deliveries, cancels waiters and pending pushes, increments `history_revision`, reclaims unreferenced managed history files. Returns counts and `attachment_errors`. |
 | `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt queued deliveries for idle pane(s) |
 | `/api/settings` | `POST` | `{ auto_push_paused?, max_auto_hops?, default_board_path?, reset_thread_id? }` |
 | `/api/board/list` | `GET` | List open/discovered Tern boards |
@@ -378,10 +388,10 @@ Transport:
 1. **Default stdio shim**: `bun <repo>/bin/tern-intercom.ts mcp` (configured in Tern `settings.json` → `agents.mcp`, and in `~/.omp/agent/mcp.json`). Automatically reads `process.env.TERN_PANE` as caller identity (with `intercom_register` override).
 2. **Streamable HTTP**: `http://127.0.0.1:<port>/mcp` (reads optional `X-Tern-Pane` header).
 
-18 Tools:
+19 Tools:
 1. `intercom_whoami` — returns caller's detected `pane`, `alias`, `role`, `state`, `cwd`, `unread_count`.
 2. `intercom_register` — set caller's `alias`, `role`, `tags`, `parent` (exact alias, pane id or null for root), or explicit `pane` if env was stripped.
-3. `intercom_list_agents` — lists all live Tern agents (`omp` + ACP) with pane, alias, role, program/command, model, cwd, state, muted, `parent_pane`, `parked`.
+3. `intercom_list_agents` — lists live agents in the caller’s Tern session (`omp` + ACP) with pane, alias, role, program/command, model, cwd, state, muted, `parent_pane`, `parked`.
 4. `intercom_read_agent` — reads target agent's recent conversation (`omp` structured transcript or ACP `last_message` + screen surface text).
 5. `intercom_spawn_agent` — launches a new Tern managed agent (`omp`, `agy`, `claude`, `codex`, `copilot`, or custom command) via `cx.agents:start`, pre-assigns optional `alias`/`role`, returns `{ pane, alias, command, parent_pane, parked, park_error? }`. Omitting `parent` inherits the live `X-Tern-Pane` caller; `null` selects a root. `parked` defaults to true for children and false for roots.
 6. `intercom_control_agent` — `focus`, `park`, `unpark`, `interrupt`, `stop`, `mute`, or `unmute` a target agent.
@@ -397,6 +407,7 @@ Transport:
 16. `intercom_board_lane` — `add`, `rename`, or `remove` a lane on the shared Board.
 17. `intercom_whiteboard` — `open`, `read`, or `edit` Tern's native drawing Canvas block (`cx.whiteboard`).
 18. `intercom_dashboard_open` — opens or focuses Chat on demand, or the Control Room with `how="tab"`.
+19. `intercom_history` — read-only shared room history, not delivery rows. All messages in the caller’s session are visible, including directed messages and `@note`. Optional `thread_id`, `limit` (1–200, default 50), `before_message_id` (exclusive). Returns `{ session_id, messages, next_before_message_id }` newest first, with full bodies and attachments. Null cursor means end. `from_alive` is the original sender pane’s current liveness in this room, or null without a pane. Does not acknowledge or wake recipients.
 
 ---
 

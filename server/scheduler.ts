@@ -1,17 +1,15 @@
 import type { IntercomDb } from "./db.ts";
 import type { WindowBridge } from "./bridge.ts";
-import type { AgentState, DeliveryMode, DeliveryPreference, InboxItem, MessageKind } from "./types.ts";
+import type { AgentState, DeliveryMode, DeliveryPreference, InboxItem, MessageKind, SessionId } from "./types.ts";
 
 interface InFlightBatch {
-	pane: number;
+	sessionId: SessionId;
 	deliveryIds: number[];
-	messageIds: string[];
-	startedAt: number;
 	timer: Timer;
 }
 
 interface ReplyWaiter {
-	id: string;
+	sessionId: SessionId;
 	threadId: string;
 	pane?: number;
 	afterMessageId?: string;
@@ -58,20 +56,28 @@ export class DeliveryScheduler {
 	}
 
 	destroy(): void {
-		for (const batch of this.inFlight.values()) {
-			clearTimeout(batch.timer);
-		}
-		this.inFlight.clear();
-		for (const w of this.waiters.values()) {
-			clearTimeout(w.timer);
-			w.resolve(null);
-		}
-		this.waiters.clear();
+		this.cancel();
 	}
 
-	hasActiveWaiter(threadId: string, pane: number): boolean {
+	cancel(scope: { sessionId?: SessionId; pane?: number } = {}): void {
+		for (const [pane, batch] of this.inFlight) {
+			if (scope.sessionId !== undefined && batch.sessionId !== scope.sessionId) continue;
+			if (scope.pane !== undefined && pane !== scope.pane) continue;
+			clearTimeout(batch.timer);
+			this.inFlight.delete(pane);
+		}
+		for (const [id, waiter] of this.waiters) {
+			if (scope.sessionId !== undefined && waiter.sessionId !== scope.sessionId) continue;
+			if (scope.pane !== undefined && waiter.pane !== scope.pane) continue;
+			clearTimeout(waiter.timer);
+			this.waiters.delete(id);
+			waiter.resolve(null);
+		}
+	}
+
+	hasActiveWaiter(threadId: string, pane: number, sessionId: SessionId): boolean {
 		for (const w of this.waiters.values()) {
-			if (w.threadId === threadId && (w.pane === undefined || w.pane === pane)) {
+			if (w.sessionId === sessionId && w.threadId === threadId && (w.pane === undefined || w.pane === pane)) {
 				return true;
 			}
 		}
@@ -79,6 +85,7 @@ export class DeliveryScheduler {
 	}
 
 	waitForReply(opts: {
+		sessionId: SessionId;
 		thread_id: string;
 		pane?: number;
 		after_message_id?: string;
@@ -86,6 +93,7 @@ export class DeliveryScheduler {
 	}): Promise<InboxItem | null> {
 		// Check if a reply already arrived in SQLite.
 		const existing = this.db.findNewReplyInThread(opts.thread_id, {
+			sessionId: opts.sessionId,
 			pane: opts.pane,
 			afterMessageId: opts.after_message_id,
 		});
@@ -101,7 +109,7 @@ export class DeliveryScheduler {
 			resolve(null);
 		}, timeoutMs);
 		this.waiters.set(id, {
-			id,
+			sessionId: opts.sessionId,
 			threadId: opts.thread_id,
 			pane: opts.pane,
 			afterMessageId: opts.after_message_id,
@@ -111,10 +119,10 @@ export class DeliveryScheduler {
 		return promise;
 	}
 
-	resolveWaiters(item: InboxItem): number {
+	resolveWaiters(item: InboxItem, sessionId: SessionId): number {
 		let resolved = 0;
 		for (const [id, w] of this.waiters) {
-			if (w.threadId !== item.thread_id) continue;
+			if (w.sessionId !== sessionId || w.threadId !== item.thread_id) continue;
 			if (w.pane !== undefined && w.pane !== item.target_pane) continue;
 			if (w.afterMessageId && w.afterMessageId === item.message_id) continue;
 			clearTimeout(w.timer);
@@ -128,7 +136,7 @@ export class DeliveryScheduler {
 	resolveDeliveryMode(
 		kind: MessageKind,
 		preference: DeliveryPreference,
-		opts: { threadId: string; targetPane: number },
+		opts: { threadId: string; targetPane: number; sessionId: SessionId },
 	): { mode: DeliveryMode; skipPushBecauseWaiter: boolean } {
 		if (preference === "inbox_only") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
@@ -143,7 +151,7 @@ export class DeliveryScheduler {
 		if (kind === "fyi" || kind === "board_event") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
 		}
-		if (kind === "reply" && this.hasActiveWaiter(opts.threadId, opts.targetPane)) {
+		if (kind === "reply" && this.hasActiveWaiter(opts.threadId, opts.targetPane, opts.sessionId)) {
 			return { mode: "inbox_only", skipPushBecauseWaiter: true };
 		}
 		return { mode: "push_when_idle", skipPushBecauseWaiter: false };
@@ -174,26 +182,28 @@ export class DeliveryScheduler {
 		}
 	}
 
-	async flushAllIdle(opts: { force?: boolean } = {}): Promise<number> {
-		const agents = this.db.listAgents({ aliveOnly: true });
+	async flushAllIdle(sessionId: SessionId, opts: { force?: boolean } = {}): Promise<number> {
+		const agents = this.db.listAgents({ aliveOnly: true, sessionId });
 		let pushedCount = 0;
 		for (const agent of agents) {
 			if (agent.state === "idle") {
-				const count = await this.flushPane(agent.pane, opts);
+				const count = await this.flushPane(agent.pane, { ...opts, sessionId });
 				pushedCount += count;
 			}
 		}
 		return pushedCount;
 	}
 
-	async flushPane(pane: number, opts: { force?: boolean; allowBusyPushNow?: boolean } = {}): Promise<number> {
+	async flushPane(pane: number, opts: { sessionId?: SessionId; force?: boolean; allowBusyPushNow?: boolean } = {}): Promise<number> {
 		const agent = this.db.getAgent(pane);
 		if (!agent || !agent.alive || agent.state === "exited") return 0;
+		const sessionId = agent.session_id;
+		if (opts.sessionId !== undefined && opts.sessionId !== sessionId) return 0;
 
 		// NEVER clobber a human approval / question prompt.
 		if (agent.state === "waiting_input") return 0;
 
-		const settings = this.db.getSettings();
+		const settings = this.db.getSettings(sessionId);
 		if (!opts.force && (settings.auto_push_paused || agent.muted)) {
 			return 0;
 		}
@@ -216,7 +226,6 @@ export class DeliveryScheduler {
 		if (eligible.length === 0) return 0;
 
 		const deliveryIds = eligible.map((e) => e.delivery_id);
-		const messageIds = eligible.map((e) => e.message_id);
 		const digest = formatInboxDigest(pane, eligible);
 
 		const now = Date.now();
@@ -232,19 +241,15 @@ export class DeliveryScheduler {
 			}
 		}, this.inFlightTtlMs);
 
-		this.inFlight.set(pane, {
-			pane,
-			deliveryIds,
-			messageIds,
-			startedAt: now,
-			timer,
-		});
+		const batch = { sessionId, deliveryIds, timer };
+		this.inFlight.set(pane, batch);
 		this.onChange();
 
 		try {
-			await this.bridge.callRpc("agents.ask", { pane, text: digest }, { pane, timeoutMs: 10_000 });
+			await this.bridge.callRpc("agents.ask", { pane, text: digest }, { pane, sessionId, timeoutMs: 10_000 });
 			return eligible.length;
 		} catch (err) {
+			if (this.inFlight.get(pane) !== batch) return 0;
 			clearTimeout(timer);
 			this.inFlight.delete(pane);
 			const message = err instanceof Error ? err.message : String(err);

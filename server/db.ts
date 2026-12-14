@@ -9,11 +9,13 @@ import type {
 	DeliveryRecord,
 	DeliveryStatus,
 	HubBoardSummary,
+	HubMessageSummary,
 	HubSnapshot,
 	InboxItem,
 	IntercomSettings,
 	MessageKind,
 	MessageRecord,
+	SessionId,
 	ThreadRecord,
 } from "./types.ts";
 
@@ -23,14 +25,14 @@ export function makeId(prefix: string): string {
 
 export class IntercomDb {
 	readonly sqlite: Database;
-	private cachedBoard: HubBoardSummary | null = null;
+	private readonly cachedBoards = new Map<SessionId, HubBoardSummary>();
 
 	constructor(filename: string) {
 		this.sqlite = new Database(filename, { create: true });
 		this.sqlite.exec("PRAGMA journal_mode = WAL;");
 		this.sqlite.exec("PRAGMA busy_timeout = 5000;");
 		this.sqlite.exec("PRAGMA foreign_keys = ON;");
-		this.initSchema();
+		this.sqlite.transaction(() => this.initSchema())();
 	}
 
 	close(): void {
@@ -38,10 +40,19 @@ export class IntercomDb {
 	}
 
 	private initSchema(): void {
+		const threadColumns = this.sqlite.query<{ name: string }, []>("PRAGMA table_info(threads)").all();
+		const upgrade = threadColumns.length > 0 && !threadColumns.some(c => c.name === "session_id");
+		if (upgrade) {
+			// SQLite cannot remove the old global UNIQUE(alias) constraint in place.
+			this.sqlite.exec(`ALTER TABLE agents RENAME TO agents_v1;
+				ALTER TABLE threads ADD COLUMN session_id INTEGER;`);
+		}
 		this.sqlite.exec(`
 			CREATE TABLE IF NOT EXISTS agents (
 				pane INTEGER PRIMARY KEY,
-				alias TEXT UNIQUE,
+				alias TEXT,
+				parent_pane INTEGER REFERENCES agents(pane) CHECK(parent_pane <> pane),
+				parked INTEGER NOT NULL DEFAULT 0,
 				role TEXT,
 				tags_json TEXT NOT NULL DEFAULT '[]',
 				title TEXT,
@@ -60,8 +71,11 @@ export class IntercomDb {
 				updated_at INTEGER NOT NULL
 			);
 
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_session_alias ON agents(COALESCE(session_id, -1), alias COLLATE NOCASE);
+			CREATE INDEX IF NOT EXISTS idx_agents_session ON agents(session_id, alive);
 			CREATE TABLE IF NOT EXISTS threads (
 				id TEXT PRIMARY KEY,
+				session_id INTEGER,
 				subject TEXT,
 				auto_hops INTEGER NOT NULL DEFAULT 0,
 				loop_guarded INTEGER NOT NULL DEFAULT 0,
@@ -69,6 +83,8 @@ export class IntercomDb {
 				updated_at INTEGER NOT NULL
 			);
 
+			CREATE INDEX IF NOT EXISTS idx_threads_session ON threads(session_id, loop_guarded);
+			CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, session_id INTEGER);
 			CREATE TABLE IF NOT EXISTS messages (
 				id TEXT PRIMARY KEY,
 				thread_id TEXT NOT NULL,
@@ -103,30 +119,56 @@ export class IntercomDb {
 				ON deliveries(message_id);
 			CREATE INDEX IF NOT EXISTS idx_messages_thread_created
 				ON messages(thread_id, created_at);
+			CREATE INDEX IF NOT EXISTS idx_messages_recent ON messages(created_at);
 
 			CREATE TABLE IF NOT EXISTS settings (
 				key TEXT PRIMARY KEY,
 				value_json TEXT NOT NULL
 			);
 		`);
-		// Apply the same additive migration to new and pre-hierarchy databases.
-		const columns = this.sqlite.query<{ name: string }, []>("PRAGMA table_info(agents)").all();
-		if (!columns.some(c => c.name === "parent_pane")) {
-			this.sqlite.exec("ALTER TABLE agents ADD COLUMN parent_pane INTEGER REFERENCES agents(pane) CHECK(parent_pane <> pane)");
+		if (upgrade) {
+			const columns = this.sqlite.query<{ name: string }, []>("PRAGMA table_info(agents_v1)").all();
+			const names = columns.map(c => c.name).join(", ");
+			this.sqlite.exec(`INSERT INTO agents (${names}) SELECT ${names} FROM agents_v1;
+				DROP TABLE agents_v1;
+				UPDATE agents AS child SET parent_pane = NULL WHERE EXISTS (
+					SELECT 1 FROM agents AS parent WHERE parent.pane = child.parent_pane
+					AND child.session_id IS NOT parent.session_id
+				);
+				-- A thread belongs to one room only if all known participants agree.
+				-- Standalone human notes and ambiguous conversations stay in legacy storage.
+				WITH participants AS (
+					SELECT thread_id, from_pane AS pane FROM messages WHERE from_pane IS NOT NULL
+					UNION ALL SELECT m.thread_id, d.target_pane FROM messages m JOIN deliveries d ON d.message_id = m.id
+				), owners AS (
+					SELECT thread_id, MIN(a.session_id) AS session_id FROM participants p LEFT JOIN agents a ON a.pane = p.pane
+					GROUP BY thread_id HAVING COUNT(*) = COUNT(a.session_id) AND MIN(a.session_id) = MAX(a.session_id)
+				)
+				UPDATE threads SET session_id = owners.session_id FROM owners WHERE threads.id = owners.thread_id;
+				INSERT INTO attachments (id, session_id)
+				SELECT j.value ->> '$.id', CASE WHEN COUNT(DISTINCT COALESCE(t.session_id, -1)) = 1 THEN MIN(t.session_id) END
+				FROM messages m JOIN threads t ON t.id = m.thread_id, json_each(m.meta_json, '$.attachments') j
+				WHERE j.type = 'object' AND json_extract(j.value, '$.id') IS NOT NULL GROUP BY 1;`);
 		}
-		if (!columns.some(c => c.name === "parked")) {
-			this.sqlite.exec("ALTER TABLE agents ADD COLUMN parked INTEGER NOT NULL DEFAULT 0");
-		}
+		// Liveness must be re-established by Tern after a restart. Keep placement and lineage.
+		this.sqlite.exec("UPDATE agents SET alive = 0, state = 'exited' WHERE alive = 1");
 	}
 
 	// ---- Settings ----
 
-	getSettings(): IntercomSettings {
-		const rows = this.sqlite.query<{ key: string; value_json: string }, []>("SELECT key, value_json FROM settings").all();
+	private settingsPrefix(sessionId: SessionId): string {
+		return sessionId === null ? "" : `session/${sessionId}/`;
+	}
+
+	getSettings(sessionId: SessionId = null): IntercomSettings {
+		const prefix = this.settingsPrefix(sessionId);
+		const rows = this.sqlite.query<{ key: string; value_json: string }, [string, string, string]>(
+			"SELECT key, value_json FROM settings WHERE key IN (?, ?, ?)",
+		).all(prefix + "auto_push_paused", prefix + "max_auto_hops", prefix + "default_board_path");
 		const map = new Map<string, unknown>();
 		for (const row of rows) {
 			try {
-				map.set(row.key, JSON.parse(row.value_json));
+				map.set(row.key.slice(prefix.length), JSON.parse(row.value_json));
 			} catch {
 				// Ignore malformed entry.
 			}
@@ -144,29 +186,31 @@ export class IntercomDb {
 		};
 	}
 
-	updateSettings(patch: Partial<IntercomSettings>): IntercomSettings {
+	updateSettings(patch: Partial<IntercomSettings>, sessionId: SessionId = null): IntercomSettings {
+		const prefix = this.settingsPrefix(sessionId);
 		const stmt = this.sqlite.query(
 			"INSERT INTO settings(key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
 		);
 		if (patch.auto_push_paused !== undefined) {
-			stmt.run("auto_push_paused", JSON.stringify(Boolean(patch.auto_push_paused)));
+			stmt.run(prefix + "auto_push_paused", JSON.stringify(Boolean(patch.auto_push_paused)));
 		}
 		if (patch.max_auto_hops !== undefined) {
 			const hops = Math.max(1, Math.min(100, Math.floor(patch.max_auto_hops)));
-			stmt.run("max_auto_hops", JSON.stringify(hops));
+			stmt.run(prefix + "max_auto_hops", JSON.stringify(hops));
 		}
 		if (patch.default_board_path !== undefined) {
-			stmt.run("default_board_path", JSON.stringify(patch.default_board_path));
+			stmt.run(prefix + "default_board_path", JSON.stringify(patch.default_board_path));
+			this.cachedBoards.delete(sessionId);
 		}
-		return this.getSettings();
+		return this.getSettings(sessionId);
 	}
 
-	setCachedBoard(snapshot: BoardSnapshot | null): void {
+	setCachedBoard(snapshot: BoardSnapshot | null, sessionId: SessionId = null): void {
 		if (!snapshot) {
-			this.cachedBoard = null;
+			this.cachedBoards.delete(sessionId);
 			return;
 		}
-		this.cachedBoard = {
+		this.cachedBoards.set(sessionId, {
 			path: snapshot.path,
 			open_count: snapshot.open,
 			done_count: snapshot.done,
@@ -175,11 +219,11 @@ export class IntercomDb {
 				count: l.cards.length + (l.more ?? 0),
 				complete: Boolean(l.complete),
 			})),
-		};
+		});
 	}
 
-	getCachedBoard(): HubBoardSummary | null {
-		return this.cachedBoard;
+	getCachedBoard(sessionId: SessionId = null): HubBoardSummary | null {
+		return this.cachedBoards.get(sessionId) ?? null;
 	}
 
 	// ---- Agents ----
@@ -223,37 +267,35 @@ export class IntercomDb {
 		return row ? this.mapAgent(row) : null;
 	}
 
-	getAgentByAlias(alias: string): AgentRecord | null {
+	getAgentByAlias(alias: string, sessionId: SessionId = null): AgentRecord | null {
 		const row = this.sqlite
-			.query<Record<string, unknown>, [string]>("SELECT * FROM agents WHERE lower(alias) = lower(?)")
-			.get(alias);
+			.query<Record<string, unknown>, [string, SessionId]>("SELECT * FROM agents WHERE alias = ? COLLATE NOCASE AND session_id IS ?")
+			.get(alias, sessionId);
 		return row ? this.mapAgent(row) : null;
 	}
 
-	listAgents(opts: { aliveOnly?: boolean } = {}): AgentRecord[] {
+	listAgents(opts: { aliveOnly?: boolean; sessionId?: SessionId } = {}): AgentRecord[] {
 		const sql = opts.aliveOnly
-			? "SELECT * FROM agents WHERE alive = 1 ORDER BY pane ASC"
-			: "SELECT * FROM agents ORDER BY alive DESC, updated_at DESC, pane ASC";
+			? "SELECT * FROM agents WHERE session_id IS ? AND alive = 1 ORDER BY pane ASC"
+			: "SELECT * FROM agents WHERE session_id IS ? ORDER BY alive DESC, updated_at DESC, pane ASC";
 		return this.sqlite
-			.query<Record<string, unknown>, []>(sql)
-			.all()
+			.query<Record<string, unknown>, [SessionId]>(sql)
+			.all(opts.sessionId ?? null)
 			.map((r) => this.mapAgent(r));
 	}
 
-	resolveAgent(target: number | string): AgentRecord | null {
-		if (typeof target === "number" && Number.isFinite(target)) {
-			return this.getAgent(target);
-		}
+	resolveAgent(target: number | string, sessionId: SessionId = null): AgentRecord | null {
 		const raw = String(target).trim();
 		if (!raw) return null;
 		const stripped = raw.startsWith("pane:") ? raw.slice(5) : raw;
 		if (/^\d+$/.test(stripped)) {
-			return this.getAgent(Number(stripped));
+			const agent = this.getAgent(Number(stripped));
+			return agent?.session_id === sessionId ? agent : null;
 		}
-		const byAlias = this.getAgentByAlias(raw);
+		const byAlias = this.getAgentByAlias(raw, sessionId);
 		if (byAlias) return byAlias;
 		// Fallback: unique title substring match among alive agents.
-		const alive = this.listAgents({ aliveOnly: true });
+		const alive = this.listAgents({ aliveOnly: true, sessionId });
 		const lower = raw.toLowerCase();
 		const matches = alive.filter(
 			(a) => (a.title && a.title.toLowerCase().includes(lower)) || (a.role && a.role.toLowerCase() === lower),
@@ -261,13 +303,15 @@ export class IntercomDb {
 		return matches.length === 1 ? (matches[0] ?? null) : null;
 	}
 
-	syncWindowAgents(windowId: string, rows: AgentSyncRow[], now = Date.now()): void {
+	syncWindowAgents(windowId: string, rows: AgentSyncRow[], now = Date.now()): number[] {
 		const seenPanes = new Set<number>();
+		const moved: number[] = [];
+		const previous = this.sqlite.query<{ pane: number; session_id: SessionId }, [number]>("SELECT pane, session_id FROM agents WHERE pane = ?");
 		const upsert = this.sqlite.query(`
 			INSERT INTO agents (
 				pane, title, cwd, command, program, model, state, last_message, delivery_error,
 				window_id, session_id, tab_id, parked, alive, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(pane) DO UPDATE SET
 				title = COALESCE(excluded.title, agents.title),
 				cwd = COALESCE(excluded.cwd, agents.cwd),
@@ -281,7 +325,7 @@ export class IntercomDb {
 				session_id = COALESCE(excluded.session_id, agents.session_id),
 				tab_id = excluded.tab_id,
 				parked = excluded.parked,
-				alive = 1,
+				alive = excluded.alive,
 				updated_at = excluded.updated_at
 		`);
 
@@ -289,6 +333,13 @@ export class IntercomDb {
 			for (const r of rows) {
 				if (!Number.isFinite(r.pane)) continue;
 				seenPanes.add(r.pane);
+				const prior = r.session != null ? previous.get(r.pane) : null;
+				if (prior && prior.session_id !== r.session) {
+					// A moved pane must not carry its old role, alias, transcript or parent into a new room.
+					this.sqlite.query("UPDATE agents SET parent_pane = NULL WHERE parent_pane = ?").run(r.pane);
+					this.sqlite.query("DELETE FROM agents WHERE pane = ?").run(r.pane);
+					moved.push(r.pane);
+				}
 				upsert.run(
 					r.pane,
 					r.title ?? null,
@@ -303,6 +354,7 @@ export class IntercomDb {
 					r.session ?? null,
 					r.parked ? null : r.tab ?? null,
 					r.parked ? 1 : 0,
+					r.state === "exited" ? 0 : 1,
 					now,
 				);
 			}
@@ -320,6 +372,12 @@ export class IntercomDb {
 			}
 		});
 		tx();
+		return moved;
+	}
+
+	endSession(sessionId: number): void {
+		this.sqlite.query("UPDATE agents SET alive = 0, state = 'exited' WHERE session_id = ?").run(sessionId);
+		this.cachedBoards.delete(sessionId);
 	}
 
 	updateAgentState(
@@ -327,6 +385,7 @@ export class IntercomDb {
 		state: AgentState,
 		extra: {
 			window_id?: string;
+			session_id?: SessionId;
 			last_message?: string | null;
 			delivery_error?: string | null;
 			title?: string | null;
@@ -341,8 +400,8 @@ export class IntercomDb {
 		if (!existing) {
 			this.sqlite
 				.query(
-					`INSERT INTO agents (pane, state, last_message, delivery_error, title, cwd, command, model, window_id, alive, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					`INSERT INTO agents (pane, state, last_message, delivery_error, title, cwd, command, model, window_id, session_id, alive, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				)
 				.run(
 					pane,
@@ -354,7 +413,8 @@ export class IntercomDb {
 					extra.command ?? null,
 					extra.model ?? null,
 					extra.window_id ?? null,
-					extra.alive === false ? 0 : 1,
+					extra.session_id ?? null,
+					extra.alive === false || state === "exited" ? 0 : 1,
 					now,
 				);
 		} else {
@@ -369,6 +429,7 @@ export class IntercomDb {
 						command = COALESCE(?, command),
 						model = COALESCE(?, model),
 						window_id = COALESCE(?, window_id),
+						session_id = COALESCE(?, session_id),
 						alive = ?,
 						updated_at = ?
 					 WHERE pane = ?`,
@@ -382,6 +443,7 @@ export class IntercomDb {
 					extra.command ?? null,
 					extra.model ?? null,
 					extra.window_id ?? null,
+					extra.session_id ?? null,
 					extra.alive === undefined ? (state === "exited" ? 0 : existing.alive ? 1 : 0) : extra.alive ? 1 : 0,
 					now,
 					pane,
@@ -403,7 +465,7 @@ export class IntercomDb {
 
 	registerAgent(
 		pane: number,
-		opts: { alias?: string | null; role?: string | null; tags?: string[]; muted?: boolean; cwd?: string | null; parent_pane?: number | null },
+		opts: { alias?: string | null; role?: string | null; tags?: string[]; muted?: boolean; cwd?: string | null; parent_pane?: number | null; session_id?: SessionId },
 		now = Date.now(),
 	): AgentRecord {
 		if (opts.parent_pane != null) {
@@ -412,10 +474,12 @@ export class IntercomDb {
 			) SELECT 1 FROM ancestors WHERE id = ?`).get(opts.parent_pane, pane);
 			if (cycle) throw new Error("Agent parent would create a cycle");
 		}
+		const existing = this.getAgent(pane);
+		const sessionId = existing?.session_id ?? opts.session_id ?? null;
 		const alias = opts.alias?.trim() || null;
 		if (alias) {
 			// Clear stale dead agent owning this alias so re-registration works cleanly.
-			const holder = this.getAgentByAlias(alias);
+			const holder = this.getAgentByAlias(alias, sessionId);
 			if (holder && holder.pane !== pane) {
 				if (!holder.alive) {
 					this.sqlite.query("UPDATE agents SET alias = NULL WHERE pane = ?").run(holder.pane);
@@ -424,12 +488,11 @@ export class IntercomDb {
 				}
 			}
 		}
-		const existing = this.getAgent(pane);
 		if (!existing) {
 			this.sqlite
 				.query(
-					`INSERT INTO agents (pane, alias, role, tags_json, parent_pane, cwd, state, muted, alive, updated_at)
-					 VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, 1, ?)`,
+					`INSERT INTO agents (pane, alias, role, tags_json, parent_pane, cwd, state, muted, alive, updated_at, session_id)
+					 VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, 1, ?, ?)`,
 				)
 				.run(
 					pane,
@@ -440,6 +503,7 @@ export class IntercomDb {
 					opts.cwd ?? null,
 					opts.muted ? 1 : 0,
 					now,
+					sessionId,
 				);
 		} else {
 			this.sqlite
@@ -450,6 +514,7 @@ export class IntercomDb {
 						tags_json = CASE WHEN ? THEN ? ELSE tags_json END,
 						muted = CASE WHEN ? THEN ? ELSE muted END,
 						parent_pane = CASE WHEN ? THEN ? ELSE parent_pane END,
+						session_id = COALESCE(session_id, ?),
 						cwd = COALESCE(?, cwd),
 						updated_at = ?
 					 WHERE pane = ?`,
@@ -465,6 +530,7 @@ export class IntercomDb {
 					opts.muted ? 1 : 0,
 					opts.parent_pane !== undefined ? 1 : 0,
 					opts.parent_pane ?? null,
+					sessionId,
 					opts.cwd ?? null,
 					now,
 					pane,
@@ -489,6 +555,7 @@ export class IntercomDb {
 		if (!row) return null;
 		return {
 			id: String(row.id),
+			session_id: row.session_id == null ? null : Number(row.session_id),
 			subject: (row.subject as string | null) ?? null,
 			auto_hops: Number(row.auto_hops ?? 0),
 			loop_guarded: Number(row.loop_guarded ?? 0) !== 0,
@@ -497,23 +564,24 @@ export class IntercomDb {
 		};
 	}
 
-	ensureThread(threadId: string | undefined, subject: string | null, now = Date.now()): ThreadRecord {
+	ensureThread(threadId: string | undefined, subject: string | null, now = Date.now(), sessionId: SessionId = null): ThreadRecord {
 		const id = threadId?.trim() || makeId("thr");
 		const existing = this.getThread(id);
 		if (existing) {
+			if (existing.session_id !== sessionId) throw new Error("Thread belongs to a different session");
 			this.sqlite.query("UPDATE threads SET updated_at = ? WHERE id = ?").run(now, id);
 			return this.getThread(id)!;
 		}
 		this.sqlite
 			.query(
-				"INSERT INTO threads (id, subject, auto_hops, loop_guarded, created_at, updated_at) VALUES (?, ?, 0, 0, ?, ?)",
+				"INSERT INTO threads (id, subject, auto_hops, loop_guarded, created_at, updated_at, session_id) VALUES (?, ?, 0, 0, ?, ?, ?)",
 			)
-			.run(id, subject, now, now);
+			.run(id, subject, now, now, sessionId);
 		return this.getThread(id)!;
 	}
 
-	incrementThreadHops(threadId: string, maxAutoHops: number, now = Date.now()): ThreadRecord {
-		const thread = this.ensureThread(threadId, null, now);
+	incrementThreadHops(thread: ThreadRecord, maxAutoHops: number, now = Date.now()): ThreadRecord {
+		const threadId = thread.id;
 		const nextHops = thread.auto_hops + 1;
 		const guarded = nextHops > maxAutoHops ? 1 : 0;
 		this.sqlite
@@ -522,9 +590,9 @@ export class IntercomDb {
 		return this.getThread(threadId)!;
 	}
 
-	resetThreadLoopGuard(threadId: string, now = Date.now()): ThreadRecord | null {
+	resetThreadLoopGuard(threadId: string, sessionId: SessionId, now = Date.now()): ThreadRecord | null {
 		const existing = this.getThread(threadId);
-		if (!existing) return null;
+		if (existing?.session_id !== sessionId) return null;
 		this.sqlite
 			.query("UPDATE threads SET auto_hops = 0, loop_guarded = 0, updated_at = ? WHERE id = ?")
 			.run(now, threadId);
@@ -546,7 +614,6 @@ export class IntercomDb {
 		now = Date.now(),
 	): MessageRecord {
 		const id = input.id || makeId("msg");
-		this.ensureThread(input.thread_id, input.body.slice(0, 80), now);
 		this.sqlite
 			.query(
 				`INSERT INTO messages (id, thread_id, in_reply_to, from_pane, from_label, to_target, kind, body, meta_json, created_at)
@@ -643,23 +710,16 @@ export class IntercomDb {
 		tx();
 	}
 
-	ackMessages(messageIds: string[], pane?: number, now = Date.now()): number {
-		if (messageIds.length === 0) return 0;
-		let count = 0;
-		const stmtWithPane = this.sqlite.query(
-			"UPDATE deliveries SET status = 'acked', acked_at = ? WHERE message_id = ? AND target_pane = ? AND status != 'acked'",
-		);
-		const stmtAny = this.sqlite.query(
-			"UPDATE deliveries SET status = 'acked', acked_at = ? WHERE message_id = ? AND status != 'acked'",
-		);
-		const tx = this.sqlite.transaction(() => {
-			for (const msgId of messageIds) {
-				const res = pane !== undefined ? stmtWithPane.run(now, msgId, pane) : stmtAny.run(now, msgId);
-				count += res.changes;
-			}
-		});
-		tx();
-		return count;
+	ackMessages(messageIds: string[], pane: number | undefined, sessionId: SessionId, now = Date.now()): number {
+		const stmt = this.sqlite.query(`UPDATE deliveries SET status = 'acked', acked_at = ?
+			WHERE message_id = ? AND status != 'acked' AND (? IS NULL OR target_pane = ?)
+			AND EXISTS (SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id
+				WHERE m.id = deliveries.message_id AND t.session_id IS ?)`);
+		return this.sqlite.transaction(() => {
+			let count = 0;
+			for (const id of messageIds) count += stmt.run(now, id, pane ?? null, pane ?? null, sessionId).changes;
+			return count;
+		})();
 	}
 
 	listQueuedPushDeliveries(pane: number): InboxItem[] {
@@ -672,6 +732,7 @@ export class IntercomDb {
 				 FROM deliveries d
 				 JOIN messages m ON m.id = d.message_id
 				 JOIN threads t ON t.id = m.thread_id
+				 JOIN agents a ON a.pane = d.target_pane AND a.session_id IS t.session_id
 				 WHERE d.target_pane = ?
 				   AND d.status = 'queued'
 				   AND d.mode IN ('push_when_idle', 'push_now')
@@ -681,9 +742,9 @@ export class IntercomDb {
 		return rows.map((r) => this.mapInbox(r));
 	}
 
-	listInbox(opts: { pane?: number; thread_id?: string; unread_only?: boolean; limit?: number } = {}): InboxItem[] {
-		const clauses: string[] = [];
-		const params: Array<string | number> = [];
+	listInbox(opts: { pane?: number; thread_id?: string; unread_only?: boolean; limit?: number; sessionId?: SessionId } = {}): InboxItem[] {
+		const clauses: string[] = ["t.session_id IS ?"];
+		const params: Array<string | number | null> = [opts.sessionId ?? null];
 		if (opts.pane !== undefined) {
 			clauses.push("d.target_pane = ?");
 			params.push(opts.pane);
@@ -695,11 +756,11 @@ export class IntercomDb {
 		if (opts.unread_only) {
 			clauses.push("d.status != 'acked'");
 		}
-		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+		const where = `WHERE ${clauses.join(" AND ")}`;
 		const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
 		params.push(limit);
 		const rows = this.sqlite
-			.query<Record<string, unknown>, Array<string | number>>(
+			.query<Record<string, unknown>, Array<string | number | null>>(
 				`SELECT
 					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
 					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
@@ -715,26 +776,25 @@ export class IntercomDb {
 		return rows.map((r) => this.mapInbox(r));
 	}
 
-	findNewReplyInThread(threadId: string, opts: { pane?: number; afterMessageId?: string }): InboxItem | null {
-		let afterTime = 0;
-		if (opts.afterMessageId) {
-			const row = this.sqlite
-				.query<{ created_at: number }, [string]>("SELECT created_at FROM messages WHERE id = ?")
-				.get(opts.afterMessageId);
-			if (row) afterTime = row.created_at;
-		}
-		const params: Array<string | number> = [threadId, afterTime];
+	messageThread(messageId: string, sessionId: SessionId): string | undefined {
+		return this.sqlite.query<{ thread_id: string }, [string, SessionId]>(
+			"SELECT m.thread_id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND t.session_id IS ?",
+		).get(messageId, sessionId)?.thread_id;
+	}
+
+	findNewReplyInThread(threadId: string, opts: { pane?: number; afterMessageId?: string; sessionId?: SessionId }): InboxItem | null {
+		const params: Array<string | number | null> = [threadId, opts.sessionId ?? null];
 		let extraWhere = "";
 		if (opts.pane !== undefined) {
 			extraWhere += " AND d.target_pane = ?";
 			params.push(opts.pane);
 		}
 		if (opts.afterMessageId) {
-			extraWhere += " AND m.id != ?";
-			params.push(opts.afterMessageId);
+			extraWhere += " AND m.rowid > (SELECT rowid FROM messages WHERE id = ? AND thread_id = ?)";
+			params.push(opts.afterMessageId, threadId);
 		}
 		const row = this.sqlite
-			.query<Record<string, unknown>, Array<string | number>>(
+			.query<Record<string, unknown>, Array<string | number | null>>(
 				`SELECT
 					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
 					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
@@ -743,7 +803,7 @@ export class IntercomDb {
 				 JOIN messages m ON m.id = d.message_id
 				 JOIN threads t ON t.id = m.thread_id
 				 WHERE m.thread_id = ?
-				   AND m.created_at >= ?
+				   AND t.session_id IS ?
 				   ${extraWhere}
 				 ORDER BY m.created_at DESC, d.id DESC
 				 LIMIT 1`,
@@ -774,47 +834,99 @@ export class IntercomDb {
 		};
 	}
 
+	recordAttachment(id: string, sessionId: SessionId): void {
+		this.sqlite.query("INSERT INTO attachments (id, session_id) VALUES (?, ?)").run(id, sessionId);
+	}
+
+	ownsAttachment(id: string, sessionId: SessionId): boolean {
+		return !!this.sqlite.query("SELECT 1 FROM attachments WHERE id = ? AND session_id IS ?").get(id, sessionId);
+	}
+
+	historyRevision(sessionId: SessionId): number {
+		const row = this.sqlite.query<{ value_json: string }, [string]>("SELECT value_json FROM settings WHERE key = ?")
+			.get(this.settingsPrefix(sessionId) + "history_revision");
+		return Number(row?.value_json ?? 0);
+	}
+
+	clearHistory(sessionId: SessionId) {
+		return this.sqlite.transaction(() => {
+			// Only reclaim files referenced by this history, never unrelated uploads or shared legacy copies.
+			const images = this.sqlite.query<{ id: string }, [SessionId]>(`DELETE FROM attachments WHERE id IN (
+				SELECT j.value ->> '$.id' FROM messages m JOIN threads t ON t.id = m.thread_id,
+				json_each(m.meta_json, '$.attachments') j WHERE j.type = 'object'
+				GROUP BY 1 HAVING MIN(t.session_id IS ?) = 1
+			) RETURNING id`).all(sessionId);
+			const deliveries = this.sqlite.query(`DELETE FROM deliveries WHERE message_id IN (
+				SELECT m.id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.session_id IS ?
+			)`).run(sessionId).changes;
+			const messages = this.sqlite.query("DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id IS ?)")
+				.run(sessionId).changes;
+			const threads = this.sqlite.query("DELETE FROM threads WHERE session_id IS ?").run(sessionId).changes;
+			this.sqlite.query(`INSERT INTO settings(key, value_json) VALUES (?, '1')
+				ON CONFLICT(key) DO UPDATE SET value_json = value_json + 1`).run(this.settingsPrefix(sessionId) + "history_revision");
+			return { session_id: sessionId, deliveries, messages, threads, images };
+		})();
+	}
+
+	private readMessages(sessionId: SessionId, limit: number, preview: boolean, threadId?: string, before?: string): HubMessageSummary[] {
+		const params: Array<string | number | null> = [sessionId];
+		const where = ["t.session_id IS ?"];
+		if (threadId) {
+			where.push("m.thread_id = ?");
+			params.push(threadId);
+		}
+		if (before) {
+			const cursorThread = this.messageThread(before, sessionId);
+			if (!cursorThread || (threadId && threadId !== cursorThread)) throw new Error("Invalid history cursor");
+			where.push("(m.created_at, m.rowid) < (SELECT created_at, rowid FROM messages WHERE id = ?)");
+			params.push(before);
+		}
+		const body = preview ? "CASE WHEN length(m.body) > 4096 THEN substr(m.body, 1, 4096) || '…' ELSE m.body END" : "m.body";
+		type Row = Omit<HubMessageSummary, "meta" | "loop_guarded" | "from_alive"> & {
+			meta_json: string; loop_guarded: number; from_alive: number | null;
+		};
+		const rows = this.sqlite.query<Row, typeof params>(`
+			SELECT m.id, m.thread_id, m.in_reply_to, m.from_pane, m.from_label, m.to_target, m.kind,
+				CASE WHEN m.from_pane IS NOT NULL THEN COALESCE(a.alive, 0) END AS from_alive,
+				${body} AS body, m.created_at, m.meta_json, t.loop_guarded,
+				COALESCE((SELECT d.status FROM deliveries d WHERE d.message_id = m.id ORDER BY d.id DESC LIMIT 1), 'none') AS delivery_status
+			FROM messages m JOIN threads t ON t.id = m.thread_id
+			LEFT JOIN agents a ON a.pane = m.from_pane AND a.session_id IS t.session_id
+			WHERE ${where.join(" AND ")} ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`).all(...params, limit);
+		return rows.map(({ meta_json, loop_guarded, from_alive, ...message }) => ({
+			from_alive: from_alive === null ? null : Boolean(from_alive),
+			...message, meta: JSON.parse(meta_json), loop_guarded: Boolean(loop_guarded),
+		}));
+	}
+
+	getHistory(sessionId: SessionId, opts: { thread_id?: string; before_message_id?: string; limit?: number } = {}) {
+		const limit = opts.limit ?? 50;
+		if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("History limit must be an integer from 1 to 200");
+		const messages = this.readMessages(sessionId, limit + 1, false, opts.thread_id, opts.before_message_id);
+		const more = messages.length > limit;
+		if (more) messages.pop();
+		return { session_id: sessionId, messages, next_before_message_id: more ? messages[limit - 1]!.id : null };
+	}
+
 	// ---- Hub Snapshot ----
 
-	buildHubSnapshot(now = Date.now()): HubSnapshot {
-		const settings = this.getSettings();
-		const aliveAgents = this.listAgents({ aliveOnly: true });
-
-		const queueCounts = new Map<number, number>();
-		for (const row of this.sqlite
-			.query<{ target_pane: number; cnt: number }, []>(
-				"SELECT target_pane, COUNT(*) AS cnt FROM deliveries WHERE status = 'queued' AND mode IN ('push_when_idle', 'push_now') GROUP BY target_pane",
-			)
-			.all()) {
-			queueCounts.set(row.target_pane, row.cnt);
+	buildHubSnapshot(sessionId: SessionId = null, now = Date.now()): HubSnapshot {
+		const settings = this.getSettings(sessionId);
+		const aliveAgents = this.listAgents({ aliveOnly: true, sessionId });
+		const counts = new Map<number, { unread: number; queued: number }>();
+		for (const row of this.sqlite.query<{ target_pane: number; unread: number; queued: number }, [SessionId]>(`
+			SELECT d.target_pane, COUNT(*) AS unread,
+				SUM(d.status = 'queued' AND d.mode IN ('push_when_idle', 'push_now')) AS queued
+			FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN threads t ON t.id = m.thread_id
+			WHERE t.session_id IS ? AND d.status != 'acked' GROUP BY d.target_pane`).all(sessionId)) {
+			counts.set(row.target_pane, row);
 		}
 
-		const unreadCounts = new Map<number, number>();
-		for (const row of this.sqlite
-			.query<{ target_pane: number; cnt: number }, []>(
-				"SELECT target_pane, COUNT(*) AS cnt FROM deliveries WHERE status != 'acked' GROUP BY target_pane",
-			)
-			.all()) {
-			unreadCounts.set(row.target_pane, row.cnt);
-		}
-
-		const recentMsgs = this.sqlite
-			.query<Record<string, unknown>, []>(
-				`SELECT
-					m.id, m.thread_id, m.in_reply_to, m.from_pane, m.from_label, m.to_target, m.kind,
-					CASE WHEN length(m.body) > 4096 THEN substr(m.body, 1, 4096) || '…' ELSE m.body END AS body, m.created_at, m.meta_json,
-					t.loop_guarded,
-					(SELECT d.status FROM deliveries d WHERE d.message_id = m.id ORDER BY d.id DESC LIMIT 1) AS delivery_status
-				 FROM messages m
-				 JOIN threads t ON t.id = m.thread_id
-				 ORDER BY m.created_at DESC, m.rowid DESC
-				 LIMIT 30`,
-			)
-			.all();
+		const recentMsgs = this.readMessages(sessionId, 30, true);
 
 		const loopGuardedRow = this.sqlite
-			.query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM threads WHERE loop_guarded = 1")
-			.get();
+			.query<{ cnt: number }, [SessionId]>("SELECT COUNT(*) AS cnt FROM threads WHERE session_id IS ? AND loop_guarded = 1")
+			.get(sessionId);
 
 		let queuedTotal = 0;
 		let unreadTotal = 0;
@@ -825,11 +937,13 @@ export class IntercomDb {
 			if (a.state === "working") working++;
 			else if (a.state === "waiting_input") waiting++;
 			else if (a.state === "idle") idle++;
-			queuedTotal += queueCounts.get(a.pane) ?? 0;
-			unreadTotal += unreadCounts.get(a.pane) ?? 0;
+			queuedTotal += counts.get(a.pane)?.queued ?? 0;
+			unreadTotal += counts.get(a.pane)?.unread ?? 0;
 		}
 
 		return {
+			session_id: sessionId,
+			history_revision: this.historyRevision(sessionId),
 			generated_at: now,
 			settings,
 			counts: {
@@ -854,25 +968,12 @@ export class IntercomDb {
 				model: a.model,
 				state: a.state,
 				muted: a.muted,
-				queued_count: queueCounts.get(a.pane) ?? 0,
-				unread_count: unreadCounts.get(a.pane) ?? 0,
+				queued_count: counts.get(a.pane)?.queued ?? 0,
+				unread_count: counts.get(a.pane)?.unread ?? 0,
 				last_message: a.last_message ? a.last_message.slice(0, 240) : null,
 			})),
-			messages: recentMsgs.map((m) => ({
-				id: String(m.id),
-				thread_id: String(m.thread_id),
-				in_reply_to: m.in_reply_to === null ? null : String(m.in_reply_to),
-				from_pane: m.from_pane === null ? null : Number(m.from_pane),
-				from_label: String(m.from_label),
-				to_target: String(m.to_target),
-				kind: m.kind as MessageKind,
-				body: String(m.body),
-				meta: JSON.parse(String(m.meta_json)),
-				delivery_status: ((m.delivery_status as DeliveryStatus | null) ?? "none") as DeliveryStatus | "none",
-				loop_guarded: Number(m.loop_guarded ?? 0) !== 0,
-				created_at: Number(m.created_at ?? 0),
-			})),
-			board: this.cachedBoard,
+			messages: recentMsgs,
+			board: this.getCachedBoard(sessionId),
 		};
 	}
 }

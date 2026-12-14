@@ -290,14 +290,12 @@ test("history clear drops reply and thread selection but keeps unsent draft text
 	local saved = chat.save(s)
 	assert(saved.drafts[tostring(A)].text == "keep this" and saved.drafts[tostring(A)].reply == nil)
 
-	-- Save alone never restores a reply to a message absent from the scoped snapshot.
-	local stale = chat.init({
-		target = A,
-		drafts = { [tostring(A)] = { text = "draft", reply = { id = "gone", thread = "one", preview = "gone" }, images = {} } },
-	})
-	stale.hub = next_hub
-	local stale_saved = chat.save(stale)
-	assert(stale_saved.drafts[tostring(A)].text == "draft" and stale_saved.drafts[tostring(A)].reply == nil)
+	-- Offscreen does not mean deleted: a busy room can evict a live reply from the preview.
+	local old = chat.init({ target = A, drafts = { [tostring(A)] = {
+		text = "draft", reply = { id = "older", thread = "one", pane = A, preview = "old" }, images = {},
+	} } })
+	chat.reconcile(old, next_hub, nil)
+	assert(chat.save(old).drafts[tostring(A)].reply.id == "older")
 end)
 
 test("exited sender is labeled and offers no reply action", function()
@@ -320,8 +318,7 @@ test("exited sender is labeled and offers no reply action", function()
 		target = A,
 		drafts = { [tostring(A)] = { text = "still here", reply = { id = "gone1", thread = "one", preview = "last" }, images = {} } },
 	})
-	replied.hub = { agents = hub.agents, messages = { dead } }
-	chat.reconcile(replied, replied.hub, nil)
+	chat.reconcile(replied, { agents = hub.agents, messages = { dead } }, nil)
 	assert(replied.drafts[tostring(A)].reply == nil and replied.drafts[tostring(A)].text == "still here")
 
 	-- An exited agent clears a reply even when its old message scrolled out of the snapshot.
@@ -329,35 +326,21 @@ test("exited sender is labeled and offers no reply action", function()
 		target = A,
 		drafts = { [tostring(A)] = { text = "still here", reply = { id = "old", thread = "one", preview = "old", pane = A }, images = {} } },
 	})
-	offscreen.hub = { agents = { { pane = A, alias = "left", state = "exited" } }, messages = {} }
-	chat.reconcile(offscreen, offscreen.hub, nil)
+	chat.reconcile(offscreen, { agents = { { pane = A, alias = "left", state = "exited" } }, messages = {} }, nil)
 	assert(offscreen.drafts[tostring(A)].reply == nil and offscreen.drafts[tostring(A)].text == "still here")
 end)
 
-test("session change keeps drafts only in the new scope, preserving text", function()
-	local s, _, _, key, _ = setup(A)
+test("moving a chat block isolates drafts and restores them on return after reload", function()
+	local s, _, _, key = setup(A)
 	key("paste", "keep me")
-	local next_hub: Record = {
-		session_id = 9,
-		history_revision = 1,
-		agents = { { pane = B, alias = "right", state = "idle" } },
-		messages = {},
-	}
-	chat.reconcile(s, next_hub, { session_changed = true })
-	assert(s.target == nil and s.drafts[""].text == "keep me" and s.drafts[tostring(A)] == nil)
-
-	local same = chat.init({ target = B, label = "right", drafts = { [tostring(B)] = { text = "same session" } } })
-	same.hub = next_hub
-	chat.reconcile(same, next_hub, { session_changed = true })
-	assert(same.target == B and same.drafts[tostring(B)].text == "same session")
-
-	local merged = chat.init({
-		target = A,
-		drafts = { [tostring(A)] = { text = "extra" }, [""] = { text = "note" } },
-	})
-	merged.hub = next_hub
-	chat.reconcile(merged, next_hub, { session_changed = true })
-	assert(merged.drafts[""].text == "note\nextra")
+	s.session_id = 7
+	s.history_revision = 2
+	local other = { session_id = 9, history_revision = 1, agents = hub.agents, messages = {} }
+	chat.reconcile(s, other, { session_changed = true })
+	assert(s.target == nil and next(s.drafts) == nil)
+	local restored = chat.init(chat.save(s))
+	restored.session_id = 9
+	chat.reconcile(restored, { session_id = 7, history_revision = 2, agents = hub.agents, messages = {} }, { session_changed = true })
+	assert(restored.target == A and restored.drafts[tostring(A)].text == "keep me")
 end)
-
 print(string.format("chat_view_spec: %d passed", ok_count))

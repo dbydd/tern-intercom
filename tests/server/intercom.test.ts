@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { formatInboxDigest } from "../../server/scheduler.ts";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -117,6 +118,208 @@ describe("WindowBridge multi-window routing", () => {
 	});
 });
 
+describe("Tern session isolation", () => {
+	function rooms() {
+		const server = startCompanionServer({ dataDir: makeTempDir(), heartbeatMs: 0, orphanTimeoutMs: 0 });
+		runningServers.push(server);
+		const { info, service, bridge } = server;
+		const request = async (path: string, headers: Record<string, string>, body?: unknown) => fetch(
+			"http://" + info.host + ":" + info.port + path, {
+				headers: { "x-intercom-token": info.token, ...headers },
+				method: body === undefined ? "GET" : "POST", body: JSON.stringify(body),
+			},
+		);
+		const agents = [11, 12, 13, 21, 22].map(pane => ({
+			pane, session: Math.floor(pane / 10), state: "working" as const, cwd: "/same",
+		}));
+		const sync = (session: number, active: number) => service.handleWindowSync({
+			window_id: "w" + session, conn_id: "c" + session, session_id: session, session_ids: [1, 2],
+			last_active_at: active, agents, pane_sessions: [{ pane: 80, session: 1 }, { pane: 90, session: 2 }],
+		});
+		let next = 30;
+		const add = (id: number) => attachMockWindow(bridge, {
+			windowId: "w" + id, connId: "c" + id, panes: [], lastActiveAt: id,
+			handler: ({ params }) => ({ pane: ++next, session_id: params.session_id, parked: params.parked }),
+		});
+		return { ...server, request, sync, add, agents };
+	}
+
+	test("spawn follows the caller even when every window reports every pane and another window is active", async () => {
+		const { service, bridge, sync, add, agents, request } = rooms();
+		const first = add(1);
+		const second = add(2);
+		await sync(1, 1);
+		await sync(2, 100);
+		service.registerAgent({ pane: 11, alias: "lead" });
+		service.registerAgent({ pane: 21, alias: "lead" });
+		const opts = { cwd: "/same", prompt: "Review" };
+		const child = await dispatchMcpTool(service, "intercom_spawn_agent", opts, { pane: 11 });
+		expect(JSON.parse(child.content[0]!.text)).toMatchObject({ pane: 31, session_id: 1, parent_pane: 11, parked: true });
+		await service.handleWindowSync({ window_id: "w1", conn_id: "c1", session_id: 1,
+			agents: [...agents, { pane: 31, cwd: "/same", parked: true, session: null, state: "idle" }] });
+		expect(service.whoami(31).agent?.session_id).toBe(1);
+		await service.spawnAgent({ ...opts, caller_pane: 31, parent: null, parked: false });
+		const named = await service.spawnAgent({ ...opts, caller_pane: 12, parent: "lead" });
+		expect(named).toMatchObject({ parent_pane: 11, session_id: 1 });
+		expect(first.sentRpcs.map(r => r.params.session_id)).toEqual([1, 1, 1]);
+		expect(second.sentRpcs).toEqual([]);
+		await expect(service.spawnAgent({ ...opts, caller_pane: 11, parent: 21 })).rejects.toThrow(/session/);
+		expect((await request("/api/agents/spawn", { "x-tern-pane": "11", "x-tern-session": "2" }, opts)).status).toBe(400);
+		bridge.removeConnection("c1");
+		const background = await service.spawnAgent({ ...opts, caller_pane: 11 });
+		expect(background.session_id).toBe(1);
+		expect(second.sentRpcs[0]?.params.session_id).toBe(1);
+		await service.handleWindowEvent({ window_id: "w2", conn_id: "c2", type: "session_ended", payload: { session: 1 } });
+		await expect(service.spawnAgent({ ...opts, caller_pane: 11 })).rejects.toThrow();
+		expect(second.sentRpcs).toHaveLength(1);
+	});
+
+	test("block and window streams do not inherit the last active session or a stale block binding", async () => {
+		const { request, service, sync, add } = rooms();
+		const first = add(1);
+		const second = add(2);
+		await sync(1, 1);
+		await sync(2, 10);
+		await service.sendMessage({ from_pane: 11, to: "@note", body: "only here" });
+		await service.sendMessage({ from_pane: 21, to: "@note", body: "other room" });
+		const response = await request("/api/hub/stream", { "x-intercom-block": "80" });
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		const frame = async () => decoder.decode((await reader.read()).value);
+		try {
+			const initial = await frame();
+			expect(initial).toContain("only here");
+			expect(initial).not.toContain("other room");
+			await service.handleWindowSync({ window_id: "w1", conn_id: "c1", session_id: 1, pane_sessions: [] });
+			await service.handleWindowSync({ window_id: "w2", conn_id: "c2", session_id: 2, pane_sessions: [] });
+			expect(await frame()).toContain("event: unbound");
+			expect(JSON.stringify(first.hubSnapshots.at(-1))).not.toContain("other room");
+			expect(JSON.stringify(second.hubSnapshots.at(-1))).not.toContain("only here");
+			expect((await request("/api/history/clear", { "x-intercom-block": "80" }, { confirm: true })).status).toBe(400);
+			await service.handleWindowSync({ window_id: "w2", conn_id: "c2", session_id: 2, pane_sessions: [{ pane: 80, session: 2 }] });
+			const rebound = await frame();
+			expect(rebound).toContain("other room");
+			expect(rebound).not.toContain("only here");
+		} finally { await reader.cancel(); }
+	});
+	test("shared history pages full bodies once per message, including notes, without ack or cross-session reads", async () => {
+		const { service, sync, add, request, db } = rooms();
+		add(1);
+		await sync(1, 1);
+		const other = await service.sendMessage({ from_pane: 21, to: 22, body: "other room" });
+		const full = "字".repeat(5000);
+		const first = await service.sendMessage({ from_pane: 11, to: 12, body: full });
+		const broadcast = await service.sendMessage({ from_pane: 11, to: "@all", body: "everyone" });
+		expect(broadcast.deliveries.map(d => d.target_pane)).toEqual([12, 13]);
+		const note = await service.sendMessage({ to: "@note", human: true, body: "remember" }, 1);
+		db.sqlite.exec("UPDATE messages SET created_at = 100");
+		const history = async (args: Record<string, unknown>) => {
+			const result = await dispatchMcpTool(service, "intercom_history", args, { pane: 13 });
+			expect(result.isError).toBeUndefined();
+			return JSON.parse(result.content[0]!.text);
+		};
+		const page = await history({ limit: 2 });
+		expect(page.messages.map((m: {id: string}) => m.id)).toEqual([note.message_id, broadcast.message_id]);
+		expect(page.next_before_message_id).toBe(broadcast.message_id);
+		expect(page.messages[0].from_alive).toBeNull();
+		expect(page.messages[1].from_alive).toBe(true);
+		await service.sendMessage({ from_pane: 12, to: 11, body: "later" });
+		const older = await history({ before_message_id: page.next_before_message_id });
+		expect(older.messages).toHaveLength(1);
+		expect(older.messages[0]).toMatchObject({ id: first.message_id, body: full });
+		expect(older.next_before_message_id).toBeNull();
+		expect((await history({ thread_id: first.thread_id })).messages).toHaveLength(1);
+		expect(service.whoami(12).unread_count).toBe(2);
+		expect(service.getHubSnapshot(1).messages.find(m => m.id === first.message_id)?.body).toBe(full.slice(0, 4096) + "…");
+		expect(service.getHubSnapshot(2).messages.map(m => m.id)).toEqual([other.message_id]);
+		for (const args of [{ before_message_id: other.message_id }, { limit: 0 }, { limit: 201 }]) {
+			expect((await dispatchMcpTool(service, "intercom_history", args, { pane: 11 })).isError).toBe(true);
+		}
+		for (const args of [{ to: 21 }, { to: 999 }, { targets: [12, 22] }, { to: 12, thread_id: other.thread_id }, { to: 12, in_reply_to: other.message_id }]) {
+			await expect(service.sendMessage({ from_pane: 11, body: "reject", ...args })).rejects.toThrow();
+		}
+		expect(service.getInbox({ alias: "missing" }, 1)).toEqual([]);
+		expect(service.ackMessages([other.message_id], undefined, 1).acked).toBe(0);
+		expect((await request("/api/messages/inbox?pane=22", { "x-tern-pane": "11" })).status).toBe(400);
+		expect((await request("/api/agents/control", { "x-tern-pane": "11" }, { target: 22, action: "stop" })).status).toBe(400);
+		const init = await request("/mcp", { "x-tern-pane": "11" }, { id: 1, method: "initialize" });
+		const sid = { "mcp-session-id": init.headers.get("mcp-session-id")! };
+		const batch = [{ id: 2, method: "tools/call", params: { name: "intercom_history", arguments: {} } }];
+		const response = await request("/mcp", sid, batch);
+		const text = await response.text();
+		expect(text).toContain("remember");
+		expect(text).not.toContain("other room");
+		expect((await request("/mcp", { ...sid, "x-tern-pane": "22" }, batch)).status).toBe(403);
+		service.registerAgent({ pane: 11, alias: "lead" });
+		await service.handleWindowEvent({ window_id: "w1", conn_id: "c1", type: "pane_closed", payload: { pane: 11 } });
+		service.registerAgent({ pane: 12, alias: "lead" });
+		expect((await history({ thread_id: first.thread_id })).messages[0].from_alive).toBe(false);
+		const roster = await dispatchMcpTool(service, "intercom_list_agents", { refresh: false }, { pane: 13 });
+		expect(JSON.parse(roster.content[0]!.text).agents.map((a: { pane: number }) => a.pane)).toEqual([12, 13]);
+	});
+
+	test("confirmed clear cancels only this room, reclaims sent copies, and survives restart", async () => {
+		const dir = makeTempDir();
+		const { service, sync, add, request, db, stop } = rooms();
+		add(1);
+		await sync(1, 1);
+		const headers = { "x-intercom-block": "80" };
+		const path = join(dir, "source.png");
+		writeFileSync(path, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
+		const upload = async (block: string) => await (await request("/api/attachments/image", { "x-intercom-block": block }, { path })).json() as Attachment;
+		const image = await upload("80");
+		const draft = await upload("80");
+		const other = await upload("90");
+		await service.sendMessage({ from_pane: 11, to: 12, body: "queued", meta: { attachments: [image] } });
+		await service.sendMessage({ from_pane: 21, to: "@note", body: "kept", meta: { attachments: [other] } });
+		await expect(service.sendMessage({ from_pane: 11, to: 12, body: "no", meta: { attachments: [other] } })).rejects.toThrow();
+		const pending = service.waitReply({ pane: 11, thread_id: "future" });
+		const keep = service.waitReply({ pane: 21, thread_id: "other" });
+		expect((await request("/api/history/clear", headers, {})).status).toBe(400);
+		expect((await request("/api/history/clear", {}, { confirm: true })).status).toBe(400);
+		expect(await (await request("/api/history/clear", headers, { confirm: true })).json()).toMatchObject({
+			session_id: 1, messages: 1, deliveries: 1, threads: 1, attachments: 1,
+		});
+		expect(await pending).toBeNull();
+		await service.sendMessage({ from_pane: 22, to: 21, thread_id: "other", body: "reply" });
+		expect((await keep)?.body).toBe("reply");
+		expect(existsSync(image.path)).toBe(false);
+		for (const file of [path, draft.path, other.path]) expect(existsSync(file)).toBe(true);
+		expect(service.getHubSnapshot(1).agents).toHaveLength(3);
+		expect(service.whoami(12).queued_count).toBe(0);
+		const filename = db.sqlite.filename;
+		stop();
+		runningServers.pop();
+		const reopened = new IntercomDb(filename);
+		try {
+			expect(reopened.getHistory(1).messages).toEqual([]);
+			expect(reopened.getHistory(2).messages.map(m => m.body)).toEqual(["reply", "kept"]);
+			expect(reopened.historyRevision(1)).toBe(1);
+			expect(reopened.buildHubSnapshot(2).agents).toEqual([]);
+		} finally { reopened.close(); }
+	});
+
+	test("migration never attributes mixed-room threads or unowned human notes to an active room", () => {
+		const file = join(makeTempDir(), "legacy.sqlite");
+		const old = new Database(file, { create: true });
+		old.exec(`CREATE TABLE agents(pane INTEGER PRIMARY KEY, alias TEXT UNIQUE, session_id INTEGER, updated_at INTEGER, parent_pane INTEGER REFERENCES agents(pane));
+			INSERT INTO agents VALUES (1,'one',1,0,NULL),(2,'two',2,0,1);
+			CREATE TABLE threads(id TEXT PRIMARY KEY, subject TEXT, auto_hops INTEGER, loop_guarded INTEGER, created_at INTEGER, updated_at INTEGER);
+			INSERT INTO threads VALUES ('a','one',0,0,0,0),('b','both',0,0,0,0),('c','note',0,0,0,0);
+			CREATE TABLE messages(id TEXT PRIMARY KEY, thread_id TEXT, in_reply_to TEXT, from_pane INTEGER, from_label TEXT, to_target TEXT, kind TEXT, body TEXT, meta_json TEXT, created_at INTEGER);
+			INSERT INTO messages VALUES ('1','a',NULL,1,'one','@note','fyi','known','{}',0),('2','b',NULL,1,'one','2','fyi','mixed','{}',0),('3','c',NULL,NULL,'human','@note','fyi','legacy','{}',0);
+			CREATE TABLE deliveries(id INTEGER PRIMARY KEY, message_id TEXT, target_pane INTEGER, status TEXT, mode TEXT, created_at INTEGER);
+			INSERT INTO deliveries VALUES(1,'2',2,'queued','push_now',0);`);
+		old.close();
+		const db = new IntercomDb(file);
+		try {
+			expect(db.getHistory(1).messages.map(m => m.body)).toEqual(["known"]);
+			expect(db.getHistory(2).messages).toEqual([]);
+			expect(db.getHistory(null).messages.map(m => m.body)).toEqual(["legacy", "mixed"]);
+			expect(db.getAgent(2)?.parent_pane).toBeNull();
+		} finally { db.close(); }
+	});
+});
 describe("Agent lineage and placement", () => {
 	test("MCP and HTTP preserve distinct parent and placement across sync, exit and restart", async () => {
 		const dir = makeTempDir();
@@ -555,6 +758,7 @@ describe("HTTP + SSE + Streamable MCP + Stdio Shim end-to-end", () => {
 			expect(await frame()).toBe(": ping");
 			const { service } = server;
 			service.registerAgent({ pane: 12, alias: "reviewer" });
+			service.registerAgent({ pane: 14 });
 			const root = await service.sendMessage({ to: 12, human: true, body: "Review", delivery: "inbox_only" });
 			const body = "已核对".repeat(200);
 			await service.sendMessage({ from_pane: 12, to: 14, thread_id: root.thread_id, in_reply_to: root.message_id, body, delivery: "inbox_only" });
@@ -606,7 +810,7 @@ describe("HTTP + SSE + Streamable MCP + Stdio Shim end-to-end", () => {
 		});
 		expect(syncRes.status).toBe(200);
 
-		// 3. Test direct handleMcpJsonRpc for tools/list (all 18 tools).
+		// 3. Discover the shared history tool via JSON-RPC.
 		const listResp = await handleMcpJsonRpc(
 			running.service,
 			{ jsonrpc: "2.0", id: 1, method: "tools/list" },
@@ -618,7 +822,7 @@ describe("HTTP + SSE + Streamable MCP + Stdio Shim end-to-end", () => {
 				? listResult.tools
 				: [];
 		expect(tools.length).toBe(MCP_TOOLS.length);
-		expect(tools.length).toBe(18);
+		expect(tools).toContainEqual(expect.objectContaining({ name: "intercom_history" }));
 
 		// 4. Spawn real stdio MCP shim inheriting TERN_PANE=777 and call intercom_whoami + intercom_register.
 		const binEntry = resolve(import.meta.dir, "../../bin/tern-intercom.ts");

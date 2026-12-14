@@ -28,12 +28,13 @@ export type ScopeChange = {
 type Edit = { text: string, cursor: number }
 type Reply = { id: string, thread: string, preview: string, pane: number? }
 type Draft = { text: string, cursor: number, images: { Record }, importing: boolean, dismissed: boolean, pick: number, undo: { Edit }, reply: Reply?, sending: boolean, error: string? }
-export type ChatState = {
-	target: Address?, label: string?, drafts: { [string]: Draft },
+type Composer = { target: Address?, label: string?, drafts: { [string]: Draft }, history_revision: number? }
+export type ChatState = Composer & {
+	rooms: { [string]: Composer },
 	thread: string?, menu: string?, active: string?, editing: boolean, connected: boolean,
 	expanded: { [string]: boolean },
 	-- Host-owned scope mirror; never persisted by `save`.
-	hub: { [string]: any }?, session_id: number?, history_revision: number?,
+	hub: { [string]: any }?, session_id: number?,
 }
 
 local MAX_IMAGES = 8
@@ -126,8 +127,7 @@ function M.set_compose_target(state: ChatState, target: ChatTarget)
 	state.editing = true
 end
 
-function M.init(saved: any?, pending_target: ChatTarget?): ChatState
-	local state: ChatState = { drafts = {}, expanded = {}, editing = false, connected = false }
+local function restore_composer(state: Composer, saved: any)
 	if type(saved) == "table" then
 		if type(saved.target) == "number" then state.target = saved.target end
 		if type(saved.label) == "string" then state.label = saved.label end
@@ -142,123 +142,76 @@ function M.init(saved: any?, pending_target: ChatTarget?): ChatState
 			end
 		end
 	end
+end
+
+function M.init(saved: any?, pending_target: ChatTarget?): ChatState
+	local state: ChatState = { drafts = {}, rooms = {}, expanded = {}, editing = false, connected = false }
+	restore_composer(state, saved)
+	if type(saved) == "table" and type(saved.rooms) == "table" then
+		for id, stored in pairs(saved.rooms) do
+			local room: Composer = { drafts = {}, history_revision = stored.history_revision }
+			restore_composer(room, stored)
+			state.rooms[id] = room
+		end
+	end
 	if pending_target then M.set_compose_target(state, pending_target) end
 	return state
 end
 
-local function reply_sender_exited(hub: Record?, pane: number?): boolean
-	if pane == nil then return false end
-	local a = agent_for(hub, pane)
-	return a ~= nil and a.state == "exited"
-end
-
-local function index_messages(hub: Record?): ({ [string]: boolean }, { [string]: boolean }, { [string]: boolean })
-	local ids: { [string]: boolean } = {}
-	local threads: { [string]: boolean } = {}
-	local gone: { [string]: boolean } = {}
-	for _, m in ipairs(messages(hub)) do
-		if type(m.id) == "string" then
-			ids[m.id] = true
-			if m.from_alive == false then gone[m.id] = true end
+local function save_composer(state: Composer): Record
+	local drafts: Record = {}
+	for address, d in pairs(state.drafts) do
+		if d.text ~= "" or #d.images > 0 then
+			drafts[address] = { text = d.text, reply = d.reply, images = d.images }
 		end
-		if type(m.thread_id) == "string" then threads[m.thread_id] = true end
 	end
-	return ids, threads, gone
+	return { target = if state.target ~= ALL then state.target else nil, label = state.label,
+		drafts = drafts, history_revision = state.history_revision }
 end
 
 function M.save(state: ChatState): Record
-	local drafts: Record = {}
-	local wants_reply_ids = false
-	for _, d in pairs(state.drafts) do
-		if d.reply ~= nil then
-			wants_reply_ids = true
-			break
+	local saved = save_composer(state)
+	local rooms: Record = {}
+	for id, room in pairs(state.rooms) do
+		local stored = save_composer(room)
+		if next(stored.drafts) ~= nil then rooms[id] = stored end
+	end
+	saved.rooms = rooms
+	return saved
+end
+
+function M.reconcile(state: ChatState, hub: Record, change: ScopeChange?)
+	local cleared = change and change.history_changed
+	if change and change.session_changed then
+		-- A block can be moved between sessions. Drafts and pending imports stay with their room.
+		if state.session_id ~= nil then
+			state.rooms[tostring(state.session_id)] = { drafts = state.drafts, target = state.target,
+				label = state.label, history_revision = state.history_revision }
 		end
+		local key = tostring(hub.session_id)
+		local room = state.rooms[key]
+		state.rooms[key] = nil
+		state.drafts = if room then room.drafts else {}
+		state.target = if room then room.target else nil
+		state.label = if room then room.label else nil
+		cleared = room ~= nil and room.history_revision ~= hub.history_revision
 	end
-	local ids: { [string]: boolean }? = nil
-	local gone: { [string]: boolean }? = nil
-	if wants_reply_ids and type(state.hub) == "table" then
-		local _threads: { [string]: boolean }
-		ids, _threads, gone = index_messages(state.hub)
+	if cleared or (change and change.session_changed) then
+		state.thread, state.menu, state.active = nil, nil, nil
+		table.clear(state.expanded)
 	end
+	-- The 30-message preview is not a deletion signal. An older live thread remains replyable.
 	for address, d in pairs(state.drafts) do
-		if d.text ~= "" or #d.images > 0 then
-			-- A reply save must never outlive its message or its exited sender.
-			local reply = d.reply
-			if reply ~= nil and ids ~= nil and (
-				not ids[reply.id]
-				or (gone ~= nil and gone[reply.id] == true)
-				or reply_sender_exited(state.hub, reply.pane)
-			) then
-				reply = nil
-			end
-			drafts[address] = { text = d.text, reply = reply, images = d.images }
-		end
-	end
-	-- Never silently restore a broadcast as the selected destination.
-	return { target = if state.target ~= ALL then state.target else nil, label = state.label, drafts = drafts }
-end
-
-local function move_target_to_note(state: ChatState)
-	local key = tostring(state.target or "")
-	local d = if key ~= "" then state.drafts[key] else nil
-	if d == nil then
-		state.target, state.label = nil, nil
-		return
-	end
-	-- A send or import still holds this draft; move it once that finishes.
-	if d.sending or d.importing then return end
-
-	local note = state.drafts[""]
-	if note == nil or (note.text == "" and #note.images == 0) then
-		state.drafts[""] = d
-	else
-		if d.text ~= "" then
-			note.text = if note.text == "" then d.text else note.text .. "\n" .. d.text
-		end
-		for _, image in ipairs(d.images) do
-			table.insert(note.images, image)
-		end
-		note.cursor = #note.text
-		if note.error == nil then note.error = d.error end
-		note.dismissed = false
-	end
-	state.drafts[key] = nil
-	state.target, state.label = nil, nil
-end
-
---- Drops reply/thread/expanded selections that no longer exist in the scoped snapshot.
---- Unsent draft text, images, and a still-valid recipient stay put.
-function M.reconcile(state: ChatState, hub: Record?, change: ScopeChange?)
-	if type(hub) ~= "table" then return end
-	local ids, threads, gone = index_messages(hub)
-	local validate = change ~= nil
-		and (change.session_changed == true or change.history_changed == true or change.initial == true)
-
-	for _, d in pairs(state.drafts) do
-		if d.reply ~= nil then
-			-- Drop a reply whose message left the snapshot or whose sender exited.
-			if gone[d.reply.id] == true
-				or reply_sender_exited(hub, d.reply.pane)
-				or (validate and not ids[d.reply.id])
-			then
+		if d.reply then
+			local peer = agent_for(hub, d.reply.pane or tonumber(address))
+			if cleared or not peer or peer.state == "exited" then
 				d.reply = nil
+			else
+				for _, m in ipairs(messages(hub)) do
+					if m.id == d.reply.id and m.from_alive == false then d.reply = nil; break end
+				end
 			end
 		end
-	end
-	if validate and state.thread ~= nil and not threads[state.thread] then state.thread = nil end
-	if validate and state.menu == THREAD and state.active ~= nil and state.active ~= "all" and not threads[state.active] then
-		state.menu, state.active = nil, nil
-	end
-	for id in pairs(state.expanded) do
-		if not ids[id] then state.expanded[id] = nil end
-	end
-	-- Only a real session change invalidates the recipient; an initial snapshot may still be
-	-- catching up with a just-opened chat target.
-	if change ~= nil and change.session_changed == true
-		and state.target ~= nil and agent_for(hub, state.target) == nil
-	then
-		move_target_to_note(state)
 	end
 end
 

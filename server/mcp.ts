@@ -48,7 +48,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_list_agents",
-		description: "List all live Tern managed agents (omp + ACP agents like agy/claude/codex/copilot) with state, alias, cwd, parent_pane and parked status.",
+		description: "List live agents in your Tern session (omp + ACP agents like agy/claude/codex/copilot) with state, alias, cwd, parent_pane and parked status.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -73,7 +73,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_spawn_agent",
-		description: "Launch a new Tern managed agent pane (omp, agy, claude, codex, copilot, pi-acp, or custom command) with an initial prompt. Children inherit the calling agent as parent and start parked by default. A park_error means the pane already exists; do not respawn.",
+		description: "Launch a new Tern managed agent pane (omp, agy, claude, codex, copilot, pi-acp, or custom command) with an initial prompt. Children inherit the calling agent as parent and start parked by default. A park_error or restore_error means the pane already exists; do not respawn.",
 		inputSchema: {
 			type: "object",
 			required: ["cwd", "prompt"],
@@ -107,7 +107,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_send",
-		description: "Send a message to another Tern agent (by pane id, alias, or '@all'). Actionable kinds ('request'/'handoff') auto-push when target is idle; 'fyi' goes to inbox silently.",
+		description: "Send a message to another Tern agent (by pane id, alias, or '@all'). Messages are visible to all agents in this session via intercom_history. Actionable kinds ('request'/'handoff') auto-push when target is idle; 'fyi' goes to inbox silently.",
 		inputSchema: {
 			type: "object",
 			required: ["body"],
@@ -128,6 +128,19 @@ export const MCP_TOOLS: McpToolDef[] = [
 				},
 				thread_id: { type: "string", description: "Existing thread id to continue." },
 				in_reply_to: { type: "string", description: "Message id being answered." },
+			},
+		},
+	},
+	{
+		name: "intercom_history",
+		description: "Read the shared message board in your Tern session, newest first. Includes full messages between peers, broadcasts, room notes and attachments, once per message. from_alive tells whether the original sender pane is still live here (null for non-agent posts). Does not acknowledge deliveries. Pass next_before_message_id as before_message_id until null.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			properties: {
+				thread_id: { type: "string", description: "Only messages from this thread." },
+				before_message_id: { type: "string", description: "Exclusive cursor for older messages." },
+				limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
 			},
 		},
 	},
@@ -305,26 +318,22 @@ export async function dispatchMcpTool(
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
 	const callerPane = ctx.pane ?? null;
 	try {
+		if (name === "intercom_whoami") return toolResult(service.whoami(callerPane));
+		const identity = callerPane ?? (name === "intercom_register" && typeof args.pane === "number" ? args.pane : null);
+		if (identity === null) return toolResult("No Tern pane detected. Register your pane first.", true);
+		const sessionId = service.resolveSession(identity);
 		switch (name) {
-			case "intercom_whoami":
-				return toolResult(service.whoami(callerPane));
-
 			case "intercom_register": {
-				const pane = typeof args.pane === "number" ? args.pane : callerPane;
-				if (!pane || !Number.isFinite(pane)) {
-					return toolResult(
-						"No pane id detected from TERN_PANE; pass explicit `pane` (check intercom_list_agents).",
-						true,
-					);
-				}
+				if (args.pane !== undefined && args.pane !== identity) throw new Error("Cannot override the caller pane");
 				const rec = service.registerAgent({
-					pane,
+					pane: identity,
 					parent: args.parent as SpawnAgentInput["parent"],
 					alias: typeof args.alias === "string" ? args.alias : undefined,
 					role: typeof args.role === "string" ? args.role : undefined,
 					tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
 					muted: typeof args.muted === "boolean" ? args.muted : undefined,
-				});
+				}, sessionId);
+				ctx.pane = identity;
 				return toolResult(rec);
 			}
 
@@ -332,7 +341,7 @@ export async function dispatchMcpTool(
 				const agents = await service.listAgents({
 					refresh: args.refresh !== false,
 					aliveOnly: args.include_exited !== true,
-				});
+				}, sessionId);
 				return toolResult({
 					caller_pane: callerPane,
 					count: agents.length,
@@ -347,7 +356,7 @@ export async function dispatchMcpTool(
 					last: typeof args.last === "number" ? args.last : undefined,
 					lines: typeof args.lines === "number" ? args.lines : undefined,
 					max_chars: typeof args.max_chars === "number" ? args.max_chars : undefined,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -363,7 +372,7 @@ export async function dispatchMcpTool(
 					parent: args.parent as SpawnAgentInput["parent"],
 					parked: args.parked as boolean | undefined,
 					how: args.how as SpawnAgentInput["how"],
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -371,7 +380,7 @@ export async function dispatchMcpTool(
 				const res = await service.controlAgent({
 					target: args.target as number | string,
 					action: args.action as AgentAction,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -386,8 +395,17 @@ export async function dispatchMcpTool(
 					delivery: args.delivery as DeliveryPreference | undefined,
 					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
 					in_reply_to: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
-				});
+				}, sessionId);
 				return toolResult(res);
+			}
+
+			case "intercom_history": {
+				if (args.limit !== undefined && typeof args.limit !== "number") throw new Error("Invalid history limit");
+				if (args.thread_id !== undefined && typeof args.thread_id !== "string") throw new Error("Invalid thread id");
+				if (args.before_message_id !== undefined && typeof args.before_message_id !== "string") throw new Error("Invalid history cursor");
+				return toolResult(service.db.getHistory(sessionId, {
+					limit: args.limit, thread_id: args.thread_id, before_message_id: args.before_message_id,
+				}));
 			}
 
 			case "intercom_inbox": {
@@ -397,13 +415,13 @@ export async function dispatchMcpTool(
 					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
 					unread_only: args.unread_only !== false,
 					limit: typeof args.limit === "number" ? args.limit : 30,
-				});
+				}, sessionId);
 				return toolResult({ pane: targetPane ?? null, count: items.length, messages: items });
 			}
 
 			case "intercom_ack": {
 				const ids = Array.isArray(args.message_ids) ? args.message_ids.map(String) : [];
-				const res = service.ackMessages(ids, callerPane ?? undefined);
+				const res = service.ackMessages(ids, callerPane ?? undefined, sessionId);
 				return toolResult(res);
 			}
 
@@ -415,7 +433,7 @@ export async function dispatchMcpTool(
 					pane: callerPane ?? undefined,
 					after_message_id: typeof args.after_message_id === "string" ? args.after_message_id : undefined,
 					timeout_ms: typeof args.timeout_ms === "number" ? args.timeout_ms : 60_000,
-				});
+				}, sessionId);
 				return toolResult(item ? { received: true, message: item } : { received: false, timed_out: true });
 			}
 
@@ -424,7 +442,7 @@ export async function dispatchMcpTool(
 					path: String(args.path ?? ""),
 					how: args.how as "default" | "beside" | "below" | "tab" | "pip" | "preview" | undefined,
 					set_default: args.set_default !== false,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -434,7 +452,7 @@ export async function dispatchMcpTool(
 					caller_pane: callerPane,
 					rows: typeof args.rows === "number" ? args.rows : undefined,
 					from: typeof args.from === "number" ? args.from : undefined,
-				});
+				}, sessionId);
 				return toolResult(snap);
 			}
 
@@ -448,7 +466,7 @@ export async function dispatchMcpTool(
 					due: typeof args.due === "string" ? args.due : undefined,
 					subtasks: Array.isArray(args.subtasks) ? (args.subtasks as string[]) : undefined,
 					notify: args.notify === true,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -466,7 +484,7 @@ export async function dispatchMcpTool(
 					tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
 					due: typeof args.due === "string" || args.due === false ? args.due : undefined,
 					notify: args.notify === true,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -479,7 +497,7 @@ export async function dispatchMcpTool(
 					owner: typeof args.owner === "string" ? args.owner : undefined,
 					lane: typeof args.lane === "string" ? args.lane : undefined,
 					notify_to: typeof args.notify_to === "string" ? args.notify_to : undefined,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -491,7 +509,7 @@ export async function dispatchMcpTool(
 					title: typeof args.title === "string" ? args.title : undefined,
 					lane: typeof args.lane === "string" ? args.lane : undefined,
 					position: typeof args.position === "number" ? args.position : undefined,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -503,7 +521,7 @@ export async function dispatchMcpTool(
 					focus: typeof args.focus === "boolean" ? args.focus : undefined,
 					query: (args.query as Record<string, unknown> | undefined) ?? undefined,
 					edits: Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : undefined,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -511,7 +529,7 @@ export async function dispatchMcpTool(
 				const res = await service.openDashboard({
 					how: typeof args.how === "string" ? args.how : undefined,
 					focus: typeof args.focus === "boolean" ? args.focus : undefined,
-				});
+				}, sessionId);
 				return toolResult(res);
 			}
 
@@ -548,7 +566,7 @@ export async function handleMcpJsonRpc(
 						version: "0.2.0",
 					},
 					instructions:
-						"Tern Intercom connects omp and ACP managed agents in Tern. Use intercom_whoami or intercom_list_agents to discover peers, intercom_send for messages, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
+						"Tern Intercom connects omp and ACP managed agents in Tern. Use intercom_whoami or intercom_list_agents to discover peers, intercom_history for the full shared session message board, intercom_send for messages, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
 				},
 			};
 		}

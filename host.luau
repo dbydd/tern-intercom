@@ -303,7 +303,7 @@ local function companion_api(
 	path: string,
 	body_tbl: any?,
 	cb: ((data: any?, err: string?) -> ())?,
-	block_pane: number?
+	block_pane: number
 )
 	local info = read_server()
 	if not info then
@@ -312,7 +312,7 @@ local function companion_api(
 		end
 		return
 	end
-	if block_pane ~= nil and info.version ~= EXPECTED_VERSION then
+	if info.version ~= EXPECTED_VERSION then
 		if cb then
 			cb(
 				nil,
@@ -322,12 +322,16 @@ local function companion_api(
 		return
 	end
 
+	local entry = mounted[block_pane]
+	if not entry or not entry.hub or entry.session_id == nil then
+		if cb then cb(nil, i18n.t(UNBOUND_NOTE_KEY, nil, UNBOUND_NOTE)) end
+		return
+	end
 	local headers: { [string]: string } = {
 		["X-Intercom-Token"] = info.token,
+		["X-Intercom-Block"] = tostring(block_pane),
+		["X-Tern-Session"] = tostring(entry.session_id),
 	}
-	if block_pane ~= nil then
-		headers["X-Intercom-Block"] = tostring(block_pane)
-	end
 	local body: string? = nil
 	if body_tbl ~= nil then
 		headers["Content-Type"] = "application/json"
@@ -435,7 +439,6 @@ local function apply_scope_hub(entry: BlockLink, snap: BlockHub)
 	local session_changed = prev_session ~= nil and prev_session ~= sid
 	local history_changed = prev_rev ~= nil and rev ~= nil and prev_rev ~= rev
 
-	set_block_scope(entry, sid, rev)
 	set_block_hub(entry, snap)
 	entry.connected = true
 	clear_note(entry)
@@ -452,6 +455,8 @@ local function apply_scope_hub(entry: BlockLink, snap: BlockHub)
 			agents_view.reconcile(entry.state, snap, change)
 		end
 	end
+	set_block_scope(entry, sid, rev)
+	if session_changed or history_changed then entry.cx:save() end
 	render_block(entry)
 end
 
@@ -888,6 +893,9 @@ tern.block.define("chat", {
 	end,
 	view = function(state: chat_view.ChatState, cx: BlockCx): BlockView
 		local entry = mounted[cx.pane]
+		if not state.hub then
+			return { main = tern.ui.col({ tern.ui.text({ tern.ui.span(if entry then entry.note or UNBOUND_NOTE else UNBOUND_NOTE, "muted") }) }) }
+		end
 		local built = chat_view.render(tern.ui, state, state.hub, {
 			connected = block_ready(entry),
 			cols = cx.cols,
@@ -910,12 +918,14 @@ tern.block.define("chat", {
 	key = function(state: chat_view.ChatState, key: Key, cx: BlockCx): boolean?
 		local entry = mounted[cx.pane]
 		state.connected = block_ready(entry)
+		if not state.connected then return end
 		return chat_view.on_key(state, key, if entry ~= nil then entry.hub else nil, make_chat_effects(cx, nil))
 	end,
 	event = function(state: chat_view.ChatState, ev: UiEvent, cx: BlockCx)
 		local win_key = if type(ev.window) == "string" then ev.window else nil
 		local entry = mounted[cx.pane]
 		state.connected = block_ready(entry)
+		if not state.connected then return end
 		chat_view.on_event(state, ev, if entry ~= nil then entry.hub else nil, make_chat_effects(cx, win_key))
 	end,
 	save = function(state: chat_view.ChatState): any

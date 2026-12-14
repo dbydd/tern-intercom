@@ -75,8 +75,8 @@ end
 local function observe_current_session(cx: WindowCx): (number?, boolean)
 	local sid, name = read_current_session(cx)
 	local changed = sid ~= current_session_id
-	tab_session_cache = rpc.build_tab_session_map(cx)
 	if changed then
+		tab_session_cache = rpc.build_tab_session_map(cx)
 		session_epoch += 1
 		current_session_id = sid
 		current_session_name = name
@@ -103,6 +103,12 @@ local function pane_session_id(cx: WindowCx, pane: number, tab_map: { [number]: 
 				return sid
 			end
 		end
+		-- A parked agent has no tab. Only the current room's roster can establish its owner.
+		if info.parked and last_hub and last_hub.session_id == current_session_id then
+			for _, agent in ipairs(last_hub.agents) do
+				if agent.pane == pane then return current_session_id end
+			end
+		end
 		return nil
 	end
 	return pane_session_cache[pane]
@@ -113,25 +119,6 @@ local function pane_is_current(cx: WindowCx, pane: number): boolean
 	local sid = current_session_id
 	local ps = pane_session_id(cx, pane)
 	return sid ~= nil and ps == sid
-end
-
-local function panes_in_session(cx: WindowCx, sid: number?, map: { [number]: number }): { [number]: boolean }
-	local set: { [number]: boolean } = {}
-	if sid == nil then
-		return set
-	end
-	local ok, panes = pcall(function()
-		return cx.session:panes()
-	end)
-	if not ok or type(panes) ~= "table" then
-		return set
-	end
-	for _, p in ipairs(panes) do
-		if type(p.pane) == "number" and type(p.tab) == "number" and map[p.tab] == sid then
-			set[p.pane] = true
-		end
-	end
-	return set
 end
 
 --- Pane/session pairs for every pane that still belongs to a tab. Parked panes are
@@ -240,6 +227,7 @@ local function read_server(force_reload: boolean?): util.ServerInfo?
 		return nil
 	end
 	local info = util.validate_server_info(decoded)
+	if info and info.version ~= 2 then return nil end
 	cached_server = info
 	return info
 end
@@ -793,7 +781,6 @@ local function post_sync(cx: WindowCx)
 	tab_session_cache = tab_map
 	local pane_sessions = collect_pane_sessions(cx, tab_map)
 	local session_ids = collect_session_ids(cx)
-	local session_panes = panes_in_session(cx, sid, tab_map)
 
 	local function send_payload(boards_arr: { any })
 		-- A session switch while the board awaitable ran invalidates this payload.
@@ -827,13 +814,7 @@ local function post_sync(cx: WindowCx)
 				for _, b in ipairs(list) do
 					-- Board discovery spans every session in the window; only boards
 					-- open in the current session belong in its snapshot.
-					local include = sid == nil
-					if type(b.pane) == "number" then
-						include = sid ~= nil and session_panes[b.pane] == true
-					elseif b.pane ~= nil then
-						include = false
-					end
-					if include then
+					if sid ~= nil and type(b.pane) == "number" and pane_session_cache[b.pane] == sid then
 						table.insert(arr, {
 							path = b.path,
 							pane = if b.pane ~= nil then b.pane else tern.json.null,
@@ -1326,12 +1307,15 @@ local function flow_spawn_agent(cx: WindowCx, selected_parent: number?)
 			if pinfo.kind == "agent" then parent = focused end
 		end
 	end
-	if selected_parent ~= nil and pane_session_id(cx, selected_parent) == scope_session then
+	if scope_session == nil or (selected_parent ~= nil and pane_session_id(cx, selected_parent) ~= scope_session) then
+		cx:toast("warning", i18n.t("errors.session_not_visible", nil, "That Tern session is not shown in this window"))
+		return
+	end
+	if selected_parent ~= nil then
 		local pinfo = cx.session:pane(selected_parent)
-		if pinfo ~= nil then
-			default_cwd = pinfo.cwd or default_cwd
-			if pinfo.kind == "agent" then parent = selected_parent end
-		end
+		if not pinfo then return end
+		default_cwd = pinfo.cwd or default_cwd
+		parent = selected_parent
 	end
 	if default_cwd == "" then
 		default_cwd = tern.getenv("HOME") or "/"
@@ -1382,6 +1366,8 @@ local function flow_spawn_agent(cx: WindowCx, selected_parent: number?)
 				end
 				if serr then
 					active_cx:toast("error", i18n.t("toast.spawn_failed", nil, "Spawn failed"), serr)
+				elseif type(data.restore_error) == "string" then
+					active_cx:toast("warning", i18n.t("toast.spawn_restore_failed", nil, "Agent started but the previous session could not be restored"), data.restore_error)
 				elseif type(data.park_error) == "string" then
 					active_cx:toast("warning", i18n.t("toast.spawn_unparked", nil, "Agent started but was not parked"), data.park_error)
 				else
@@ -1521,15 +1507,7 @@ local function flow_clear_history(cx: WindowCx)
 		return
 	end
 	local session_label = if current_session_name ~= "" then current_session_name else ("#" .. tostring(sid))
-	local hub = current_hub()
-	local queued = if hub ~= nil and type(hub.counts) == "table" and type(hub.counts.queued_deliveries) == "number"
-		then hub.counts.queued_deliveries
-		else 0
-	local scope_detail = i18n.t(
-		"flow.clear_history_confirm_detail",
-		{ name = session_label, queued = queued },
-		"Delete messages and threads of “{name}”, including {queued, plural, one {# queued message} other {# queued messages}} and history image copies. Original files and settings are kept."
-	)
+	local scope_detail = i18n.t("flow.clear_history_confirm_detail", nil, "Delete all messages, queued deliveries and image copies")
 
 	cx:pick({
 		items = {
@@ -1552,16 +1530,16 @@ local function flow_clear_history(cx: WindowCx)
 			"Clear Chat history for “{name}”?"
 		),
 		icon = "bell",
-		action = i18n.t("flow.action.clear_history", nil, "clear history"),
+		action = i18n.t("flow.action.choose", nil, "choose"),
 	}):next(function(choice, err, fresh_cx)
-		local active_cx = fresh_cx or cx
-		if err ~= nil or choice == nil or choice.cancel == true then
+		if err ~= nil or choice == nil or choice.confirm ~= true then
 			return
 		end
 		-- A switch while the confirmation was open must never clear another session.
 		if fresh_cx == nil then
 			return
 		end
+		local active_cx = fresh_cx
 		observe_current_session(fresh_cx)
 		if current_session_id ~= sid then
 			active_cx:toast(
@@ -1632,6 +1610,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local rest = string.sub(link.url, 17)
 	local path_part, query_part = string.match(rest, "^([^?]+)%??(.*)$")
 	local route = path_part or rest
+	if not pane_is_current(cx, link.pane) then return { handled = true } end
 
 	if route == "focus-chat" then
 		local recipient = string.match(query_part or "", "^pane=(%d+)$")

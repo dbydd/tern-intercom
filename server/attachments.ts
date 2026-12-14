@@ -304,6 +304,20 @@ function managedAttachmentsDir(dataDir: string): string {
 	return resolve(dataDir, "attachments");
 }
 
+/** Only remove the managed copy. Never follow a symlink or use a path from message metadata. */
+export function removeAttachment(dataDir: string, id: string): boolean {
+	if (!ATTACHMENT_ID_RE.test(id)) return false;
+	const dir = managedAttachmentsDir(dataDir);
+	if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return false;
+	for (const ext of ALLOWED_EXTENSIONS) {
+		const file = join(dir, id + "." + ext);
+		if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+			rmSync(file);
+			return true;
+		}
+	}
+	return false;
+}
 function ensureManagedDir(dataDir: string): string {
 	const dir = managedAttachmentsDir(dataDir);
 	mkdirSync(dir, { recursive: true });

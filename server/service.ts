@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
-import { resolveAttachment, type Attachment } from "./attachments.ts";
+import { removeAttachment, resolveAttachment, type Attachment } from "./attachments.ts";
+import { isSessionId } from "./types.ts";
 import { BoardQueue, resolveCardInSnapshot } from "./board-queue.ts";
 import { type WindowBridge, WindowBridgeError } from "./bridge.ts";
 import { IntercomDb, makeId } from "./db.ts";
@@ -7,6 +8,8 @@ import { DeliveryScheduler } from "./scheduler.ts";
 import type {
 	AgentRecord,
 	AgentState,
+	AgentSyncRow,
+	SessionId,
 	BoardDiscoveryRow,
 	BoardSnapshot,
 	DeliveryPreference,
@@ -90,7 +93,7 @@ export class IntercomService {
 	readonly bridge: WindowBridge;
 	readonly scheduler: DeliveryScheduler;
 	readonly boardQueue: BoardQueue;
-	private loadingBoard = false;
+	private readonly loadingBoards = new Set<SessionId>();
 
 	private readonly dataDir?: string;
 
@@ -109,64 +112,104 @@ export class IntercomService {
 	}
 
 	notifyHubChanged(): void {
-		this.bridge.scheduleHubBroadcast(() => this.db.buildHubSnapshot());
+		this.bridge.scheduleHubBroadcast(id => this.db.buildHubSnapshot(id));
 	}
 
-	getHubSnapshot(): HubSnapshot {
-		return this.db.buildHubSnapshot();
+	getHubSnapshot(sessionId: SessionId = null): HubSnapshot {
+		return this.db.buildHubSnapshot(sessionId);
+	}
+
+	// A pane is authoritative even when the window switches while the agent is working.
+	resolveSession(pane?: number | null, requested?: SessionId): SessionId {
+		if (pane == null) return requested ?? null;
+		if (!Number.isSafeInteger(pane) || pane <= 0) throw new Error("Invalid pane id");
+		const bound = this.bridge.sessionForPane(pane) ?? this.db.getAgent(pane)?.session_id;
+		if (bound == null && (this.bridge.hasNamedSessions() || requested != null)) {
+			throw new Error("Pane has no known Tern session yet");
+		}
+		if (requested !== undefined && requested !== (bound ?? null)) throw new Error("Pane belongs to a different session");
+		return bound ?? null;
+	}
+
+	private syncAgents(windowId: string, rows: AgentSyncRow[]): void {
+		for (const pane of this.db.syncWindowAgents(windowId, rows)) this.scheduler.cancel({ pane });
 	}
 
 	// ---- Window Sync & Events ----
 
 	async handleWindowSync(payload: WindowSyncPayload): Promise<HubSnapshot> {
-		this.bridge.updateSync(payload);
 		const windowId = payload.window_id || "default";
-		if (Array.isArray(payload.agents)) {
-			this.db.syncWindowAgents(windowId, payload.agents);
+		const rows = payload.agents ?? [];
+		for (const row of rows) {
+			if (row.session != null && !isSessionId(row.session)) throw new Error("Invalid agent session");
+			if (row.session == null && row.parked) row.session = this.db.getAgent(row.pane)?.session_id;
 		}
-		// Agent delivery must not wait for a board read.
-		void this.scheduler.flushAllIdle();
+		const sessionId = payload.session_id ?? rows.find(a => a.pane === payload.focused_pane || a.focused)?.session ?? null;
+		if (sessionId !== null && !isSessionId(sessionId)) throw new Error("Invalid window session");
+		this.bridge.updateSync(payload, sessionId);
+		if (payload.agents) this.syncAgents(windowId, rows);
+		// Include idle background agents without making their panes part of this window's visible session.
+		for (const row of rows) {
+			if (row.state === "idle" && (sessionId === null || row.session != null)) void this.scheduler.flushPane(row.pane);
+		}
+		this.notifyHubChanged();
 		if (Array.isArray(payload.boards)) {
-			let path = this.db.getSettings().default_board_path;
+			let path = this.db.getSettings(sessionId).default_board_path;
 			if (!path) {
 				const board = payload.boards.find((b) => b.open) ?? payload.boards[0];
 				if (board?.path) {
 					path = board.path;
-					this.db.updateSettings({ default_board_path: path });
+					this.db.updateSettings({ default_board_path: path }, sessionId);
 				}
 			}
 			// Only the default path survives a Companion restart. Restore the widget without opening a pane.
-			if (path && !this.db.getCachedBoard() && !this.loadingBoard) {
-				this.loadingBoard = true;
+			if (path && !this.db.getCachedBoard(sessionId) && !this.loadingBoards.has(sessionId)) {
+				this.loadingBoards.add(sessionId);
 				try {
-					const snapshot = await this.bridge.callRpc<BoardSnapshot>("board.read", { board: path, rows: 500 }, { timeoutMs: 10_000 });
-					if (!this.db.getCachedBoard() && this.db.getSettings().default_board_path === path) {
-						this.db.setCachedBoard(snapshot);
+					const snapshot = await this.bridge.callRpc<BoardSnapshot>("board.read", { board: path, rows: 500 }, { sessionId, timeoutMs: 10_000 });
+					if (!this.db.getCachedBoard(sessionId) && this.db.getSettings(sessionId).default_board_path === path) {
+						this.db.setCachedBoard(snapshot, sessionId);
+						this.notifyHubChanged();
 					}
 				} catch (error) {
 					// An unavailable board must not disconnect the window or hide agent updates.
 					if (!(error instanceof WindowBridgeError)) throw error;
 				} finally {
-					this.loadingBoard = false;
+					this.loadingBoards.delete(sessionId);
 				}
 			}
 		}
-		this.notifyHubChanged();
-		return this.db.buildHubSnapshot();
+		return this.db.buildHubSnapshot(sessionId);
 	}
 
 	async handleWindowEvent(ev: WindowEventPayload): Promise<void> {
 		const windowId = ev.window_id || "default";
 		const p = ev.payload ?? {};
 		const pane = typeof p.pane === "number" ? p.pane : undefined;
+		const session = isSessionId(p.session) ? p.session : undefined;
+		const current = isSessionId(ev.session_id) ? ev.session_id : undefined;
+		if (pane !== undefined && (ev.type === "agent_state" || ev.type === "agent_finished")) {
+			const agent = this.db.getAgent(pane);
+			if (agent?.session_id != null && session !== undefined && agent.session_id !== session) return;
+			if (!agent && session === undefined && current !== undefined) return;
+		}
 
 		switch (ev.type) {
+			case "session_ended": {
+				if (session === undefined) throw new Error("Missing ended session id");
+				this.db.endSession(session);
+				this.scheduler.cancel({ sessionId: session });
+				this.bridge.endSession(session);
+				this.notifyHubChanged();
+				break;
+			}
 			case "focus": {
-				this.bridge.noteWindowActivity(ev.conn_id, { pane, activeAt: ev.at ?? Date.now() });
+				this.bridge.noteWindowActivity(ev.conn_id, { pane, current, session: session ?? current, activeAt: ev.at ?? Date.now() });
+				this.notifyHubChanged();
 				break;
 			}
 			case "pane_created": {
-				this.bridge.noteWindowActivity(ev.conn_id, { pane, activeAt: ev.at ?? Date.now() });
+				this.bridge.noteWindowActivity(ev.conn_id, { pane, session, activeAt: ev.at ?? Date.now() });
 				this.notifyHubChanged();
 				break;
 			}
@@ -184,7 +227,7 @@ export class IntercomService {
 					const newState = p.new as AgentState;
 					this.bridge.noteWindowActivity(ev.conn_id, { pane });
 					this.db.updateAgentState(pane, newState, {
-						window_id: windowId,
+						window_id: windowId, session_id: session,
 						last_message: typeof p.last_message === "string" ? p.last_message : undefined,
 						delivery_error:
 							p.delivery_error === null
@@ -207,7 +250,7 @@ export class IntercomService {
 					const result = typeof p.result === "string" ? p.result : "done";
 					const nextState: AgentState = result === "exited" || result === "closed" ? "exited" : "idle";
 					this.db.updateAgentState(pane, nextState, {
-						window_id: windowId,
+						window_id: windowId, session_id: session,
 						last_message: typeof p.last_message === "string" ? p.last_message : undefined,
 						alive: nextState !== "exited",
 					});
@@ -221,23 +264,20 @@ export class IntercomService {
 
 	// ---- Agents ----
 
-	async listAgents(opts: { refresh?: boolean; aliveOnly?: boolean } = {}): Promise<AgentRecord[]> {
-		if (opts.refresh && this.bridge.connectionCount() > 0) {
+	async listAgents(opts: { refresh?: boolean; aliveOnly?: boolean } = {}, sessionId: SessionId = null): Promise<AgentRecord[]> {
+		const connection = opts.refresh ? this.bridge.selectConnection(undefined, sessionId, true) : null;
+		if (connection) {
 			try {
-				const res = await this.bridge.callRpc<{ agents?: Array<Record<string, unknown>> }>(
-					"agents.list",
-					{},
-					{ timeoutMs: 5_000 },
-				);
-				if (res && Array.isArray(res.agents)) {
-					const conn = this.bridge.selectConnection();
-					this.db.syncWindowAgents(conn?.windowId ?? "default", res.agents as never);
+				const res = await this.bridge.callRpc<{ agents: AgentSyncRow[] }>("agents.list", {}, { connection, timeoutMs: 5_000 });
+				if (Array.isArray(res.agents)) {
+					this.syncAgents(connection.windowId, res.agents);
+					this.notifyHubChanged();
 				}
-			} catch {
-				// Fall back to cached SQLite rows if window RPC fails.
+			} catch (error) {
+				if (!(error instanceof WindowBridgeError)) throw error;
 			}
 		}
-		return this.db.listAgents({ aliveOnly: opts.aliveOnly ?? true });
+		return this.db.listAgents({ aliveOnly: opts.aliveOnly ?? true, sessionId });
 	}
 
 	whoami(callerPane?: number | null): {
@@ -250,7 +290,7 @@ export class IntercomService {
 			return { pane: null, agent: null, unread_count: 0, queued_count: 0 };
 		}
 		const agent = this.db.getAgent(callerPane);
-		const unread = this.db.listInbox({ pane: callerPane, unread_only: true, limit: 200 });
+		const unread = this.db.listInbox({ pane: callerPane, unread_only: true, limit: 200, sessionId: agent?.session_id });
 		const queued = this.db.listQueuedPushDeliveries(callerPane);
 		return {
 			pane: callerPane,
@@ -260,11 +300,11 @@ export class IntercomService {
 		};
 	}
 
-	private resolveParent(parent: string | number | null) {
+	private resolveParent(parent: string | number | null, sessionId: SessionId) {
 		if (parent === null) return null;
 		const agent = typeof parent === "number" ? this.db.getAgent(parent)
-			: typeof parent === "string" ? this.db.getAgentByAlias(parent.trim()) : null;
-		if (!agent?.alive || agent.state === "exited") throw new Error("Parent must be a live agent pane or exact alias");
+			: typeof parent === "string" ? this.db.getAgentByAlias(parent.trim(), sessionId) : null;
+		if (!agent?.alive || agent.session_id !== sessionId || agent.state === "exited") throw new Error("Parent must be a live agent pane or exact alias in this session");
 		return agent.pane;
 	}
 
@@ -276,42 +316,51 @@ export class IntercomService {
 		tags?: string[];
 		muted?: boolean;
 		cwd?: string | null;
-	}): AgentRecord {
-		const parent_pane = input.parent === undefined ? undefined : this.resolveParent(input.parent);
-		const record = this.db.registerAgent(input.pane, { ...input, parent_pane });
+	}, requested?: SessionId): AgentRecord {
+		const sessionId = this.resolveSession(input.pane, requested);
+		const parent_pane = input.parent === undefined ? undefined : this.resolveParent(input.parent, sessionId);
+		const record = this.db.registerAgent(input.pane, { ...input, session_id: sessionId, parent_pane });
 		this.notifyHubChanged();
 		return record;
 	}
 
-	async spawnAgent(input: SpawnAgentInput) {
+	async spawnAgent(input: SpawnAgentInput, requested?: SessionId) {
+		const sessionId = this.resolveSession(input.caller_pane, requested);
 		if (!input.cwd?.trim()) throw new Error("cwd is required");
 		if (!input.prompt?.trim()) throw new Error("prompt is required");
 		if (input.parked !== undefined && typeof input.parked !== "boolean") throw new Error("parked must be a boolean");
 		const alias = input.alias?.trim() || null;
-		if (alias && this.db.getAgentByAlias(alias)?.alive) throw new Error("Agent alias already in use: " + alias);
+		if (alias && this.db.getAgentByAlias(alias, sessionId)?.alive) throw new Error("Agent alias already in use: " + alias);
 		const caller = input.parent === undefined && input.caller_pane ? this.db.getAgent(input.caller_pane) : null;
-		const parent_pane = input.parent !== undefined ? this.resolveParent(input.parent)
+		const parent_pane = input.parent !== undefined ? this.resolveParent(input.parent, sessionId)
 			: caller?.alive && caller.state !== "exited" ? caller.pane : null;
 		const command = resolveAgentPresetCommand(input.agent, input.command);
 		const wantPark = input.parked ?? (parent_pane !== null);
-		const conn = this.bridge.selectConnection();
-		const res = await this.bridge.callRpc<{ pane: number; parked: boolean; park_error?: string }>("agents.start", {
+		const conn = this.bridge.selectConnection(input.caller_pane ?? parent_pane ?? undefined, sessionId, true);
+		if (!conn) throw new WindowBridgeError("NO_WINDOW", "No Tern window can start an agent in the caller's session");
+		const res = await this.bridge.callRpc<{
+			pane: number; parked: boolean; park_error?: string; session_id?: number; restore_error?: string;
+		}>("agents.start", {
 			prompt: input.prompt, cwd: input.cwd, command, how: input.how, parked: wantPark,
-		}, { timeoutMs: 15_000 });
+		}, { connection: conn, sessionId, timeoutMs: 15_000 });
 		const pane = res.pane;
 		if (!Number.isSafeInteger(pane) || pane <= 0 || pane === parent_pane) {
 			throw new Error("agents.start did not return a valid new pane id");
 		}
-		if (conn) this.bridge.noteWindowActivity(conn.connId, { pane });
+		const observed = this.db.getAgent(pane)?.session_id;
+		if ((res.session_id != null && res.session_id !== sessionId) || (observed != null && observed !== sessionId)) {
+			throw new Error(`Started pane ${pane} reported another session. Check it before retrying.`);
+		}
+		this.bridge.noteWindowActivity(conn.connId, { pane, session: sessionId ?? undefined });
 		const parked = res.parked === true;
 		this.db.updateAgentState(pane, "working", {
-			window_id: conn?.windowId ?? "default", cwd: input.cwd, command, alive: true,
+			window_id: conn.windowId, session_id: sessionId, cwd: input.cwd, command, alive: true,
 		});
 		this.db.setPlacement(pane, parked);
 		this.db.registerAgent(pane, { parent_pane, alias: alias ?? undefined, role: input.role });
 		this.notifyHubChanged();
 		const park_error = wantPark && !parked ? res.park_error ?? "Window did not confirm parking" : undefined;
-		return { pane, parent_pane, parked, park_error, alias, command: command ?? null };
+		return { pane, session_id: sessionId, parent_pane, parked, park_error, restore_error: res.restore_error, alias, command: command ?? null };
 	}
 
 	async readAgent(input: {
@@ -319,12 +368,10 @@ export class IntercomService {
 		last?: number;
 		lines?: number;
 		max_chars?: number;
-	}): Promise<Record<string, unknown>> {
-		const agent = this.db.resolveAgent(input.target);
-		const pane = agent?.pane ?? (typeof input.target === "number" ? input.target : Number(input.target));
-		if (!Number.isFinite(pane)) {
-			throw new Error(`Could not resolve target agent "${input.target}"`);
-		}
+	}, sessionId: SessionId = null): Promise<Record<string, unknown>> {
+		const agent = this.db.resolveAgent(input.target, sessionId);
+		if (!agent?.alive) throw new Error(`Could not resolve live agent "${input.target}" in this session`);
+		const pane = agent.pane;
 		return this.bridge.callRpc<Record<string, unknown>>(
 			"agents.read",
 			{
@@ -333,19 +380,17 @@ export class IntercomService {
 				lines: input.lines ?? 80,
 				max_chars: input.max_chars ?? 16_000,
 			},
-			{ pane, timeoutMs: 10_000 },
+			{ pane, sessionId, timeoutMs: 10_000 },
 		);
 	}
 
 	async controlAgent(input: {
 		target: number | string;
 		action: AgentAction;
-	}): Promise<Record<string, unknown>> {
-		const agent = this.db.resolveAgent(input.target);
-		const pane = agent?.pane ?? (typeof input.target === "number" ? input.target : Number(input.target));
-		if (!Number.isFinite(pane)) {
-			throw new Error(`Could not resolve target agent "${input.target}"`);
-		}
+	}, sessionId: SessionId = null): Promise<Record<string, unknown>> {
+		const agent = this.db.resolveAgent(input.target, sessionId);
+		if (!agent?.alive) throw new Error(`Could not resolve live agent "${input.target}" in this session`);
+		const pane = agent.pane;
 
 		if (input.action === "mute" || input.action === "unmute") {
 			const updated = this.db.setAgentMuted(pane, input.action === "mute");
@@ -358,14 +403,14 @@ export class IntercomService {
 
 		const action = input.action;
 		if (action === "focus" || action === "park" || action === "unpark") {
-			await this.bridge.callRpc("layout." + action, { pane }, { pane, timeoutMs: 10_000 });
+			await this.bridge.callRpc("layout." + action, { pane }, { pane, sessionId, timeoutMs: 10_000 });
 			const parked = action === "park";
 			this.db.setPlacement(pane, parked);
 			this.notifyHubChanged();
 			return { ok: true, pane, action, parked };
 		}
 		if (action !== "interrupt" && action !== "stop") throw new Error("Unknown agent action");
-		await this.bridge.callRpc("agents." + action, { pane }, { pane, timeoutMs: 10_000 });
+		await this.bridge.callRpc("agents." + action, { pane }, { pane, sessionId, timeoutMs: 10_000 });
 		if (action === "stop") {
 			this.db.markPaneClosed(pane);
 			this.notifyHubChanged();
@@ -375,7 +420,8 @@ export class IntercomService {
 
 	// ---- Messaging ----
 
-	async sendMessage(input: SendMessageInput): Promise<SendMessageResult> {
+	async sendMessage(input: SendMessageInput, requested?: SessionId): Promise<SendMessageResult> {
+		const sessionId = this.resolveSession(input.from_pane, requested);
 		const body = input.body?.trim() ?? "";
 		const refs = input.meta?.attachments;
 		let attachments: Attachment[] | undefined;
@@ -384,13 +430,14 @@ export class IntercomService {
 			if (!dir || !Array.isArray(refs) || refs.length > 8) throw new Error("Expected up to eight managed images");
 			attachments = refs.map(ref => {
 				if (typeof ref?.id !== "string") throw new Error("Missing attachment id");
+				if (!this.db.ownsAttachment(ref.id, sessionId)) throw new Error("Unknown attachment in this session");
 				return resolveAttachment(dir, ref.id);
 			});
 		}
 		if (!body && !attachments?.length) throw new Error("body or attachment is required");
 
 		const pref: DeliveryPreference = input.delivery ?? "auto";
-		const settings = this.db.getSettings();
+		const settings = this.db.getSettings(sessionId);
 
 		// Determine sender label.
 		const senderAgent = input.from_pane ? this.db.getAgent(input.from_pane) : null;
@@ -409,8 +456,8 @@ export class IntercomService {
 			const byPane = new Map<number, AgentRecord>();
 			for (const address of input.targets) {
 				const agent = typeof address === "number" ? this.db.getAgent(address)
-					: typeof address === "string" && address !== "@all" ? this.db.getAgentByAlias(address.trim()) : null;
-				if (!agent?.alive || agent.state === "exited") throw new Error("Unknown or offline recipient: " + address);
+					: typeof address === "string" && address !== "@all" ? this.db.getAgentByAlias(address.trim(), sessionId) : null;
+				if (!agent?.alive || agent.session_id !== sessionId || agent.state === "exited") throw new Error("Unknown or offline recipient: " + address);
 				byPane.set(agent.pane, agent);
 			}
 			targets = [...byPane.values()];
@@ -423,32 +470,28 @@ export class IntercomService {
 				targets = [];
 			} else if (toRaw === "@all" || toRaw === "all" || toRaw === "*") {
 				targets = this.db
-					.listAgents({ aliveOnly: true })
+					.listAgents({ aliveOnly: true, sessionId })
 					.filter((a) => input.from_pane === undefined || input.from_pane === null || a.pane !== input.from_pane);
 			} else {
-				const resolved = this.db.resolveAgent(input.to);
-				if (!resolved) {
-					// Allow explicit numeric pane ID even if not yet synced.
-					const numeric = typeof input.to === "number" ? input.to : /^\d+$/.test(toRaw) ? Number(toRaw) : NaN;
-					if (!Number.isFinite(numeric)) {
-						throw new Error(`Unknown target agent "${toRaw}". Run intercom_list_agents to see available peers.`);
-					}
-					targets = [this.db.updateAgentState(numeric, "idle", { alive: true })];
-				} else {
-					targets = [resolved];
-				}
+				const resolved = this.db.resolveAgent(input.to, sessionId);
+				if (!resolved?.alive || resolved.state === "exited") throw new Error("Unknown or offline recipient: " + toRaw);
+				targets = [resolved];
 			}
 		}
 		const kind: MessageKind = input.kind ?? (toRaw === "@note" ? "fyi" : input.in_reply_to ? "reply" : "request");
 		// Resolve or create thread + apply Loop Guard.
-		const threadId = input.thread_id?.trim() || makeId("thr");
-		this.db.ensureThread(threadId, body.slice(0, 80));
+		const replyThread = input.in_reply_to ? this.db.messageThread(input.in_reply_to, sessionId) : undefined;
+		if (input.in_reply_to && (!replyThread || (input.thread_id && input.thread_id.trim() !== replyThread))) {
+			throw new Error("Reply must refer to a message in the same session and thread");
+		}
+		const threadId = input.thread_id?.trim() || replyThread || makeId("thr");
+		const thread = this.db.ensureThread(threadId, body.slice(0, 80), Date.now(), sessionId);
 
 		let loopGuarded = false;
 		if (input.human) {
-			this.db.resetThreadLoopGuard(threadId);
+			this.db.resetThreadLoopGuard(threadId, sessionId);
 		} else if (kind !== "fyi" && kind !== "board_event" && pref !== "inbox_only") {
-			const updatedThread = this.db.incrementThreadHops(threadId, settings.max_auto_hops);
+			const updatedThread = this.db.incrementThreadHops(thread, settings.max_auto_hops);
 			if (updatedThread.loop_guarded) {
 				loopGuarded = true;
 			}
@@ -471,7 +514,7 @@ export class IntercomService {
 		for (const target of targets) {
 			const resolvedMode = loopGuarded
 				? { mode: "inbox_only" as const, skipPushBecauseWaiter: false }
-				: this.scheduler.resolveDeliveryMode(kind, pref, { threadId, targetPane: target.pane });
+				: this.scheduler.resolveDeliveryMode(kind, pref, { threadId, targetPane: target.pane, sessionId });
 
 			const initialStatus = resolvedMode.skipPushBecauseWaiter
 				? "delivered"
@@ -501,7 +544,7 @@ export class IntercomService {
 				acked_at: delivery.acked_at,
 			};
 
-			const resolvedWaiters = this.scheduler.resolveWaiters(inboxItem);
+			const resolvedWaiters = this.scheduler.resolveWaiters(inboxItem, sessionId);
 			if (resolvedWaiters > 0 && delivery.status !== "delivered") {
 				this.db.markDeliveriesStatus([delivery.id], "delivered");
 			}
@@ -528,7 +571,7 @@ export class IntercomService {
 					level: "info",
 					text: `Intercom loop guard triggered on ${threadId}`,
 					sub: `Auto-push downgraded to inbox_only after ${settings.max_auto_hops} hops.`,
-				})
+				}, { sessionId })
 				.catch(() => {});
 		}
 
@@ -536,7 +579,7 @@ export class IntercomService {
 
 		// Trigger non-blocking flush for eligible panes and reflect any immediate state change.
 		for (const item of panesToFlush) {
-			await this.scheduler.flushPane(item.pane, { allowBusyPushNow: item.allowBusyPushNow });
+			await this.scheduler.flushPane(item.pane, { sessionId, allowBusyPushNow: item.allowBusyPushNow });
 		}
 
 		// Refresh final statuses in response.
@@ -561,12 +604,16 @@ export class IntercomService {
 		thread_id?: string;
 		unread_only?: boolean;
 		limit?: number;
-	}): InboxItem[] {
+	}, requested?: SessionId): InboxItem[] {
+		const sessionId = this.resolveSession(opts.pane, requested);
 		let pane = opts.pane;
-		if (pane === undefined && opts.alias) {
-			pane = this.db.resolveAgent(opts.alias)?.pane;
+		if (opts.alias !== undefined) {
+			const found = this.db.resolveAgent(opts.alias, sessionId);
+			if (!found || (pane !== undefined && pane !== found.pane)) return [];
+			pane = found.pane;
 		}
 		return this.db.listInbox({
+			sessionId,
 			pane,
 			thread_id: opts.thread_id,
 			unread_only: opts.unread_only,
@@ -574,8 +621,8 @@ export class IntercomService {
 		});
 	}
 
-	ackMessages(messageIds: string[], pane?: number): { acked: number } {
-		const acked = this.db.ackMessages(messageIds, pane);
+	ackMessages(messageIds: string[], pane?: number, requested?: SessionId): { acked: number } {
+		const acked = this.db.ackMessages(messageIds, pane, this.resolveSession(pane, requested));
 		this.notifyHubChanged();
 		return { acked };
 	}
@@ -585,16 +632,42 @@ export class IntercomService {
 		pane?: number;
 		after_message_id?: string;
 		timeout_ms?: number;
-	}): Promise<InboxItem | null> {
-		return this.scheduler.waitForReply(opts);
+	}, requested?: SessionId): Promise<InboxItem | null> {
+		const sessionId = this.resolveSession(opts.pane, requested);
+		const thread = this.db.getThread(opts.thread_id);
+		if (thread && thread.session_id !== sessionId) throw new Error("Unknown thread in this session");
+		if (opts.after_message_id && this.db.messageThread(opts.after_message_id, sessionId) !== opts.thread_id) {
+			throw new Error("Invalid reply cursor for this thread");
+		}
+		return this.scheduler.waitForReply({ ...opts, sessionId });
 	}
 
-	async flushQueued(pane?: number): Promise<{ pushed: number }> {
+	clearHistory(sessionId: SessionId) {
+		const { images, ...counts } = this.db.clearHistory(sessionId);
+		this.scheduler.cancel({ sessionId });
+		this.notifyHubChanged();
+		let attachments = 0;
+		let attachment_errors = 0;
+		if (this.dataDir) {
+			for (const image of images) {
+				try {
+					if (removeAttachment(this.dataDir, image.id)) attachments++;
+				} catch (error) {
+					attachment_errors++;
+					console.warn("Could not remove managed image", image.id, error);
+				}
+			}
+		}
+		return { ...counts, attachments, attachment_errors };
+	}
+
+	async flushQueued(pane?: number, requested?: SessionId): Promise<{ pushed: number }> {
+		const sessionId = this.resolveSession(pane, requested);
 		if (pane !== undefined) {
-			const pushed = await this.scheduler.flushPane(pane, { force: true });
+			const pushed = await this.scheduler.flushPane(pane, { sessionId, force: true });
 			return { pushed };
 		}
-		const pushed = await this.scheduler.flushAllIdle({ force: true });
+		const pushed = await this.scheduler.flushAllIdle(sessionId, { force: true });
 		return { pushed };
 	}
 
@@ -605,55 +678,55 @@ export class IntercomService {
 		max_auto_hops?: number;
 		default_board_path?: string | null;
 		reset_thread_id?: string;
-	}): IntercomSettings {
-		const updated = this.db.updateSettings(patch);
-		if (patch.reset_thread_id) {
-			this.db.resetThreadLoopGuard(patch.reset_thread_id);
+	}, sessionId: SessionId = null): IntercomSettings {
+		if (patch.reset_thread_id && !this.db.resetThreadLoopGuard(patch.reset_thread_id, sessionId)) {
+			throw new Error("Unknown thread in this session");
 		}
+		const updated = this.db.updateSettings(patch, sessionId);
 		this.notifyHubChanged();
 		if (patch.auto_push_paused === false) {
-			void this.scheduler.flushAllIdle();
+			void this.scheduler.flushAllIdle(sessionId);
 		}
 		return updated;
 	}
 
 	// ---- Shared Kanban Board (reusing Tern cx.board) ----
 
-	resolveBoardSpec(board?: string | number, callerPane?: number | null): string | number {
+	resolveBoardSpec(board?: string | number, callerPane?: number | null, sessionId: SessionId = null): string | number {
 		if (board !== undefined && board !== null && String(board).trim().length > 0) {
 			return board;
 		}
-		const settings = this.db.getSettings();
+		const settings = this.db.getSettings(sessionId);
 		if (settings.default_board_path) return settings.default_board_path;
 		const caller = callerPane ? this.db.getAgent(callerPane) : null;
 		if (caller?.cwd) return resolve(caller.cwd, "TODO.md");
-		const firstAlive = this.db.listAgents({ aliveOnly: true }).find((a) => a.cwd);
+		const firstAlive = this.db.listAgents({ aliveOnly: true, sessionId }).find((a) => a.cwd);
 		if (firstAlive?.cwd) return resolve(firstAlive.cwd, "TODO.md");
 		return "TODO.md";
 	}
 
-	async listBoards(): Promise<{ boards: BoardDiscoveryRow[] }> {
-		return this.bridge.callRpc<{ boards: BoardDiscoveryRow[] }>("board.list", {}, { timeoutMs: 10_000 });
+	async listBoards(sessionId: SessionId = null): Promise<{ boards: BoardDiscoveryRow[] }> {
+		return this.bridge.callRpc<{ boards: BoardDiscoveryRow[] }>("board.list", {}, { sessionId, timeoutMs: 10_000 });
 	}
 
 	async openBoard(input: {
 		path: string;
 		how?: "default" | "beside" | "below" | "tab" | "pip" | "preview";
 		set_default?: boolean;
-	}): Promise<{ pane: number; path: string; snapshot?: BoardSnapshot }> {
+	}, sessionId: SessionId = null): Promise<{ pane: number; path: string; snapshot?: BoardSnapshot }> {
 		const res = await this.bridge.callRpc<{ pane: number; path: string }>(
 			"board.open",
 			{ path: input.path, how: input.how ?? "beside" },
-			{ timeoutMs: 15_000 },
+			{ sessionId, timeoutMs: 15_000 },
 		);
 		const boardPath = res.path || input.path;
 		if (input.set_default !== false) {
-			this.db.updateSettings({ default_board_path: boardPath });
+			this.db.updateSettings({ default_board_path: boardPath }, sessionId);
 		}
 		let snapshot: BoardSnapshot | undefined;
 		try {
-			snapshot = await this.bridge.callRpc<BoardSnapshot>("board.read", { board: res.pane, rows: 500 }, { timeoutMs: 10_000 });
-			this.db.setCachedBoard(snapshot);
+			snapshot = await this.bridge.callRpc<BoardSnapshot>("board.read", { board: res.pane, rows: 500 }, { sessionId, timeoutMs: 10_000 });
+			this.db.setCachedBoard(snapshot, sessionId);
 		} catch {
 			// Fresh unsaved board might still be empty.
 		}
@@ -667,8 +740,8 @@ export class IntercomService {
 		rows?: number;
 		from?: number;
 		max_chars?: number;
-	}): Promise<BoardSnapshot> {
-		const spec = this.resolveBoardSpec(input.board, input.caller_pane);
+	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<BoardSnapshot> {
+		const spec = this.resolveBoardSpec(input.board, input.caller_pane, sessionId);
 		const snap = await this.bridge.callRpc<BoardSnapshot>(
 			"board.read",
 			{
@@ -677,9 +750,9 @@ export class IntercomService {
 				from: input.from,
 				max_chars: input.max_chars,
 			},
-			{ timeoutMs: 10_000 },
+			{ sessionId, timeoutMs: 10_000 },
 		);
-		this.db.setCachedBoard(snap);
+		this.db.setCachedBoard(snap, sessionId);
 		this.notifyHubChanged();
 		return snap;
 	}
@@ -694,8 +767,8 @@ export class IntercomService {
 		subtasks?: Array<string | { text: string; done?: boolean }>;
 		notify?: boolean;
 		from_label?: string;
-	}): Promise<{ card_id: string; snapshot: BoardSnapshot }> {
-		const spec = this.resolveBoardSpec(input.board, input.caller_pane);
+	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<{ card_id: string; snapshot: BoardSnapshot }> {
+		const spec = this.resolveBoardSpec(input.board, input.caller_pane, sessionId);
 		return this.boardQueue.run(String(spec), async () => {
 			const res = await this.bridge.callRpc<{ card_id: string; snapshot: BoardSnapshot }>(
 				"board.add",
@@ -707,11 +780,11 @@ export class IntercomService {
 					due: input.due,
 					subtasks: input.subtasks,
 				},
-				{ timeoutMs: 15_000 },
+				{ sessionId, timeoutMs: 15_000 },
 			);
-			if (res.snapshot) this.db.setCachedBoard(res.snapshot);
+			if (res.snapshot) this.db.setCachedBoard(res.snapshot, sessionId);
 			if (input.notify) {
-				await this.emitBoardEvent(input.from_label ?? "board", `Added card "${input.text}" in lane "${input.lane}"`, input.caller_pane);
+				await this.emitBoardEvent(sessionId, input.from_label ?? "board", `Added card "${input.text}" in lane "${input.lane}"`, input.caller_pane);
 			}
 			this.notifyHubChanged();
 			return res;
@@ -732,13 +805,13 @@ export class IntercomService {
 		due?: string | false;
 		notify?: boolean;
 		from_label?: string;
-	}): Promise<{ ok: boolean; card_id: string; snapshot: BoardSnapshot }> {
-		const spec = this.resolveBoardSpec(input.board, input.caller_pane);
+	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<{ ok: boolean; card_id: string; snapshot: BoardSnapshot }> {
+		const spec = this.resolveBoardSpec(input.board, input.caller_pane, sessionId);
 		return this.boardQueue.run(String(spec), async () => {
 			const fresh = await this.bridge.callRpc<BoardSnapshot>(
 				"board.read",
 				{ board: spec, rows: 500 },
-				{ timeoutMs: 10_000 },
+				{ sessionId, timeoutMs: 10_000 },
 			);
 			const resolved = resolveCardInSnapshot(fresh, {
 				card_id: input.card_id,
@@ -755,7 +828,7 @@ export class IntercomService {
 						card_id: cardId,
 						lane: input.lane,
 						position: input.position,
-					});
+					}, { sessionId });
 					break;
 				case "check":
 					if (typeof input.done !== "boolean") throw new Error("done (boolean) is required for op=check");
@@ -763,7 +836,7 @@ export class IntercomService {
 						board: spec,
 						card_id: cardId,
 						done: input.done,
-					});
+					}, { sessionId });
 					break;
 				case "edit":
 					rpcRes = await this.bridge.callRpc("board.edit", {
@@ -772,19 +845,19 @@ export class IntercomService {
 						text: input.text,
 						tags: input.tags,
 						due: input.due,
-					});
+					}, { sessionId });
 					break;
 				case "remove":
 					rpcRes = await this.bridge.callRpc("board.remove", {
 						board: spec,
 						card_id: cardId,
-					});
+					}, { sessionId });
 					break;
 			}
 
-			if (rpcRes.snapshot) this.db.setCachedBoard(rpcRes.snapshot);
+			if (rpcRes.snapshot) this.db.setCachedBoard(rpcRes.snapshot, sessionId);
 			if (input.notify) {
-				await this.emitBoardEvent(
+				await this.emitBoardEvent(sessionId,
 					input.from_label ?? "board",
 					`Board ${input.op} on "${resolved.card.text}"`,
 					input.caller_pane,
@@ -804,8 +877,8 @@ export class IntercomService {
 		lane?: string;
 		notify_to?: string;
 		from_label?: string;
-	}): Promise<{ ok: boolean; card_id: string; owner: string; tag: string; lane: string; snapshot: BoardSnapshot }> {
-		const spec = this.resolveBoardSpec(input.board, input.caller_pane);
+	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<{ ok: boolean; card_id: string; owner: string; tag: string; lane: string; snapshot: BoardSnapshot }> {
+		const spec = this.resolveBoardSpec(input.board, input.caller_pane, sessionId);
 		const caller = input.caller_pane ? this.db.getAgent(input.caller_pane) : null;
 		const owner = input.owner?.trim() || caller?.alias || (input.caller_pane ? `pane-${input.caller_pane}` : "agent");
 		// Tern board tags reject colons/spaces; keep strict tag-safe charset [A-Za-z0-9_-].
@@ -816,7 +889,7 @@ export class IntercomService {
 			const fresh = await this.bridge.callRpc<BoardSnapshot>(
 				"board.read",
 				{ board: spec, rows: 500 },
-				{ timeoutMs: 10_000 },
+				{ sessionId, timeoutMs: 10_000 },
 			);
 			const resolved = resolveCardInSnapshot(fresh, {
 				card_id: input.card_id,
@@ -830,7 +903,7 @@ export class IntercomService {
 				board: spec,
 				card_id: cardId,
 				tags: nextTags,
-			});
+			}, { sessionId });
 
 			// Resolve destination lane: explicit input, else match localized Doing / 进行中 / In Progress.
 			let resolvedLane = input.lane?.trim() || "";
@@ -853,12 +926,12 @@ export class IntercomService {
 					board: spec,
 					card_id: cardId,
 					lane: resolvedLane,
-				});
+				}, { sessionId });
 				finalSnap = moved.snapshot;
 			} else {
 				finalSnap = await this.bridge.callRpc<BoardSnapshot>("board.read", { board: spec, rows: 500 });
 			}
-			this.db.setCachedBoard(finalSnap);
+			this.db.setCachedBoard(finalSnap, sessionId);
 			this.notifyHubChanged();
 			return { cardId, cardText: resolved.card.text, resolvedLane, finalSnap };
 		});
@@ -870,9 +943,9 @@ export class IntercomService {
 				to: input.notify_to,
 				kind: "handoff",
 				body: `Claimed board card "${result.cardText}" (${ownerTag}, lane:${result.resolvedLane}).`,
-			});
+			}, sessionId);
 		} else {
-			await this.emitBoardEvent(
+			await this.emitBoardEvent(sessionId,
 				input.from_label ?? owner,
 				`Claimed "${result.cardText}" -> ${result.resolvedLane} (${ownerTag})`,
 				input.caller_pane,
@@ -896,8 +969,8 @@ export class IntercomService {
 		title?: string;
 		lane?: string;
 		position?: number;
-	}): Promise<Record<string, unknown>> {
-		const spec = this.resolveBoardSpec(input.board, input.caller_pane);
+	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<Record<string, unknown>> {
+		const spec = this.resolveBoardSpec(input.board, input.caller_pane, sessionId);
 		return this.boardQueue.run(String(spec), async () => {
 			let res: Record<string, unknown>;
 			switch (input.op) {
@@ -907,7 +980,7 @@ export class IntercomService {
 						board: spec,
 						title: input.title,
 						position: input.position,
-					});
+					}, { sessionId });
 					break;
 				case "rename":
 					if (!input.lane || !input.title) throw new Error("lane and title are required for lane op=rename");
@@ -915,14 +988,14 @@ export class IntercomService {
 						board: spec,
 						lane: input.lane,
 						title: input.title,
-					});
+					}, { sessionId });
 					break;
 				case "remove":
 					if (!input.lane) throw new Error("lane is required for lane op=remove");
 					res = await this.bridge.callRpc("board.remove_lane", {
 						board: spec,
 						lane: input.lane,
-					});
+					}, { sessionId });
 					break;
 			}
 			if (res.snapshot) this.db.setCachedBoard(res.snapshot as BoardSnapshot);
@@ -931,8 +1004,8 @@ export class IntercomService {
 		});
 	}
 
-	private async emitBoardEvent(fromLabel: string, summary: string, callerPane?: number | null): Promise<void> {
-		const alive = this.db.listAgents({ aliveOnly: true });
+	private async emitBoardEvent(sessionId: SessionId, fromLabel: string, summary: string, callerPane?: number | null): Promise<void> {
+		const alive = this.db.listAgents({ aliveOnly: true, sessionId });
 		if (alive.length === 0) return;
 		await this.sendMessage({
 			from_pane: callerPane ?? null,
@@ -941,7 +1014,7 @@ export class IntercomService {
 			kind: "board_event",
 			delivery: "inbox_only",
 			body: summary,
-		});
+		}, sessionId);
 	}
 
 	// ---- Native Whiteboard & Hub Canvas ----
@@ -953,21 +1026,21 @@ export class IntercomService {
 		focus?: boolean;
 		query?: Record<string, unknown>;
 		edits?: Array<Record<string, unknown>>;
-	}): Promise<Record<string, unknown>> {
+	}, sessionId: SessionId = null): Promise<Record<string, unknown>> {
 		switch (input.op) {
 			case "open":
 				return this.bridge.callRpc("whiteboard.open", {
 					how: input.how ?? "beside",
 					focus: input.focus ?? true,
-				});
+				}, { sessionId });
 			case "read":
 				return this.bridge.callRpc(
 					"whiteboard.read",
 					{
-						pane: input.pane,
 						...(input.query ?? {}),
+						pane: input.pane,
 					},
-					{ pane: typeof input.pane === "number" ? input.pane : undefined },
+					{ sessionId, pane: typeof input.pane === "number" ? input.pane : undefined },
 				);
 			case "edit":
 				if (!Array.isArray(input.edits) || input.edits.length === 0) {
@@ -979,15 +1052,15 @@ export class IntercomService {
 						pane: input.pane,
 						edits: input.edits,
 					},
-					{ pane: typeof input.pane === "number" ? input.pane : undefined },
+					{ sessionId, pane: typeof input.pane === "number" ? input.pane : undefined },
 				);
 		}
 	}
 
-	async openDashboard(input: { how?: string; focus?: boolean } = {}): Promise<{ pane: number }> {
+	async openDashboard(input: { how?: string; focus?: boolean } = {}, sessionId: SessionId = null): Promise<{ pane: number }> {
 		return this.bridge.callRpc<{ pane: number }>("hub.open", {
 			how: input.how ?? "glimpse",
 			focus: input.focus ?? true,
-		});
+		}, { sessionId });
 	}
 }

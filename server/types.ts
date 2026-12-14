@@ -1,5 +1,12 @@
 import type { Attachment } from "./attachments.ts";
 
+// Null is the isolated legacy room. It never means all sessions.
+export type SessionId = number | null;
+
+export function isSessionId(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 export type AgentState = "idle" | "working" | "waiting_input" | "exited";
 export type MessageKind = "request" | "reply" | "fyi" | "handoff" | "board_event";
 export type DeliveryPreference = "auto" | "push_when_idle" | "push_now" | "inbox_only";
@@ -38,6 +45,9 @@ export interface BoardDiscoveryRow {
 }
 
 export interface WindowSyncPayload {
+	session_id?: SessionId;
+	session_ids?: number[];
+	pane_sessions?: Array<{ pane: number; session: number }>;
 	window_id: string;
 	conn_id: string;
 	focused_pane?: number | null;
@@ -50,7 +60,8 @@ export interface WindowSyncPayload {
 export interface WindowEventPayload {
 	window_id: string;
 	conn_id: string;
-	type: "agent_state" | "agent_finished" | "pane_created" | "pane_closed" | "focus";
+	session_id?: SessionId;
+	type: "agent_state" | "agent_finished" | "pane_created" | "pane_closed" | "focus" | "session_ended";
 	at?: number;
 	payload: Record<string, unknown>;
 }
@@ -95,6 +106,7 @@ export interface AgentRecord {
 }
 
 export interface ThreadRecord {
+	session_id: SessionId;
 	id: string;
 	subject: string | null;
 	auto_hops: number;
@@ -201,6 +213,7 @@ export interface HubAgentSummary {
 }
 
 export interface HubMessageSummary {
+	from_alive: boolean | null;
 	id: string;
 	thread_id: string;
 	in_reply_to: string | null;
@@ -223,6 +236,8 @@ export interface HubBoardSummary {
 }
 
 export interface HubSnapshot {
+	session_id: SessionId;
+	history_revision: number;
 	generated_at: number;
 	settings: IntercomSettings;
 	counts: {

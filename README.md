@@ -72,6 +72,14 @@ Place **Intercom Agents**, **Intercom Chat**, and **Intercom Board** independent
   - Serialized per-board mutation queue over standard Tern Markdown Kanban boards (`TODO.md` or custom path), resilient `card_match` lookup, and `intercom_board_claim` (tags `owner-<alias>` and moves to `Doing` / `进行中`).
   - Open, read, and collaboratively edit native Tern drawing canvases via `intercom_whiteboard`.
 
+## Session boundaries and history
+
+Each named Tern session has its own Intercom room, even when two sessions share a working directory or are visible in the same window at different times. Aliases, agent discovery, Chat, queue controls and the default board are local to that room. A child starts in the caller's session, even when parked or launched in the background. Explicit root placement (`parent: null`) changes lineage only. An unavailable session fails the launch instead of sending it to the most recently active window.
+
+**A direct message is not private within a room.** Its target determines delivery, not visibility. Use `intercom_list_agents` for live peers (including parked panes), `intercom_inbox` for deliveries and `intercom_history` for the shared record, including notes, broadcasts, full bodies and images. History is newest first. Pass `next_before_message_id` back as `before_message_id` until null, optionally keeping the same `thread_id` filter. Reading history does not acknowledge anything. `from_alive` reflects whether the original pane is still live in this room, not whether someone now uses its alias. It is null for posts without a sender pane.
+
+To clear the current room, confirm the history command in the Intercom palette or run `tern-intercom history clear --yes` from that session. This removes its messages, threads, pending deliveries and unreferenced history image copies. It preserves agent registrations, board files, unsent uploads, original files and other rooms. Already submitted prompts cannot be recalled. Switching sessions, closing a pane and restarting the companion do not erase the record. On upgrade only threads whose participants identify a single session are migrated into that room; ambiguous records stay separate.
+
 ## Setup
 
 ### 1. Build & Link the Tern Plugin
@@ -99,7 +107,7 @@ chmod +x ~/.local/bin/tern-intercom
 
 Run `tern-intercom config-snippets` for exact paths, or add:
 
-- **Tern `settings.json` (`agents.mcp`)** — injects all 18 tools into every ACP managed agent session (`agy`, `claude`, `codex`, `copilot`, `pi-acp`, custom ACP):
+- **Tern `settings.json` (`agents.mcp`)** — injects all 19 tools into every ACP managed agent session (`agy`, `claude`, `codex`, `copilot`, `pi-acp`, custom ACP):
   ```json
   {
     "agents": {
@@ -113,7 +121,7 @@ Run `tern-intercom config-snippets` for exact paths, or add:
     }
   }
   ```
-- **`~/.omp/agent/mcp.json` (`mcpServers`)** — injects the same 18 tools into `omp` (or mount ephemerally with `o2ctl mcp mount tern-intercom -- tern-intercom mcp`):
+- **`~/.omp/agent/mcp.json` (`mcpServers`)** — injects the same 19 tools into `omp` (or mount ephemerally with `o2ctl mcp mount tern-intercom -- tern-intercom mcp`):
   ```json
   {
     "mcpServers": {
@@ -139,7 +147,7 @@ Search for **Edit widgets** in Tern’s command palette to place **Intercom Agen
 | `Intercom: Float Agents (Picture in Picture)` | — | Keep Agents floating in a corner |
 | `Intercom: Open Control Room Tab` | — | Open Agents (1/3) and Chat (2/3) in a dedicated tab |
 | `Intercom: Quick Send Message…` | `Alt+Shift+Cmd+S` | Pick a recipient and send without opening Chat |
-| `Intercom: Quick Broadcast to All…` | — | Broadcast a message to all live agents |
+| `Intercom: Quick Broadcast to All…` | — | Broadcast a message to live agents in this session |
 | `Intercom: Jump to Waiting Agent…` | `Alt+Shift+Cmd+J` | Focus/unpark a session that needs approval or input |
 | `Intercom: Spawn Agent…` | `Alt+Shift+Cmd+N` | Launch a preset or custom command (inherits focused parent) |
 | `Intercom: Rename Agent Alias…` | — | Assign or update a short handle |
@@ -149,8 +157,9 @@ Search for **Edit widgets** in Tern’s command palette to place **Intercom Agen
 | `Intercom: Quick Add Board Card…` | — | Add a task to the shared native board |
 | `Intercom: Open Shared Board` | — | Open or reveal the shared Tern Markdown Board block |
 | `Intercom: Open Shared Whiteboard` | — | Open a shared Tern drawing Canvas block |
-| `Intercom: Pause / Resume Auto-Push` | — | Toggle global auto-push delivery |
+| `Intercom: Pause / Resume Auto-Push` | — | Toggle auto-push for this session |
 | `Intercom: Flush Queued Pushes` | — | Deliver queued messages to idle agents now |
+| `Intercom: Clear This Session's Chat History…` | — | Confirm clearing this session’s chat, queued deliveries and history images |
 | `Intercom: Restart Companion` | — | Gracefully restart the supervised Bun companion |
 
 On non-macOS platforms, use `Ctrl` in place of `Cmd`. `tern-intercom hub` and `intercom_dashboard_open` default to a floating Chat peek (`how="glimpse"`); pass `how="beside"` for sidebar, `how="pip"` for corner float, or `how="tab"` for Control Room.
@@ -159,11 +168,11 @@ On non-macOS platforms, use `Ctrl` in place of `Cmd`. `tern-intercom hub` and `i
 - **Chat**: `Tab` opens/completes `@mention`, `Shift+Tab` filters threads, `Page Up`/`Page Down` scroll history, `End` jumps to latest while browsing, `Enter` sends, `Shift+Enter` inserts a newline, `Esc` backs out of menus/replies/filters before dismissing, `q` dismisses while browsing.
 - **Agents**: `↑`/`↓` (`j`/`k`) browse without changing Chat’s target, `Enter` focuses or unparks the selected session, `d` toggles the detail card, `m` opens Chat addressed to that agent, `N` spawns a child under the selected parent, `Esc`/`q` dismiss.
 
-## MCP Tools (18)
+## MCP Tools (19)
 
 - **Identity & Discovery (4)**: `intercom_whoami`, `intercom_register`, `intercom_list_agents`, `intercom_read_agent`
 - **Lifecycle & Hierarchy Control (2)**: `intercom_spawn_agent`, `intercom_control_agent` (`focus` | `park` | `unpark` | `interrupt` | `stop` | `mute` | `unmute`)
-- **Messaging & Sync Handoffs (4)**: `intercom_send`, `intercom_inbox`, `intercom_ack`, `intercom_wait_reply`
+- **Messaging & Sync Handoffs (5)**: `intercom_history`, `intercom_send`, `intercom_inbox`, `intercom_ack`, `intercom_wait_reply`
 - **Shared Native Kanban Board — `cx.board` (6)**: `intercom_board_open`, `intercom_board_read`, `intercom_board_add_card`, `intercom_board_update_card`, `intercom_board_claim`, `intercom_board_lane`
 - **Whiteboard & Panels (2)**: `intercom_whiteboard`, `intercom_dashboard_open`
 

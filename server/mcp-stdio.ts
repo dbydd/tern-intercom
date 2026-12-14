@@ -37,6 +37,7 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 	const dataDir = opts.dataDir ?? resolveDataDir();
 	const callerPane = detectCallerPane(opts.pane);
 	let mcpSessionId: string | null = null;
+	let sessionToken: string | undefined;
 
 	const forward = async (req: JsonRpcRequest): Promise<void> => {
 		const isNotification = req.id === undefined;
@@ -62,7 +63,7 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 		if (callerPane !== null) {
 			headers["x-tern-pane"] = String(callerPane);
 		}
-		if (mcpSessionId) {
+		if (mcpSessionId && sessionToken === server.token) {
 			headers["mcp-session-id"] = mcpSessionId;
 		}
 
@@ -74,7 +75,10 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 				signal: AbortSignal.timeout(310_000),
 			});
 			const sid = res.headers.get("mcp-session-id");
-			if (sid) mcpSessionId = sid;
+			if (sid) {
+				mcpSessionId = sid;
+				sessionToken = server.token;
+			}
 
 			if (res.status === 202 || res.status === 204 || isNotification) {
 				return;

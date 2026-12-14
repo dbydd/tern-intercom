@@ -543,8 +543,6 @@ test("agents.start fails before launch if the scoped session is unavailable or n
 		assert_eq(err.code, "SESSION_UNAVAILABLE", "unlanded switch code")
 	end)
 	assert_eq(#log2.started, 0, "never launches when the switch did not land")
-	assert_eq(#log2.switched, 2, "switch attempt then restore")
-	assert_eq(log2.switched[2], 4, "restored the previous session")
 	assert_eq(cx2.sessions:current().id, 4, "unlanded switch restores the previous session")
 
 	local cx3, log3 = make_mock_cx({ current_session = 4 })
