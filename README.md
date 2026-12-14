@@ -2,9 +2,14 @@
 
 Multi-agent intercom for [Tern](https://tern.sh) connecting `omp`, Tern-managed ACP agents (`agy`, `claude`, `codex`, `copilot`, `pi-acp`, custom ACP), and Carly. Stay ambient with an always-on bottom `Chat` status entry and independent Widget Bar widgets, or open Geist-sans **Agents** and **Chat** panels on demand as floating peeks, slide-out sidebars, corner PiP floats, or a dedicated **Control Room** tab. Shared tasks and diagrams live natively in Tern’s `cx.board` and `cx.whiteboard`.
 
-![Control Room — Agents hierarchy alongside Chat with @mention, @note, and inline image attachment](docs/screenshots/control-room.png)
+![Live Panorama — Antigravity ACP agent with PiP Agents hierarchy, slide-out Intercom Chat sidebar, parked omp child card, and ambient bottom bar](docs/screenshots/panorama.png)
 
 ## Visual Tour
+
+### Control Room Tab — Side-by-Side Agents & Chat
+Open Agents (1/3) and Chat (2/3) together in a dedicated **Control Room** tab for full-screen multi-agent orchestration.
+
+![Control Room — Agents hierarchy alongside Chat with @mention, @note, and inline image attachment](docs/screenshots/control-room.png)
 
 ### Floating Chat Peek — Caret-Anchored `@mention`, `@note` & Image Attachments
 Type `@` anywhere in the composer to open the caret-anchored autocomplete overlay, route to multiple agents at once, leave `@note` room notes without waking agents, or paste clipboard / local images directly into the thread.
