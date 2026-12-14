@@ -52,6 +52,11 @@ type MockCxOpts = {
 	park_err: string?,
 	unpark_ok: boolean?,
 	unpark_err: string?,
+	current_session: number?,
+	switch_mode: string?,
+	switch_err: string?,
+	start_mode: string?,
+	start_err: string?,
 }
 
 local function make_mock_cx(opts: MockCxOpts?)
@@ -62,9 +67,12 @@ local function make_mock_cx(opts: MockCxOpts?)
 		focused = {},
 		started = {},
 		stopped = {},
+		interrupted = {},
 		parked = {},
 		unparked = {},
+		switched = {},
 	}
+	local state = { current = cfg.current_session or 4 }
 
 	local mock_snap = {
 		path = "/repo/TODO.md",
@@ -91,24 +99,54 @@ local function make_mock_cx(opts: MockCxOpts?)
 	cx = {
 		session = {
 			sessions = function()
-				return { { id = 4, name = "Default", current = true, locked = false, tabs = { 10 } } }
+				return {
+					{ id = 4, name = "Default", current = state.current == 4, locked = false, tabs = { 10 } },
+					{ id = 5, name = "Work", current = state.current == 5, locked = false, tabs = { 11 } },
+				}
 			end,
 			focused = function(): number?
 				if cfg.focused_pane ~= nil then
 					return cfg.focused_pane
 				end
-				return 101
+				return if state.current == 5 then 111 else 101
 			end,
-			pane = function(_self: any, pane: number): { [string]: any }?
+			pane = function(_self: any, pane: any): { [string]: any }?
 				if pane == 101 then
 					return { pane = 101, title = "OMP", cwd = "/repo", program = "omp", tab = 10, focused = true, parked = false }
 				elseif pane == 102 then
 					return { pane = 102, title = "Agy", cwd = "/repo", program = "tern", tab = nil, focused = false, parked = true }
+				elseif pane == 200 then
+					return { pane = 200, title = "Board", cwd = "/repo", program = "board", tab = 10, focused = false, parked = false }
+				elseif pane == 201 then
+					return { pane = 201, title = "Work board", cwd = "/repo", program = "board", tab = 11, focused = false, parked = false }
 				end
 				return nil
 			end,
 			read = function(_self: any, pane: number, _opts: any)
 				return "screen text for pane " .. tostring(pane)
+			end,
+		},
+		sessions = {
+			current = function(): { [string]: any }
+				if state.current == 5 then
+					return { id = 5, name = "Work", host = 1, current = true, locked = false, tabs = 1 }
+				end
+				return { id = 4, name = "Default", host = 1, current = true, locked = false, tabs = 1 }
+			end,
+			switch = function(_self: any, id: any)
+				table.insert(log.switched, id)
+				if cfg.switch_mode == "fail" then
+					error(cfg.switch_err or "unknown session")
+				end
+				if cfg.switch_mode == "noop" then
+					return
+				end
+				if type(id) == "number" then
+					state.current = id
+				end
+				if cfg.switch_mode == "fail_after" then
+					error(cfg.switch_err or "switch aborted")
+				end
 			end,
 		},
 		agents = {
@@ -120,7 +158,12 @@ local function make_mock_cx(opts: MockCxOpts?)
 				return list
 			end,
 			start = function(_self: any, opts: any)
-				table.insert(log.started, opts)
+				local entry: { [string]: any } = table.clone(opts)
+				entry.session = state.current
+				table.insert(log.started, entry)
+				if cfg.start_mode == "throw" then
+					error(cfg.start_err or "spawn exploded")
+				end
 				return 103
 			end,
 			ask = function(_self: any, pane: number, text: string)
@@ -132,7 +175,9 @@ local function make_mock_cx(opts: MockCxOpts?)
 				end
 				return {}
 			end,
-			interrupt = function() end,
+			interrupt = function(_self: any, pane: any)
+				table.insert(log.interrupted, pane)
+			end,
 			stop = function(_self: any, pane: number)
 				table.insert(log.stopped, pane)
 			end,
@@ -161,7 +206,12 @@ local function make_mock_cx(opts: MockCxOpts?)
 		},
 		board = {
 			boards = function()
-				return immediate_awaitable({ { path = "/repo/TODO.md", pane = 200, open = true } }, nil, cx)
+				local boards: { { path: string, pane: number?, open: boolean } } = {
+					{ path = "/repo/TODO.md", pane = 200, open = true },
+					{ path = "/repo/WORK.md", pane = 201, open = true },
+					{ path = "/repo/CLOSED.md", pane = nil, open = false },
+				}
+				return immediate_awaitable(boards, nil, cx)
 			end,
 			open = function(_self: any, _path: string)
 				return 200
@@ -396,6 +446,306 @@ test("whiteboard open/read/edit and unknown method rejection", function()
 	end)
 	rpc.dispatch(cx, "does.not.exist", {}, hooks, function(ok, err)
 		assert_true(not ok and err.code == "UNKNOWN_METHOD", "unknown method rejected")
+	end)
+end)
+
+test("agents.list keeps all rows and current-session start skips switching", function()
+	local cx, log = make_mock_cx({ current_session = 4 })
+
+	local listed: any
+	rpc.dispatch(cx, "agents.list", { session_id = 5 }, hooks, function(ok, res)
+		assert_true(ok, "scoped list ok")
+		listed = res
+	end)
+	assert_eq(#listed.agents, 2, "list still returns every enriched row")
+
+	local res: any
+	rpc.dispatch(cx, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 4 }, hooks, function(ok, r)
+		assert_true(ok, "current-session start ok")
+		res = r
+	end)
+	assert_eq(res.session_id, 4, "scoped success returns session_id")
+	assert_eq(res.parked, true, "still parked by default")
+	assert_eq(#log.switched, 0, "no switch when already in the target session")
+	assert_eq(#log.started, 1, "spawned exactly once")
+	assert_eq(log.started[1].session, 4, "launched while the intended session was current")
+	assert_eq(res.restore_error, nil, "no restore error")
+end)
+
+test("agents.start spawns a parked agent in a background session and restores the previous one", function()
+	local cx, log = make_mock_cx({ current_session = 4 })
+	local res: any
+	rpc.dispatch(cx, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5 }, hooks, function(ok, r)
+		assert_true(ok, "background start ok")
+		res = r
+	end)
+	assert_eq(res.session_id, 5, "reports the intended session")
+	assert_eq(res.parked, true, "parked in the background session")
+	assert_eq(res.park_error, nil, "no park_error on success")
+	assert_eq(#log.started, 1, "spawned exactly once")
+	assert_eq(log.started[1].session, 5, "launched while the intended session was current")
+	assert_eq(log.started[1].how, "tab", "parked launch still isolates its tab")
+	assert_eq(#log.switched, 2, "switch to target then back")
+	assert_eq(log.switched[1], 5, "switched into target")
+	assert_eq(log.switched[2], 4, "restored previous session")
+	assert_eq(cx.sessions:current().id, 4, "window really shows the previous session again")
+	assert_eq(log.parked[1], 103, "parked new pane")
+	assert_eq(log.focused[1], 111, "restored target-session focus before leaving")
+	assert_eq(#log.stopped, 0, "never stops the spawned agent")
+end)
+
+test("agents.start places visible roots in the scoped session and restores the previous one", function()
+	local cx, log = make_mock_cx({ current_session = 4 })
+	local res: any
+	rpc.dispatch(cx, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5, parked = false, how = "split" }, hooks, function(ok, r)
+		assert_true(ok, "visible root start ok")
+		res = r
+	end)
+	assert_eq(res.session_id, 5, "reports the intended session")
+	assert_eq(res.parked, false, "root stays visible")
+	assert_eq(#log.started, 1, "spawned exactly once")
+	assert_eq(log.started[1].session, 5, "root launches in the intended session")
+	assert_eq(log.started[1].how, "split", "honors visible placement")
+	assert_eq(#log.parked, 0, "visible root is not parked")
+	assert_eq(#log.focused, 0, "visible placement does not steal focus")
+	assert_eq(#log.switched, 2, "switch to target then back")
+	assert_eq(log.switched[1], 5, "switched into target")
+	assert_eq(log.switched[2], 4, "restored previous session")
+	assert_eq(cx.sessions:current().id, 4, "window really shows the previous session again")
+
+	local cx2, log2 = make_mock_cx({ current_session = 4 })
+	local res2: any
+	rpc.dispatch(cx2, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 4, parked = false }, hooks, function(ok, r)
+		assert_true(ok, "current-session visible root ok")
+		res2 = r
+	end)
+	assert_eq(res2.session_id, 4, "root reports its session")
+	assert_eq(res2.parked, false, "root visible")
+	assert_eq(log2.started[1].how, nil, "native placement default")
+	assert_eq(#log2.switched, 0, "no switch for the current session")
+end)
+
+test("agents.start fails before launch if the scoped session is unavailable or not reached", function()
+	local cx, log = make_mock_cx({ current_session = 4, switch_mode = "fail", switch_err = "unknown session" })
+	rpc.dispatch(cx, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok, "switch failure is an error")
+		assert_eq(err.code, "SESSION_UNAVAILABLE", "switch failure code")
+		assert_true(string.find(err.message, "unknown session", 1, true) ~= nil, "reports the switch failure")
+	end)
+	assert_eq(#log.started, 0, "never launches after a failed switch")
+	assert_eq(#log.parked, 0, "never parks after a failed switch")
+	assert_eq(#log.switched, 1, "only attempted the one switch")
+	assert_eq(log.switched[1], 5, "attempted the target session")
+
+	local cx2, log2 = make_mock_cx({ current_session = 4, switch_mode = "noop" })
+	rpc.dispatch(cx2, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok, "unlanded switch is an error")
+		assert_eq(err.code, "SESSION_UNAVAILABLE", "unlanded switch code")
+	end)
+	assert_eq(#log2.started, 0, "never launches when the switch did not land")
+	assert_eq(#log2.switched, 2, "switch attempt then restore")
+	assert_eq(log2.switched[2], 4, "restored the previous session")
+	assert_eq(cx2.sessions:current().id, 4, "unlanded switch restores the previous session")
+
+	local cx3, log3 = make_mock_cx({ current_session = 4 })
+	rpc.dispatch(cx3, "agents.start", { prompt = "hi", cwd = "/repo", session_id = "5" }, hooks, function(ok, err)
+		assert_true(not ok, "non-numeric session rejected")
+		assert_eq(err.code, "INVALID_PARAMS", "invalid session_id code")
+	end)
+	assert_eq(#log3.started, 0, "no launch for invalid scope")
+	assert_eq(#log3.switched, 0, "no switch for invalid scope")
+
+	local cx4, log4 = make_mock_cx({ current_session = 4, switch_mode = "fail_after", switch_err = "switch aborted" })
+	rpc.dispatch(cx4, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok, "partial switch failure is an error")
+		assert_eq(err.code, "SESSION_UNAVAILABLE", "partial switch failure code")
+	end)
+	assert_eq(#log4.started, 0, "never launches after a partial switch failure")
+	assert_eq(#log4.switched, 2, "switch attempt then restore")
+	assert_eq(log4.switched[2], 4, "restored the previous session after a partial switch failure")
+	assert_eq(cx4.sessions:current().id, 4, "partial switch failure restores the previous session")
+end)
+
+test("agents.start restores the previous session after spawn and parking errors", function()
+	local cx, log = make_mock_cx({ current_session = 4, start_mode = "throw", start_err = "spawn exploded" })
+	rpc.dispatch(cx, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok, "spawn error surfaces")
+		assert_true(string.find(err.message, "spawn exploded", 1, true) ~= nil, "spawn error message")
+	end)
+	assert_eq(#log.started, 1, "start attempted once")
+	assert_eq(#log.switched, 2, "switch then restore after spawn error")
+	assert_eq(log.switched[2], 4, "previous session restored")
+	assert_eq(cx.sessions:current().id, 4, "spawn error restores the previous session")
+	assert_eq(#log.parked, 0, "nothing parked after spawn error")
+
+	local cx2, log2 = make_mock_cx({ current_session = 4, park_mode = "fail", park_err = "deck locked" })
+	local res2: any
+	rpc.dispatch(cx2, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5 }, hooks, function(ok, r)
+		assert_true(ok, "park failure keeps partial success")
+		res2 = r
+	end)
+	assert_eq(res2.pane, 103, "real pane survives park failure")
+	assert_eq(res2.session_id, 5, "partial success reports the session")
+	assert_eq(res2.parked, false, "does not fake parked=true")
+	assert_eq(res2.park_error, "deck locked", "reports park_error")
+	assert_eq(#log2.stopped, 0, "never stops the agent")
+	assert_eq(#log2.switched, 2, "switch then restore after park failure")
+	assert_eq(log2.switched[2], 4, "previous session restored after park failure")
+	assert_eq(cx2.sessions:current().id, 4, "park failure restores the previous session")
+	assert_eq(log2.focused[1], 111, "focus restored in the target session first")
+
+	local cx3, log3 = make_mock_cx({ current_session = 4, park_mode = "throw", park_err = "layout panic" })
+	local res3: any
+	rpc.dispatch(cx3, "agents.start", { prompt = "hi", cwd = "/repo", session_id = 5 }, hooks, function(ok, r)
+		assert_true(ok, "thrown park error keeps partial success")
+		res3 = r
+	end)
+	assert_true(string.find(tostring(res3.park_error), "layout panic", 1, true) ~= nil, "captures thrown park_error")
+	assert_eq(res3.session_id, 5, "thrown park error still reports the session")
+	assert_eq(#log3.switched, 2, "switch then restore after park throw")
+	assert_eq(cx3.sessions:current().id, 4, "park throw restores the previous session")
+end)
+
+test("scoped layout, hub, and toast refuse a non-current session", function()
+	local cx, log = make_mock_cx({ current_session = 4 })
+
+	rpc.dispatch(cx, "layout.focus", { pane = 101, session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "focus rejected on mismatch")
+	end)
+	rpc.dispatch(cx, "layout.park", { pane = 101, session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "park rejected on mismatch")
+	end)
+	rpc.dispatch(cx, "layout.unpark", { pane = 102, session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "unpark rejected on mismatch")
+	end)
+	assert_eq(#log.focused, 0, "no focus side effect")
+	assert_eq(#log.parked, 0, "no park side effect")
+	assert_eq(#log.unparked, 0, "no unpark side effect")
+
+	local hub_calls = 0
+	local tracking_hooks: rpc.RpcHooks = {
+		open_hub = function(_cx: WindowCx, _params: { [string]: any })
+			hub_calls += 1
+			return 400, nil
+		end,
+		json = mock_json,
+	}
+	rpc.dispatch(cx, "hub.open", { session_id = 5 }, tracking_hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "hub rejected on mismatch")
+	end)
+	assert_eq(hub_calls, 0, "hub never opened out of scope")
+
+	rpc.dispatch(cx, "ui.toast", { text = "hi", session_id = 5 }, tracking_hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "toast rejected on mismatch")
+	end)
+	assert_eq(#log.toasts, 0, "no toast out of scope")
+
+	rpc.dispatch(cx, "layout.focus", { pane = 101, session_id = 4 }, hooks, function(ok)
+		assert_true(ok, "matching focus allowed")
+	end)
+	rpc.dispatch(cx, "layout.park", { pane = 101, session_id = 4 }, hooks, function(ok)
+		assert_true(ok, "matching park allowed")
+	end)
+	rpc.dispatch(cx, "ui.toast", { text = "hi", session_id = 4 }, tracking_hooks, function(ok)
+		assert_true(ok, "matching toast allowed")
+	end)
+	assert_eq(log.focused[1], 101, "matching focus applied")
+	assert_eq(log.parked[1], 101, "matching park applied")
+	assert_eq(#log.toasts, 1, "matching toast shown")
+
+	rpc.dispatch(cx, "ui.toast", { text = "hi", session_id = "4" }, tracking_hooks, function(ok, err)
+		assert_true(not ok and err.code == "INVALID_PARAMS", "malformed session_id rejected")
+	end)
+end)
+
+test("scoped agent operations address background panes but stay inside their session", function()
+	local cx, log = make_mock_cx({ current_session = 4 })
+
+	rpc.dispatch(cx, "agents.ask", { pane = 201, text = "cross", session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "ask rejects another session's pane")
+	end)
+	assert_eq(#log.asked, 0, "no cross-session ask")
+
+	rpc.dispatch(cx, "agents.ask", { pane = 200, text = "bg", session_id = 4 }, hooks, function(ok)
+		assert_true(ok, "ask reaches a background pane in scope")
+	end)
+	assert_eq(log.asked[1].pane, 200, "asked the background pane")
+
+	rpc.dispatch(cx, "agents.ask", { pane = 102, text = "parked", session_id = 4 }, hooks, function(ok)
+		assert_true(ok, "tabless parked pane trusts the caller's binding")
+	end)
+
+	rpc.dispatch(cx, "agents.read", { pane = 201, session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "read rejects another session's pane")
+	end)
+	rpc.dispatch(cx, "agents.read", { pane = 200, session_id = 4 }, hooks, function(ok, r)
+		assert_true(ok and r.source == "screen", "read reaches a background pane in scope")
+	end)
+
+	rpc.dispatch(cx, "agents.interrupt", { pane = 201, session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "interrupt rejects another session's pane")
+	end)
+	assert_eq(#log.interrupted, 0, "no cross-session interrupt")
+	rpc.dispatch(cx, "agents.interrupt", { pane = 200, session_id = 4 }, hooks, function(ok)
+		assert_true(ok, "interrupt reaches a background pane in scope")
+	end)
+
+	rpc.dispatch(cx, "agents.stop", { pane = 201, session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "stop rejects another session's pane")
+	end)
+	assert_eq(#log.stopped, 0, "no cross-session stop")
+	rpc.dispatch(cx, "agents.stop", { pane = 200, session_id = 4 }, hooks, function(ok)
+		assert_true(ok, "stop reaches a background pane in scope")
+	end)
+	assert_eq(log.stopped[1], 200, "stopped the background pane")
+end)
+
+test("scoped boards and whiteboards hide other sessions and reject their panes", function()
+	local cx, _log = make_mock_cx({ current_session = 4 })
+
+	local all_boards: any
+	rpc.dispatch(cx, "board.list", {}, hooks, function(ok, r)
+		assert_true(ok, "unscoped board list ok")
+		all_boards = r
+	end)
+	assert_eq(#all_boards.boards, 3, "legacy board list stays global")
+
+	local scoped_boards: any
+	rpc.dispatch(cx, "board.list", { session_id = 4 }, hooks, function(ok, r)
+		assert_true(ok, "scoped board list ok")
+		scoped_boards = r
+	end)
+	assert_eq(#scoped_boards.boards, 1, "scoped board list hides other sessions and unowned boards")
+	assert_eq(scoped_boards.boards[1].path, "/repo/TODO.md", "keeps the in-scope board")
+
+	rpc.dispatch(cx, "board.list", { session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "board list rejects a non-current scope")
+	end)
+
+	rpc.dispatch(cx, "board.read", { board = 201, session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "board read rejects another session's pane")
+	end)
+	rpc.dispatch(cx, "board.read", { board = 200, session_id = 4 }, hooks, function(ok, r)
+		assert_true(ok and r.path == "/repo/TODO.md", "board read accepts an in-scope pane")
+	end)
+	rpc.dispatch(cx, "board.add", { board = 201, lane = "待办", text = "cross", session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "board mutation rejects another session's pane")
+	end)
+
+	rpc.dispatch(cx, "whiteboard.open", { session_id = 5 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "whiteboard open rejects a non-current scope")
+	end)
+	rpc.dispatch(cx, "whiteboard.read", { pane = 201, session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "whiteboard read rejects another session's pane")
+	end)
+	rpc.dispatch(cx, "whiteboard.read", { pane = 200, session_id = 4 }, hooks, function(ok, r)
+		assert_true(ok and r.block == 300, "whiteboard read accepts an in-scope pane")
+	end)
+	rpc.dispatch(cx, "whiteboard.edit", { pane = 201, edits = { { op = "add" } }, session_id = 4 }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "SESSION_MISMATCH", "whiteboard edit rejects another session's pane")
+	end)
+	rpc.dispatch(cx, "whiteboard.edit", { pane = 200, edits = { { op = "add" } }, session_id = 4 }, hooks, function(ok, r)
+		assert_true(ok and r.refs.a == "1", "whiteboard edit accepts an in-scope pane")
 	end)
 end)
 

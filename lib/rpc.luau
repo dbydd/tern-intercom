@@ -83,6 +83,98 @@ function M.build_tab_session_map(cx: WindowCx): { [number]: number }
 	return map
 end
 
+--- Read the current session id via `cx.sessions:current()`; nil when unavailable.
+local function current_session_id(cx: WindowCx): number?
+	local ok, cur = pcall(function()
+		return cx.sessions:current()
+	end)
+	if ok and type(cur) == "table" and type(cur.id) == "number" then
+		return cur.id
+	end
+	return nil
+end
+
+--- Validate an optional numeric `params.session_id` scope.
+local function scoped_session(params: { [string]: any }): (number?, { code: string, message: string }?)
+	local raw = params.session_id
+	if raw == nil or is_null(raw) then
+		return nil, nil
+	end
+	if type(raw) ~= "number" or raw < 0 or raw ~= math.floor(raw) then
+		return nil, make_err("INVALID_PARAMS", "session_id must be a nonnegative integer")
+	end
+	return raw, nil
+end
+
+--- Reject an operation whose scoped session is not the window's current session.
+local function require_current_session(cx: WindowCx, target: number?): { code: string, message: string }?
+	if target == nil then
+		return nil
+	end
+	local current = current_session_id(cx)
+	if current == nil then
+		return make_err("SESSION_UNAVAILABLE", "cannot resolve the current Tern session")
+	end
+	if current ~= target then
+		return make_err(
+			"SESSION_MISMATCH",
+			string.format("session %d is not current (current session is %d)", target, current)
+		)
+	end
+	return nil
+end
+
+--- The session owning a pane through its tab, or nil for tabless (parked) panes.
+local function pane_session_id(cx: WindowCx, pane: any, tab_map: { [number]: number }): number?
+	local ok, info = pcall(function()
+		return cx.session:pane(pane)
+	end)
+	if not ok or type(info) ~= "table" then
+		return nil
+	end
+	local tab = info.tab
+	if type(tab) ~= "number" then
+		return nil
+	end
+	return tab_map[tab]
+end
+
+--- Reject a pane target whose tab belongs to another session; tabless panes trust the caller's binding.
+local function pane_session_conflict(cx: WindowCx, pane: any, target: number?): { code: string, message: string }?
+	if target == nil or (type(pane) ~= "number" and type(pane) ~= "string") then
+		return nil
+	end
+	local session_id = pane_session_id(cx, pane, M.build_tab_session_map(cx))
+	if type(session_id) == "number" and session_id ~= target then
+		return make_err(
+			"SESSION_MISMATCH",
+			string.format("pane %s belongs to session %d, not %d", tostring(pane), session_id, target)
+		)
+	end
+	return nil
+end
+
+--- Validate a scoped native operation: it must run in the current session, and a pane target must
+--- belong to that session unless it is tabless (parked).
+local function native_scope_error(
+	cx: WindowCx,
+	params: { [string]: any },
+	pane: any?
+): { code: string, message: string }?
+	local target, scope_err = scoped_session(params)
+	if scope_err ~= nil then
+		return scope_err
+	end
+	local mismatch = require_current_session(cx, target)
+	if mismatch ~= nil then
+		return mismatch
+	end
+	if pane ~= nil then
+		return pane_session_conflict(cx, pane, target)
+	end
+	return nil
+end
+
 --- Enrich `cx.agents:list()` with pane metadata per PROTOCOL.md §2.2.
 function M.collect_agent_rows(cx: WindowCx): { { [string]: any } }
 	local rows: { { [string]: any } } = {}
@@ -241,6 +333,12 @@ function M.dispatch(
 			want_park = params.parked
 		end
 
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+
 		local opts: { prompt: string, cwd: string, command: string?, how: ("split" | "tab" | "replace_if_alone")? } = {
 			prompt = prompt,
 			cwd = cwd,
@@ -253,6 +351,63 @@ function M.dispatch(
 			opts.how = "tab"
 		elseif params.how == "split" or params.how == "tab" or params.how == "replace_if_alone" then
 			opts.how = params.how
+		end
+
+		-- A scoped start switches to the intended session first, then always returns to the one it left.
+		local previous_session: number? = nil
+		local switched = false
+		local restore_error: string? = nil
+		local function restore_previous_session()
+			if not switched or previous_session == nil then
+				return
+			end
+			switched = false
+			local previous = previous_session
+			local ok_restore, restore_err = pcall(function()
+				cx.sessions:switch(previous)
+			end)
+			if not ok_restore then
+				restore_error = tostring(restore_err)
+			end
+		end
+
+		if target ~= nil then
+			local current = current_session_id(cx)
+			if current == nil then
+				reply(false, make_err("SESSION_UNAVAILABLE", string.format(
+					"cannot resolve the current Tern session for requested session %d", target)))
+				return
+			end
+			previous_session = current
+			if current ~= target then
+				local ok_switch, switch_err = pcall(function()
+					cx.sessions:switch(target)
+				end)
+				if not ok_switch then
+					local detail = ""
+					if current_session_id(cx) ~= previous_session then
+						switched = true
+						restore_previous_session()
+						if restore_error ~= nil then
+							detail = "; restoring the previous session failed: " .. restore_error
+						end
+					end
+					reply(false, make_err("SESSION_UNAVAILABLE", string.format(
+						"cannot switch to session %d: %s%s", target, tostring(switch_err), detail)))
+					return
+				end
+				switched = true
+				local landed = current_session_id(cx)
+				if landed ~= target then
+					restore_previous_session()
+					local detail = if restore_error ~= nil
+						then "; restoring the previous session failed: " .. restore_error
+						else ""
+					reply(false, make_err("SESSION_UNAVAILABLE", string.format(
+						"requested session %d is not current after switching%s", target, detail)))
+					return
+				end
+			end
 		end
 
 		local prev_focused: number? = nil
@@ -269,20 +424,34 @@ function M.dispatch(
 			return cx.agents:start(opts)
 		end)
 		if not ok then
-			reply(false, make_err(map_error_code(tostring(res)), tostring(res)))
+			restore_previous_session()
+			local msg = tostring(res)
+			reply(false, make_err(map_error_code(msg), msg))
 			return
 		end
 		if type(res) ~= "number" then
+			restore_previous_session()
 			reply(false, make_err("RPC_ERROR", "agents.start did not return a numeric pane id"))
 			return
 		end
 		local new_pane: number = res
 
+		local function scoped_payload(payload: { [string]: any }): { [string]: any }
+			if target ~= nil then
+				payload.session_id = target
+			end
+			if restore_error ~= nil then
+				payload.restore_error = restore_error
+			end
+			return payload
+		end
+
 		if not want_park then
-			reply(true, {
+			restore_previous_session()
+			reply(true, scoped_payload({
 				pane = new_pane,
 				parked = false,
-			})
+			}))
 			return
 		end
 
@@ -303,10 +472,11 @@ function M.dispatch(
 		end
 
 		if ok_park_call and park_ok then
-			reply(true, {
+			restore_previous_session()
+			reply(true, scoped_payload({
 				pane = new_pane,
 				parked = true,
-			})
+			}))
 			return
 		end
 
@@ -316,11 +486,12 @@ function M.dispatch(
 			else "failed to park spawned pane " .. tostring(new_pane)
 
 		-- Keep the live spawned pane running and report partial success so retries do not double-spawn.
-		reply(true, {
+		restore_previous_session()
+		reply(true, scoped_payload({
 			pane = new_pane,
 			parked = false,
 			park_error = park_error,
-		})
+		}))
 		return
 	end
 
@@ -333,6 +504,16 @@ function M.dispatch(
 		end
 		if type(text) ~= "string" or util.trim(text) == "" then
 			reply(false, make_err("INVALID_PARAMS", "agents.ask requires non-empty text"))
+			return
+		end
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local conflict = pane_session_conflict(cx, pane, target)
+		if conflict ~= nil then
+			reply(false, conflict)
 			return
 		end
 		local ok, err = pcall(function()
@@ -355,6 +536,17 @@ function M.dispatch(
 		local last_n = if type(params.last) == "number" then params.last else 50
 		local lines_n = if type(params.lines) == "number" then params.lines else 80
 		local max_chars = if type(params.max_chars) == "number" then params.max_chars else 16000
+
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local conflict = pane_session_conflict(cx, pane, target)
+		if conflict ~= nil then
+			reply(false, conflict)
+			return
+		end
 
 		local last_msg: any = json_null()
 		local ok_list, agents = pcall(function()
@@ -414,6 +606,16 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "agents.interrupt requires pane"))
 			return
 		end
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local conflict = pane_session_conflict(cx, pane, target)
+		if conflict ~= nil then
+			reply(false, conflict)
+			return
+		end
 		local ok, err = pcall(function()
 			cx.agents:interrupt(pane)
 		end)
@@ -429,6 +631,16 @@ function M.dispatch(
 		local pane = params.pane
 		if type(pane) ~= "number" and type(pane) ~= "string" then
 			reply(false, make_err("INVALID_PARAMS", "agents.stop requires pane"))
+			return
+		end
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local conflict = pane_session_conflict(cx, pane, target)
+		if conflict ~= nil then
+			reply(false, conflict)
 			return
 		end
 		local ok, err = pcall(function()
@@ -449,6 +661,16 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "layout.focus requires numeric pane"))
 			return
 		end
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local mismatch = require_current_session(cx, target)
+		if mismatch ~= nil then
+			reply(false, mismatch)
+			return
+		end
 		local ok, err = pcall(function()
 			cx.layout:focus(pane)
 		end)
@@ -464,6 +686,16 @@ function M.dispatch(
 		local pane = params.pane
 		if type(pane) ~= "number" then
 			reply(false, make_err("INVALID_PARAMS", "layout.park requires numeric pane"))
+			return
+		end
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local mismatch = require_current_session(cx, target)
+		if mismatch ~= nil then
+			reply(false, mismatch)
 			return
 		end
 		local park_ok = false
@@ -494,6 +726,16 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "layout.unpark requires numeric pane"))
 			return
 		end
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local mismatch = require_current_session(cx, target)
+		if mismatch ~= nil then
+			reply(false, mismatch)
+			return
+		end
 		local reveal: Reveal? = if type(params.focus) == "boolean" then { focus = params.focus } else nil
 		local unpark_ok = false
 		local unpark_reason: string? = nil
@@ -519,6 +761,16 @@ function M.dispatch(
 
 	-- 3. Board (native cx.board) -----------------------------------------------
 	if method == "board.list" then
+		local target, scope_err = scoped_session(params)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
+		local mismatch = require_current_session(cx, target)
+		if mismatch ~= nil then
+			reply(false, mismatch)
+			return
+		end
 		local ok_call, aw = pcall(function()
 			return cx.board:boards()
 		end)
@@ -532,13 +784,18 @@ function M.dispatch(
 				return
 			end
 			local out: { any } = {}
+			local tab_map = if target ~= nil then M.build_tab_session_map(cx) else {}
 			if type(list) == "table" then
 				for _, b in ipairs(list) do
-					table.insert(out, {
-						path = b.path,
-						pane = nullable(b.pane),
-						open = b.open == true,
-					})
+					local in_scope = target == nil
+						or (type(b.pane) == "number" and pane_session_id(cx, b.pane, tab_map) == target)
+					if in_scope then
+						table.insert(out, {
+							path = b.path,
+							pane = nullable(b.pane),
+							open = b.open == true,
+						})
+					end
 				end
 			end
 			reply(true, { boards = json_array(out) })
@@ -550,6 +807,11 @@ function M.dispatch(
 		local path = params.path
 		if type(path) ~= "string" or util.trim(path) == "" then
 			reply(false, make_err("INVALID_PARAMS", "board.open requires path"))
+			return
+		end
+		local scope_err = native_scope_error(cx, params, nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
 			return
 		end
 		local open_opts: { how: "default" | "beside" | "below" | "tab" | "pip" | "preview" }? = nil
@@ -572,6 +834,11 @@ function M.dispatch(
 		local board = params.board
 		if type(board) ~= "string" and type(board) ~= "number" then
 			reply(false, make_err("INVALID_PARAMS", "board.read requires board path or pane id"))
+			return
+		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
 			return
 		end
 		local opts: { rows: number?, from: number?, max_chars: number? } = {}
@@ -607,6 +874,11 @@ function M.dispatch(
 		local text = params.text
 		if (type(board) ~= "string" and type(board) ~= "number") or type(lane) ~= "string" or type(text) ~= "string" then
 			reply(false, make_err("INVALID_PARAMS", "board.add requires board, lane, and text"))
+			return
+		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
 			return
 		end
 		local card: BoardNewCard = {
@@ -651,6 +923,11 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "board.move requires board, card_id, and lane"))
 			return
 		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local opts: { position: number? }? = if type(params.position) == "number" then { position = params.position } else nil
 		local ok_call, aw = pcall(function()
 			return cx.board:move(card_id, lane, opts)
@@ -681,6 +958,11 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "board.check requires board, card_id, and boolean done"))
 			return
 		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local ok_call, aw = pcall(function()
 			return cx.board:check(card_id, done)
 		end)
@@ -707,6 +989,11 @@ function M.dispatch(
 		local card_id = params.card_id
 		if (type(board) ~= "string" and type(board) ~= "number") or type(card_id) ~= "string" then
 			reply(false, make_err("INVALID_PARAMS", "board.edit requires board and card_id"))
+			return
+		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
 			return
 		end
 		local fields: BoardCardEdit = {}
@@ -747,6 +1034,11 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "board.remove requires board and card_id"))
 			return
 		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local ok_call, aw = pcall(function()
 			return cx.board:remove(card_id)
 		end)
@@ -773,6 +1065,11 @@ function M.dispatch(
 		local title = params.title
 		if (type(board) ~= "string" and type(board) ~= "number") or type(title) ~= "string" then
 			reply(false, make_err("INVALID_PARAMS", "board.add_lane requires board and title"))
+			return
+		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
 			return
 		end
 		local opts: { title: string, position: number? } = { title = title }
@@ -808,6 +1105,11 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "board.rename_lane requires board, lane, and title"))
 			return
 		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local ok_call, aw = pcall(function()
 			return cx.board:rename_lane(board, lane, title)
 		end)
@@ -836,6 +1138,11 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "board.remove_lane requires board and lane"))
 			return
 		end
+		local scope_err = native_scope_error(cx, params, if type(board) == "number" then board else nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local ok_call, aw = pcall(function()
 			return cx.board:remove_lane(board, lane)
 		end)
@@ -859,6 +1166,11 @@ function M.dispatch(
 
 	-- 4. Whiteboard (native cx.whiteboard) -------------------------------------
 	if method == "whiteboard.open" then
+		local scope_err = native_scope_error(cx, params, nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local opts: { how: How?, focus: boolean? } = {}
 		if type(params.how) == "string" then
 			opts.how = params.how :: any
@@ -888,6 +1200,11 @@ function M.dispatch(
 		if type(params.pane) == "number" or type(params.pane) == "string" then
 			pane = params.pane
 		end
+		local scope_err = native_scope_error(cx, params, pane)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local query: WhiteboardQuery? = nil
 		if type(params.ids) == "table" or type(params.area) == "table" or type(params.max_shapes) == "number" then
 			query = {
@@ -916,6 +1233,11 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "whiteboard.edit requires edits array"))
 			return
 		end
+		local scope_err = native_scope_error(cx, params, pane)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local ok, res = pcall(function()
 			return cx.whiteboard:edit(pane, params.edits)
 		end)
@@ -929,6 +1251,11 @@ function M.dispatch(
 
 	-- 5. Hub & UI --------------------------------------------------------------
 	if method == "hub.open" then
+		local scope_err = native_scope_error(cx, params, nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
+			return
+		end
 		local pane, err = hooks.open_hub(cx, params)
 		if pane == nil then
 			reply(false, make_err("RPC_ERROR", err or "failed to open Intercom Hub"))
@@ -942,6 +1269,11 @@ function M.dispatch(
 		local text = params.text
 		if type(text) ~= "string" or text == "" then
 			reply(false, make_err("INVALID_PARAMS", "ui.toast requires text"))
+			return
+		end
+		local scope_err = native_scope_error(cx, params, nil)
+		if scope_err ~= nil then
+			reply(false, scope_err)
 			return
 		end
 		local level: ToastLevel = util.normalize_toast_level(if type(params.level) == "string" then params.level else "info") :: ToastLevel
