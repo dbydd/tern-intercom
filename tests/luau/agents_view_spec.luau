@@ -365,6 +365,30 @@ test("tree builder safely handles cycles and self-parents without infinite loops
 	assert_true(seen[201] and seen[202] and seen[203], "all three panes present")
 end)
 
+test("reconcile clears selection and confirmation that left the scoped roster", function()
+	local st = agents_view.init({ selected_pane = 102, show_detail = true })
+	local hub = sample_hub()
+	agents_view.render(mock_ui, st, hub, { connected = true, cols = 60, rows = 30, now_ms = 1 })
+	assert_eq(st.selected_pane, 102, "starts on waiting agent")
+	st.confirm = { action = "stop", pane = 102, label = "agy-right" }
+
+	local next_hub: { [string]: any } = { agents = { { pane = 101, alias = "omp-left", state = "idle" } } }
+	agents_view.reconcile(st, next_hub, {})
+	assert_eq(st.selected_pane, nil, "selection left with the agent")
+	assert_eq(st.confirm, nil, "confirmation left with the agent")
+
+	local next = agents_view.init({ selected_pane = 101 })
+	next.confirm = { action = "interrupt", pane = 101, label = "omp-left" }
+	agents_view.reconcile(next, next_hub, { session_changed = true })
+	assert_eq(next.selected_pane, nil, "session change clears selection")
+	assert_eq(next.confirm, nil, "session change clears confirmation")
+
+	local unbound = agents_view.init({ selected_pane = 101 })
+	unbound.confirm = { action = "stop", pane = 101, label = "omp-left" }
+	agents_view.reconcile(unbound, nil, nil)
+	assert_eq(unbound.confirm, nil, "unbound snapshot clears pending action")
+end)
+
 print(string.format("agents_view_spec: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("agents_view_spec failed")

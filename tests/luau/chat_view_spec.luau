@@ -267,4 +267,97 @@ test("standalone @, escaped \\@ mentions, and clearing fallback target into note
 	assert(feed_screen.main.c[2].c[1].p.author == "You · Note")
 end)
 
+test("history clear drops reply and thread selection but keeps unsent draft text", function()
+	local s, _, _, key, event, editor = setup(A)
+	key("paste", "keep this")
+	event({ ev = "action", act = "reply", value = "b" })
+	assert(s.drafts[tostring(A)].reply ~= nil)
+	s.thread = "one"
+
+	local next_hub: Record = {
+		session_id = 7,
+		history_revision = 5,
+		agents = hub.agents,
+		messages = {
+			{ id = "n", thread_id = "three", from_pane = A, from_label = "left", to_target = tostring(B), body = "new" },
+		},
+	}
+	s.hub = next_hub
+	chat.reconcile(s, next_hub, { history_changed = true })
+
+	assert(s.thread == nil and s.drafts[tostring(A)].reply == nil)
+	assert(editor().text == "keep this")
+	local saved = chat.save(s)
+	assert(saved.drafts[tostring(A)].text == "keep this" and saved.drafts[tostring(A)].reply == nil)
+
+	-- Save alone never restores a reply to a message absent from the scoped snapshot.
+	local stale = chat.init({
+		target = A,
+		drafts = { [tostring(A)] = { text = "draft", reply = { id = "gone", thread = "one", preview = "gone" }, images = {} } },
+	})
+	stale.hub = next_hub
+	local stale_saved = chat.save(stale)
+	assert(stale_saved.drafts[tostring(A)].text == "draft" and stale_saved.drafts[tostring(A)].reply == nil)
+end)
+
+test("exited sender is labeled and offers no reply action", function()
+	local s, _, view, _, event = setup(A)
+	local dead: Record = {
+		id = "gone1", thread_id = "one", from_pane = A, from_label = "left",
+		to_target = tostring(B), body = "last words", from_alive = false,
+	}
+	local screen = view(80, true, { agents = hub.agents, messages = { dead } })
+	local message = screen.main.c[2].c[1]
+	assert(string.find(message.p.author, "Exited", 1, true) ~= nil)
+	for _, action in ipairs(message.p.actions) do
+		assert(string.sub(tostring(action.act or ""), 1, 6) ~= "reply=")
+	end
+	event({ ev = "action", act = "reply", value = "gone1" })
+	assert(s.drafts[tostring(A)].reply == nil)
+
+	-- A sender exiting after the reply was selected clears it, without touching the text.
+	local replied = chat.init({
+		target = A,
+		drafts = { [tostring(A)] = { text = "still here", reply = { id = "gone1", thread = "one", preview = "last" }, images = {} } },
+	})
+	replied.hub = { agents = hub.agents, messages = { dead } }
+	chat.reconcile(replied, replied.hub, nil)
+	assert(replied.drafts[tostring(A)].reply == nil and replied.drafts[tostring(A)].text == "still here")
+
+	-- An exited agent clears a reply even when its old message scrolled out of the snapshot.
+	local offscreen = chat.init({
+		target = A,
+		drafts = { [tostring(A)] = { text = "still here", reply = { id = "old", thread = "one", preview = "old", pane = A }, images = {} } },
+	})
+	offscreen.hub = { agents = { { pane = A, alias = "left", state = "exited" } }, messages = {} }
+	chat.reconcile(offscreen, offscreen.hub, nil)
+	assert(offscreen.drafts[tostring(A)].reply == nil and offscreen.drafts[tostring(A)].text == "still here")
+end)
+
+test("session change keeps drafts only in the new scope, preserving text", function()
+	local s, _, _, key, _ = setup(A)
+	key("paste", "keep me")
+	local next_hub: Record = {
+		session_id = 9,
+		history_revision = 1,
+		agents = { { pane = B, alias = "right", state = "idle" } },
+		messages = {},
+	}
+	chat.reconcile(s, next_hub, { session_changed = true })
+	assert(s.target == nil and s.drafts[""].text == "keep me" and s.drafts[tostring(A)] == nil)
+
+	local same = chat.init({ target = B, label = "right", drafts = { [tostring(B)] = { text = "same session" } } })
+	same.hub = next_hub
+	chat.reconcile(same, next_hub, { session_changed = true })
+	assert(same.target == B and same.drafts[tostring(B)].text == "same session")
+
+	local merged = chat.init({
+		target = A,
+		drafts = { [tostring(A)] = { text = "extra" }, [""] = { text = "note" } },
+	})
+	merged.hub = next_hub
+	chat.reconcile(merged, next_hub, { session_changed = true })
+	assert(merged.drafts[""].text == "note\nextra")
+end)
+
 print(string.format("chat_view_spec: %d passed", ok_count))

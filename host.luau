@@ -1,9 +1,11 @@
 --!strict
--- Host half for tern-intercom (v0.2):
+-- Host half for tern-intercom (protocol 2):
 --   1. Supervises the Bun companion (`dist/companion.js` else `server/main.ts`),
---      preserving a healthy matching-version companion across `tern plugin reload`.
---   2. Subscribes to live HubSnapshot updates (`GET /api/hub/stream` SSE, with graceful
---      fallback to `/api/hub` polling when companion predates the stream endpoint).
+--      preserving a healthy matching-version companion across `tern plugin reload`
+--      and replacing one that still speaks an older protocol.
+--   2. Opens one independent, scoped HubSnapshot stream per mounted block
+--      (`GET /api/hub/stream` with `X-Intercom-Block: <pane>`). There is no shared
+--      global snapshot and no legacy `/api/hub` fallback.
 --   3. Defines two independent Geist-sans blocks (`mode = "screen", chat = false, font = "sans"`):
 --        * `tern-intercom.agents` — backed by `lib/agents_view.luau`
 --        * `tern-intercom.chat`   — backed by `lib/chat_view.luau` (`features = { "edit", "undo" }`)
@@ -15,15 +17,17 @@ local i18n = require("./lib/i18n")
 local sse = require("./lib/sse")
 local util = require("./lib/util")
 
-local EXPECTED_VERSION = 1
+local EXPECTED_VERSION = 2
 local RESTART_KEY = "intercom.restart"
 local RESTART_APPLIED_KEY = "intercom.restart_applied"
 local PROBE_MS = 15000
 local RESTART_POLL_MS = 2000
-local HUB_FALLBACK_POLL_MS = 2500
 local GRACE_MS = 20000
 local MAX_BLOB_BYTES = 10 * 1024 * 1024
 local BLOB_RETRY_COOLDOWN_MS = 10000
+local BLOCK_RETRY_START_MS = 500
+local UNBOUND_NOTE_KEY = "errors.unbound"
+local UNBOUND_NOTE = "Waiting for this block's Tern session…"
 
 -- Supervisor state
 local spawned = false
@@ -34,23 +38,38 @@ local retry_at = 0
 local retry_delay = 5000
 local last_restart: any = nil
 local unloading = false
+local upgrading = false
+local prefer_source_entry = false
+local spawn_generation = 0
+local upgrade_retry_at = 0
 local probe_timer: TimerHandle? = nil
 local restart_timer: TimerHandle? = nil
 
--- Shared live Hub state for all mounted blocks in this host VM
-local hub_connected = false
-local hub_connecting = false
-local hub_note_key: string? = "errors.connecting"
-local hub_note_args: { [string]: any }? = nil
-local hub_note_default: string? = "Connecting to Intercom companion…"
-local hub_note: string? = i18n.t("errors.connecting", nil, "Connecting to Intercom companion…")
-local latest_hub: { [string]: any }? = nil
-local hub_backoff_ms = 500
-local hub_reconnect_timer: TimerHandle? = nil
-local hub_poll_timer: TimerHandle? = nil
-local hub_stream_unsupported = false
+type BlockKind = "agents" | "chat"
+type BlockHub = { [string]: any }
+type BlockLink = {
+	pane: number,
+	kind: BlockKind,
+	cx: BlockCx,
+	state: any,
+	hub: BlockHub?,
+	connected: boolean,
+	session_id: number?,
+	history_revision: number?,
+	note: string?,
+	note_key: string?,
+	note_args: { [string]: any }?,
+	note_default: string?,
+	connecting: boolean,
+	booting: boolean,
+	backoff_ms: number,
+	retry_timer: TimerHandle?,
+	closed: boolean,
+	focus_composer: boolean?,
+}
 
-local mounted: { [number]: { cx: BlockCx, focus_composer: boolean? } } = {}
+-- One entry per live mounted block; each owns its own scoped snapshot and stream.
+local mounted: { [number]: BlockLink } = {}
 local blob_cache: { [string]: string } = {}
 local blob_failed_at: { [string]: number } = {}
 
@@ -186,20 +205,95 @@ local function read_server(): util.ServerInfo?
 	return util.validate_server_info(decoded)
 end
 
-local function render_all_blocks()
-	if next(mounted) == nil then return end
-	-- BlockCx silently ignores calls after closure. Only the host pane list reports liveness.
-	local running: { [number]: boolean } = {}
+-- Mounted Block Registry ------------------------------------------------------
+
+local function pane_is_live(pane: number): boolean
 	for _, p in ipairs(tern.pane.list()) do
-		running[p.pane] = true
-	end
-	for pane, entry in pairs(mounted) do
-		if running[pane] then
-			entry.cx:render()
-		else
-			mounted[pane] = nil
+		if p.pane == pane then
+			return true
 		end
 	end
+	return false
+end
+
+local function unmount_block(pane: number, expected: BlockLink?)
+	local entry = mounted[pane]
+	if entry == nil or (expected ~= nil and entry ~= expected) then
+		return
+	end
+	entry.closed = true
+	if entry.retry_timer ~= nil then
+		entry.retry_timer:cancel()
+		entry.retry_timer = nil
+	end
+	if type(entry.state) == "table" then
+		entry.state.hub = nil
+	end
+	mounted[pane] = nil
+end
+
+local function prune_blocks()
+	if next(mounted) == nil then
+		return
+	end
+	local live: { [number]: boolean } = {}
+	for _, p in ipairs(tern.pane.list()) do
+		live[p.pane] = true
+	end
+	for pane, entry in pairs(mounted) do
+		if not live[pane] then
+			unmount_block(pane, entry)
+		end
+	end
+end
+
+local function render_block(entry: BlockLink)
+	if entry.closed or mounted[entry.pane] ~= entry then
+		return
+	end
+	entry.cx:render()
+end
+
+local function render_all_blocks()
+	prune_blocks()
+	if next(mounted) == nil then
+		return
+	end
+	for _, entry in pairs(mounted) do
+		entry.cx:render()
+	end
+end
+
+local function set_note(entry: BlockLink, key: string?, args: { [string]: any }?, default: string?)
+	entry.note_key, entry.note_args, entry.note_default = key, args, default
+	entry.note = if key ~= nil
+		then i18n.t(key, args, default)
+		elseif type(default) == "string" and default ~= "" then default
+		else nil
+end
+
+local function clear_note(entry: BlockLink)
+	entry.note, entry.note_key, entry.note_args, entry.note_default = nil, nil, nil, nil
+end
+
+local function set_block_hub(entry: BlockLink, hub: BlockHub?)
+	entry.hub = hub
+	if type(entry.state) == "table" then
+		entry.state.hub = hub
+	end
+end
+
+local function set_block_scope(entry: BlockLink, session_id: number?, history_revision: number?)
+	entry.session_id = session_id
+	entry.history_revision = history_revision
+	if type(entry.state) == "table" then
+		entry.state.session_id = session_id
+		entry.state.history_revision = history_revision
+	end
+end
+
+local function block_ready(entry: BlockLink?): boolean
+	return entry ~= nil and entry.connected and entry.hub ~= nil
 end
 
 -- Companion HTTP Helper -------------------------------------------------------
@@ -208,7 +302,8 @@ local function companion_api(
 	method: string,
 	path: string,
 	body_tbl: any?,
-	cb: ((data: any?, err: string?) -> ())?
+	cb: ((data: any?, err: string?) -> ())?,
+	block_pane: number?
 )
 	local info = read_server()
 	if not info then
@@ -217,10 +312,22 @@ local function companion_api(
 		end
 		return
 	end
+	if block_pane ~= nil and info.version ~= EXPECTED_VERSION then
+		if cb then
+			cb(
+				nil,
+				i18n.t("errors.protocol_required", { version = EXPECTED_VERSION }, "Companion protocol {version} is required")
+			)
+		end
+		return
+	end
 
 	local headers: { [string]: string } = {
 		["X-Intercom-Token"] = info.token,
 	}
+	if block_pane ~= nil then
+		headers["X-Intercom-Block"] = tostring(block_pane)
+	end
 	local body: string? = nil
 	if body_tbl ~= nil then
 		headers["Content-Type"] = "application/json"
@@ -262,167 +369,239 @@ local function companion_api(
 	end)
 end
 
--- Shared Live Hub Subscription (SSE `/api/hub/stream` + `/api/hub` fallback) --
+-- Per-Block Scoped Hub Subscription (`GET /api/hub/stream`) --------------------
 
-local function fetch_hub_once(after: (() -> ())?)
-	companion_api("GET", "/api/hub", nil, function(data, err)
-		if unloading then
-			return
-		end
-		if err == nil and type(data) == "table" then
-			hub_connected = true
-			hub_note = nil
-			hub_note_key = nil
-			hub_note_args = nil
-			hub_note_default = nil
-			latest_hub = data
-			render_all_blocks()
-		elseif err ~= nil and not hub_connecting then
-			hub_connected = false
-			hub_note_key = nil
-			hub_note_args = nil
-			hub_note_default = nil
-			hub_note = err
-			render_all_blocks()
-		end
-		if after then
-			after()
-		end
-	end)
-end
+local connect_block_stream: (entry: BlockLink) -> ()
 
-local function ensure_fallback_poll()
-	if unloading or hub_poll_timer ~= nil then
+local function schedule_block_reconnect(
+	entry: BlockLink,
+	reason: string?,
+	key: string?,
+	args: { [string]: any }?,
+	default_msg: string?
+)
+	if unloading or entry.closed or mounted[entry.pane] ~= entry then
 		return
 	end
-	local function poll_step()
-		if unloading then
-			return
-		end
-		hub_poll_timer = tern.timer(HUB_FALLBACK_POLL_MS, function()
-			hub_poll_timer = nil
-			if unloading then
-				return
-			end
-			if hub_stream_unsupported then
-				fetch_hub_once(poll_step)
-			end
-		end)
-	end
-	fetch_hub_once(poll_step)
-end
-
-local connect_hub_stream: () -> ()
-
-local function schedule_hub_reconnect(reason: string?, key: string?, args: { [string]: any }?, default_msg: string?)
-	if unloading then
-		return
-	end
-	hub_connected = false
-	hub_connecting = false
+	entry.connected = false
+	set_block_hub(entry, nil)
 	if key ~= nil then
-		hub_note_key = key
-		hub_note_args = args
-		hub_note_default = default_msg
-		hub_note = i18n.t(key, args, default_msg)
+		set_note(entry, key, args, default_msg)
 	elseif reason ~= nil then
-		hub_note_key = nil
-		hub_note_args = nil
-		hub_note_default = nil
-		hub_note = reason
+		set_note(entry, nil, nil, reason)
 	else
-		hub_note_key = "errors.reconnecting"
-		hub_note_args = nil
-		hub_note_default = "Reconnecting to companion…"
-		hub_note = i18n.t("errors.reconnecting", nil, "Reconnecting to companion…")
+		set_note(entry, "errors.reconnecting", nil, "Reconnecting to companion…")
 	end
-	render_all_blocks()
+	if not entry.booting then
+		render_block(entry)
+	end
 
-	if hub_reconnect_timer ~= nil then
+	if entry.retry_timer ~= nil then
 		return
 	end
-	local delay = hub_backoff_ms
-	hub_backoff_ms = util.next_backoff_ms(hub_backoff_ms)
-	hub_reconnect_timer = tern.timer(delay, function()
-		hub_reconnect_timer = nil
-		if not unloading then
-			connect_hub_stream()
+	local delay = entry.backoff_ms
+	entry.backoff_ms = util.next_backoff_ms(entry.backoff_ms)
+	entry.retry_timer = tern.timer(delay, function()
+		entry.retry_timer = nil
+		if unloading or entry.closed or mounted[entry.pane] ~= entry then
+			return
 		end
+		if not pane_is_live(entry.pane) then
+			unmount_block(entry.pane, entry)
+			return
+		end
+		connect_block_stream(entry)
 	end)
 end
 
-connect_hub_stream = function()
-	if unloading or hub_connecting then
+local function apply_scope_hub(entry: BlockLink, snap: BlockHub)
+	local raw_sid = snap.session_id
+	local sid: number? = if type(raw_sid) == "number" and raw_sid >= 0 and math.floor(raw_sid) == raw_sid
+		then raw_sid
+		else nil
+	if sid == nil then
+		-- A scope-less snapshot is the legacy global view; a v2 block never shows it.
+		set_block_hub(entry, nil)
+		set_note(entry, UNBOUND_NOTE_KEY, nil, UNBOUND_NOTE)
+		render_block(entry)
+		return
+	end
+
+	local raw_rev = snap.history_revision
+	local rev: number? = if type(raw_rev) == "number" then raw_rev else nil
+	local prev_session = entry.session_id
+	local prev_rev = entry.history_revision
+	local scope_known = prev_session ~= nil and prev_rev ~= nil
+	local session_changed = prev_session ~= nil and prev_session ~= sid
+	local history_changed = prev_rev ~= nil and rev ~= nil and prev_rev ~= rev
+
+	set_block_scope(entry, sid, rev)
+	set_block_hub(entry, snap)
+	entry.connected = true
+	clear_note(entry)
+
+	local change = {
+		session_changed = session_changed,
+		history_changed = history_changed,
+		initial = not scope_known,
+	}
+	if type(entry.state) == "table" then
+		if entry.kind == "chat" then
+			chat_view.reconcile(entry.state, snap, change)
+		else
+			agents_view.reconcile(entry.state, snap, change)
+		end
+	end
+	render_block(entry)
+end
+
+local function apply_block_event(entry: BlockLink, ev: any)
+	if ev.event == "hub" then
+		local ok_dec, snap = pcall(tern.json.decode, ev.data)
+		if ok_dec and type(snap) == "table" then
+			apply_scope_hub(entry, snap)
+		end
+	elseif ev.event == "unbound" then
+		-- The pane's session mapping vanished: drop the scoped view, keep draft text.
+		set_block_hub(entry, nil)
+		set_note(entry, UNBOUND_NOTE_KEY, nil, UNBOUND_NOTE)
+		render_block(entry)
+	end
+end
+
+connect_block_stream = function(entry: BlockLink)
+	if unloading or entry.closed or entry.connecting or mounted[entry.pane] ~= entry then
 		return
 	end
 	local info = read_server()
 	if not info then
-		schedule_hub_reconnect(nil, "errors.waiting_start", nil, "Waiting for Companion to start…")
+		schedule_block_reconnect(entry, nil, "errors.waiting_start", nil, "Waiting for Companion to start…")
+		return
+	end
+	if info.version ~= EXPECTED_VERSION then
+		schedule_block_reconnect(
+			entry,
+			nil,
+			"errors.protocol_upgrading",
+			{ version = EXPECTED_VERSION },
+			"Waiting for companion protocol {version}…"
+		)
 		return
 	end
 
-	hub_connecting = true
+	entry.connecting = true
 	local parser = sse.new()
-	local saw_status: number = 0
-
-	tern.fetch(util.base_url(info) .. "/api/hub/stream", {
-		method = "GET",
-		headers = {
-			["X-Intercom-Token"] = info.token,
-			["Accept"] = "text/event-stream",
-		},
-		timeout_ms = math.huge,
-		stream = function(chunk: string, head: FetchHead): boolean?
-			if unloading then
-				return false
-			end
-			saw_status = head.status
-			if head.status ~= 200 then
-				return false
-			end
-			if not hub_connected then
-				hub_connected = true
-				hub_stream_unsupported = false
-				hub_backoff_ms = 500
-				hub_note = nil
-				hub_note_key = nil
-				hub_note_args = nil
-				hub_note_default = nil
-				if hub_poll_timer ~= nil then
-					hub_poll_timer:cancel()
-					hub_poll_timer = nil
+	local saw_status = 0
+	local pane = entry.pane
+	local ok_fetch, fetch_err = pcall(function()
+		tern.fetch(util.base_url(info) .. "/api/hub/stream", {
+			method = "GET",
+			headers = {
+				["X-Intercom-Token"] = info.token,
+				["Accept"] = "text/event-stream",
+				["X-Intercom-Block"] = tostring(pane),
+			},
+			timeout_ms = math.huge,
+			stream = function(chunk: string, head: FetchHead): boolean?
+				if unloading or entry.closed or mounted[pane] ~= entry then
+					return false
 				end
-				render_all_blocks()
-			end
-			local events = sse.feed(parser, chunk)
-			for _, ev in ipairs(events) do
-				if ev.event == "hub" then
-					local ok_dec, snap = pcall(tern.json.decode, ev.data)
-					if ok_dec and type(snap) == "table" then
-						latest_hub = snap
-						render_all_blocks()
+				-- Heartbeats keep arriving after a block closes; prune on every chunk.
+				if not pane_is_live(pane) then
+					unmount_block(pane, entry)
+					return false
+				end
+				saw_status = head.status
+				if head.status ~= 200 then
+					return false
+				end
+				if not entry.connected then
+					entry.connected = true
+					entry.backoff_ms = BLOCK_RETRY_START_MS
+					if entry.retry_timer ~= nil then
+						entry.retry_timer:cancel()
+						entry.retry_timer = nil
 					end
+					if entry.hub == nil then
+						set_note(entry, UNBOUND_NOTE_KEY, nil, UNBOUND_NOTE)
+					end
+					render_block(entry)
 				end
+				for _, ev in ipairs(sse.feed(parser, chunk)) do
+					if unloading or entry.closed or mounted[pane] ~= entry then
+						return false
+					end
+					apply_block_event(entry, ev)
+				end
+				return nil
+			end,
+		}, function(res: FetchResult)
+			entry.connecting = false
+			if unloading or entry.closed or mounted[pane] ~= entry then
+				return
 			end
-			return nil
-		end,
-	}, function(res: FetchResult)
-		hub_connecting = false
-		if unloading then
-			return
-		end
-		if saw_status == 404 or res.status == 404 then
-			-- Running companion predates `/api/hub/stream`; gracefully poll `/api/hub` until rebuilt.
-			hub_stream_unsupported = true
-			ensure_fallback_poll()
-			return
-		end
-		if res.error ~= nil then
-			schedule_hub_reconnect(res.error)
-		else
-			schedule_hub_reconnect(nil, "errors.stream_closed", { status = res.status }, "Stream closed (HTTP {status})")
-		end
+			if saw_status == 404 or res.status == 404 then
+				-- No scoped stream: never fall back to the legacy global hub.
+				schedule_block_reconnect(
+					entry,
+					nil,
+					"errors.block_unsupported",
+					nil,
+					"Scoped hub stream unavailable; retrying…"
+				)
+			elseif res.error ~= nil then
+				schedule_block_reconnect(entry, res.error)
+			else
+				schedule_block_reconnect(entry, nil, "errors.stream_closed", { status = res.status }, "Stream closed (HTTP {status})")
+			end
+		end)
 	end)
+	if not ok_fetch then
+		entry.connecting = false
+		schedule_block_reconnect(entry, tostring(fetch_err))
+	end
+end
+
+local function mount_block(cx: BlockCx, kind: BlockKind, state: any, saved: any): BlockLink
+	local prev = mounted[cx.pane]
+	if prev ~= nil then
+		unmount_block(cx.pane, prev)
+	end
+
+	local saved_session: number? = if type(saved) == "table" and type(saved.session_id) == "number"
+		then saved.session_id
+		else nil
+	local saved_revision: number? = if type(saved) == "table" and type(saved.history_revision) == "number"
+		then saved.history_revision
+		else nil
+
+	local entry: BlockLink = {
+		pane = cx.pane,
+		kind = kind,
+		cx = cx,
+		state = state,
+		hub = nil,
+		connected = false,
+		session_id = saved_session,
+		history_revision = saved_revision,
+		note = nil,
+		note_key = "errors.connecting",
+		note_args = nil,
+		note_default = "Connecting to Intercom companion…",
+		connecting = false,
+		booting = true,
+		backoff_ms = BLOCK_RETRY_START_MS,
+		retry_timer = nil,
+		closed = false,
+		focus_composer = nil,
+	}
+	entry.note = i18n.t("errors.connecting", nil, "Connecting to Intercom companion…")
+	set_block_hub(entry, nil)
+	set_block_scope(entry, saved_session, saved_revision)
+	mounted[cx.pane] = entry
+	connect_block_stream(entry)
+	entry.booting = false
+	return entry
 end
 
 local function action_label(action: string): string
@@ -440,31 +619,57 @@ local function action_label(action: string): string
 	return action
 end
 
+local function agent_in_hub(hub: any, pane: number): boolean
+	if type(hub) ~= "table" or type(hub.agents) ~= "table" then
+		return false
+	end
+	for _, a in ipairs(hub.agents) do
+		if type(a) == "table" and a.pane == pane then
+			return true
+		end
+	end
+	return false
+end
+
 -- Block 1: `tern-intercom.agents` (Geist sans Roster & Control) ---------------
 
 local function make_agents_effects(cx: BlockCx, window_key: string?): agents_view.AgentsEffects
+	local function scoped(pane: number): boolean
+		local entry = mounted[cx.pane]
+		if entry == nil or not agent_in_hub(entry.hub, pane) then
+			cx:toast("warning", i18n.t("toast.agent_not_in_session", nil, "Agent is not in this session"))
+			return false
+		end
+		return true
+	end
+
 	return {
 		focus_agent = function(pane: number)
+			if not scoped(pane) then
+				return
+			end
 			companion_api("POST", "/api/agents/control", { target = pane, action = "focus" }, function(_d, err)
 				if err then
 					cx:toast("error", i18n.t("toast.focus_failed", nil, "Focus failed"), err)
 				end
-			end)
+			end, cx.pane)
 		end,
 		compose_to = function(target)
 			local url = "tern-intercom://focus-chat?pane=" .. tostring(target.pane or target.target)
 			cx:open(url, if window_key then { window = window_key } else nil)
 		end,
 		control_agent = function(pane: number, action)
+			if not scoped(pane) then
+				return
+			end
 			companion_api("POST", "/api/agents/control", { target = pane, action = action }, function(_d, err)
 				local act_text = action_label(action)
 				if err then
 					cx:toast("error", i18n.t("toast.agent_action_failed", { action = act_text }, "Agent {action} failed"), err)
 				else
 					cx:toast("info", i18n.t("toast.agent_action_plain", { action = act_text }, "Agent: {action}"))
-					fetch_hub_once(nil)
 				end
-			end)
+			end, cx.pane)
 		end,
 		toggle_pause = function(next_paused: boolean)
 			companion_api("POST", "/api/settings", { auto_push_paused = next_paused }, function(_d, err)
@@ -477,9 +682,8 @@ local function make_agents_effects(cx: BlockCx, window_key: string?): agents_vie
 							then i18n.t("common.autopush_paused", nil, "Auto-push paused")
 							else i18n.t("common.autopush_resumed", nil, "Auto-push resumed")
 					)
-					fetch_hub_once(nil)
 				end
-			end)
+			end, cx.pane)
 		end,
 		flush_queue = function()
 			companion_api("POST", "/api/messages/flush", {}, function(_d, err)
@@ -488,12 +692,14 @@ local function make_agents_effects(cx: BlockCx, window_key: string?): agents_vie
 				else
 					cx:toast("info", i18n.t("toast.flushed_pushes", nil, "Flushed queued pushes"))
 				end
-			end)
+			end, cx.pane)
 		end,
 		refresh = function()
-			companion_api("GET", "/api/agents?refresh=1", nil, function()
-				fetch_hub_once(nil)
-			end)
+			local entry = mounted[cx.pane]
+			if entry ~= nil and not entry.connected and not entry.connecting then
+				connect_block_stream(entry)
+			end
+			companion_api("GET", "/api/agents?refresh=1", nil, nil, cx.pane)
 		end,
 		open_link = function(url: string)
 			if window_key and window_key ~= "" then
@@ -517,16 +723,15 @@ tern.block.define("agents", {
 	font = "sans",
 	init = function(cx: BlockCx, _args: { string }, saved: any): agents_view.AgentsState
 		local st = agents_view.init(saved)
-		mounted[cx.pane] = { cx = cx }
-		if latest_hub == nil then
-			fetch_hub_once(nil)
-		end
+		mount_block(cx, "agents", st, saved)
 		return st
 	end,
 	view = function(state: agents_view.AgentsState, cx: BlockCx): BlockView
-		local built = agents_view.render(tern.ui, state, latest_hub, {
-			connected = hub_connected,
-			connection_note = hub_note,
+		local entry = mounted[cx.pane]
+		local hub = state.hub
+		local built = agents_view.render(tern.ui, state, hub, {
+			connected = block_ready(entry),
+			connection_note = if entry ~= nil then entry.note else nil,
 			cols = cx.cols,
 			rows = cx.rows,
 			now_ms = now_ms(),
@@ -537,17 +742,22 @@ tern.block.define("agents", {
 		}
 	end,
 	title = function(state: agents_view.AgentsState): string?
-		return agents_view.title(state, latest_hub)
+		return agents_view.title(state, state.hub)
 	end,
 	key = function(state: agents_view.AgentsState, key: Key, cx: BlockCx): boolean?
-		return agents_view.on_key(state, key, latest_hub, make_agents_effects(cx, nil))
+		local entry = mounted[cx.pane]
+		return agents_view.on_key(state, key, if entry ~= nil then entry.hub else nil, make_agents_effects(cx, nil))
 	end,
 	event = function(state: agents_view.AgentsState, ev: UiEvent, cx: BlockCx)
 		local win_key = if type(ev.window) == "string" then ev.window else nil
-		agents_view.on_event(state, ev, latest_hub, make_agents_effects(cx, win_key))
+		local entry = mounted[cx.pane]
+		agents_view.on_event(state, ev, if entry ~= nil then entry.hub else nil, make_agents_effects(cx, win_key))
 	end,
 	save = function(state: agents_view.AgentsState): any
-		return agents_view.save(state)
+		local out = agents_view.save(state)
+		out.session_id = state.session_id
+		out.history_revision = state.history_revision
+		return out
 	end,
 })
 
@@ -606,7 +816,7 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 				end
 				resolve_attachment_blob(cx, att)
 				done(att, nil)
-			end)
+			end, cx.pane)
 		end,
 		resolve_blob = function(attachment: any): string?
 			return resolve_attachment_blob(cx, attachment)
@@ -617,17 +827,14 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 				cb(ok, err)
 				if ok then
 					cx:save()
-					if hub_stream_unsupported then
-						fetch_hub_once(nil)
-					end
 				end
-			end)
+			end, cx.pane)
 		end,
 		ack_messages = function(ids: { string })
 			if #ids == 0 then
 				return
 			end
-			companion_api("POST", "/api/messages/ack", { message_ids = ids }, nil)
+			companion_api("POST", "/api/messages/ack", { message_ids = ids }, nil, cx.pane)
 		end,
 		reset_loop = function(thread_id: string)
 			companion_api("POST", "/api/settings", { reset_thread_id = thread_id }, function(_d, err)
@@ -635,11 +842,8 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 					cx:toast("error", i18n.t("toast.loop_reset_failed", nil, "Reset loop guard failed"), err)
 				else
 					cx:toast("success", i18n.t("toast.loop_reset", nil, "Loop guard reset"))
-					if hub_stream_unsupported then
-						fetch_hub_once(nil)
-					end
 				end
-			end)
+			end, cx.pane)
 		end,
 		flush_queue = function()
 			companion_api("POST", "/api/messages/flush", {}, function(_d, err)
@@ -648,7 +852,7 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 				else
 					cx:toast("info", i18n.t("toast.flushed_pushes", nil, "Flushed queued pushes"))
 				end
-			end)
+			end, cx.pane)
 		end,
 		open_link = function(url: string)
 			if window_key and window_key ~= "" then
@@ -678,21 +882,19 @@ tern.block.define("chat", {
 		-- Tern replays launch arguments on restore. Saved drafts keep their current recipient.
 		local pane = if type(saved) ~= "table" and args[1] then tonumber(args[1]) else nil
 		local st = chat_view.init(saved, if pane then { target = pane } else nil)
-		mounted[cx.pane] = { cx = cx, focus_composer = st.editing }
-		if latest_hub == nil then
-			fetch_hub_once(nil)
-		end
+		local entry = mount_block(cx, "chat", st, saved)
+		entry.focus_composer = st.editing
 		return st
 	end,
 	view = function(state: chat_view.ChatState, cx: BlockCx): BlockView
-		local built = chat_view.render(tern.ui, state, latest_hub, {
-			connected = hub_connected,
+		local entry = mounted[cx.pane]
+		local built = chat_view.render(tern.ui, state, state.hub, {
+			connected = block_ready(entry),
 			cols = cx.cols,
 			rows = cx.rows,
 			now_ms = now_ms(),
 		}, make_chat_effects(cx, nil))
-		local entry = mounted[cx.pane]
-		if entry and entry.focus_composer then
+		if entry ~= nil and entry.focus_composer then
 			entry.focus_composer = false
 			cx:frame({ { "focus", "dock.composer" } })
 		end
@@ -703,17 +905,24 @@ tern.block.define("chat", {
 		}
 	end,
 	title = function(state: chat_view.ChatState): string?
-		return chat_view.title(state, latest_hub)
+		return chat_view.title(state, state.hub)
 	end,
 	key = function(state: chat_view.ChatState, key: Key, cx: BlockCx): boolean?
-		return chat_view.on_key(state, key, latest_hub, make_chat_effects(cx, nil))
+		local entry = mounted[cx.pane]
+		state.connected = block_ready(entry)
+		return chat_view.on_key(state, key, if entry ~= nil then entry.hub else nil, make_chat_effects(cx, nil))
 	end,
 	event = function(state: chat_view.ChatState, ev: UiEvent, cx: BlockCx)
 		local win_key = if type(ev.window) == "string" then ev.window else nil
-		chat_view.on_event(state, ev, latest_hub, make_chat_effects(cx, win_key))
+		local entry = mounted[cx.pane]
+		state.connected = block_ready(entry)
+		chat_view.on_event(state, ev, if entry ~= nil then entry.hub else nil, make_chat_effects(cx, win_key))
 	end,
 	save = function(state: chat_view.ChatState): any
-		return chat_view.save(state)
+		local out = chat_view.save(state)
+		out.session_id = state.session_id
+		out.history_revision = state.history_revision
+		return out
 	end,
 })
 
@@ -734,7 +943,17 @@ local function resolve_bun(): string
 end
 
 local function resolve_entry(): string?
-	for _, p in ipairs(util.companion_candidates(tern.plugin.dir)) do
+	local candidates = util.companion_candidates(tern.plugin.dir)
+	if prefer_source_entry then
+		-- A stale built `dist/companion.js` can speak protocol 1; prefer the source entry.
+		for i = #candidates, 1, -1 do
+			if tern.fs.exists(candidates[i]) then
+				return candidates[i]
+			end
+		end
+		return nil
+	end
+	for _, p in ipairs(candidates) do
 		if tern.fs.exists(p) then
 			return p
 		end
@@ -767,6 +986,8 @@ local function spawn_companion()
 	end
 
 	local argv = { resolve_bun(), entry }
+	spawn_generation += 1
+	local generation = spawn_generation
 	spawned = true
 	spawned_at = tern.now()
 	failures = 0
@@ -781,6 +1002,10 @@ local function spawn_companion()
 				TERN_INTERCOM_PLUGIN_DIR = tern.plugin.dir,
 			},
 		}, function(result: ProcessResult)
+			-- An upgrade may already have spawned its replacement; its exit is not ours.
+			if generation ~= spawn_generation then
+				return
+			end
 			spawned = false
 			local uptime = tern.now() - spawned_at
 			retry_delay = if uptime < 10000 then math.min(retry_delay * 2, 120000) else 5000
@@ -796,8 +1021,10 @@ local function spawn_companion()
 	end)
 
 	if not ok then
-		spawned = false
-		retry_at = tern.now() + retry_delay
+		if generation == spawn_generation then
+			spawned = false
+			retry_at = tern.now() + retry_delay
+		end
 		log_warn("failed to start companion", tostring(err))
 	end
 end
@@ -817,8 +1044,28 @@ local function probe_companion(cb: (boolean, util.ServerInfo?) -> ())
 		headers = { ["X-Intercom-Token"] = info.token },
 		timeout_ms = 2500,
 	}, function(result: FetchResult)
-		local healthy = (result.error == nil and result.status == 200)
-		cb(healthy, info)
+		if result.error ~= nil or result.status ~= 200 then
+			cb(false, info)
+			return
+		end
+		-- A stale `server.json` can outlive its companion; trust the live status body.
+		local actual = info
+		local ok_dec, body = pcall(tern.json.decode, result.body)
+		if ok_dec and type(body) == "table" and type(body.version) == "number" and body.version ~= info.version then
+			actual = {
+				version = body.version,
+				pid = info.pid,
+				host = info.host,
+				port = info.port,
+				token = info.token,
+				started_at = info.started_at,
+			}
+		end
+		local healthy = actual.version == EXPECTED_VERSION
+		if not healthy then
+			log_warn("companion reported protocol", actual.version, "expected", EXPECTED_VERSION)
+		end
+		cb(healthy, actual)
 	end)
 end
 
@@ -871,15 +1118,17 @@ local function check_explicit_restart(): boolean
 		pcall(tern.kv.set, RESTART_APPLIED_KEY, restart_val)
 		log_info("explicit restart requested via kv", restart_val)
 		spawned = false
+		spawn_generation += 1
+		upgrade_retry_at = 0
 		failures = 0
 		idle_failures = 0
 		retry_at = 0
 		retry_delay = 5000
-		hub_stream_unsupported = false
 		shutdown_companion(function()
 			if not unloading then
 				tern.timer(300, function()
 					if not unloading then
+						retry_at = 0
 						spawn_companion()
 					end
 				end)
@@ -888,6 +1137,36 @@ local function check_explicit_restart(): boolean
 		return true
 	end
 	return false
+end
+
+local function upgrade_companion()
+	if unloading or upgrading then
+		return
+	end
+	if tern.now() < upgrade_retry_at then
+		return
+	end
+	upgrade_retry_at = tern.now() + 60000
+	upgrading = true
+	-- An old built companion must not win the next spawn over a newer source entry.
+	prefer_source_entry = true
+	log_warn("companion speaks an older protocol; restarting for protocol", EXPECTED_VERSION)
+	spawned = false
+	spawn_generation += 1
+	failures = 0
+	idle_failures = 0
+	retry_at = 0
+	shutdown_companion(function()
+		upgrading = false
+		if not unloading then
+			tern.timer(300, function()
+				if not unloading then
+					retry_at = 0
+					spawn_companion()
+				end
+			end)
+		end
+	end)
 end
 
 local function schedule_restart_watch()
@@ -909,6 +1188,12 @@ tick = function()
 		return
 	end
 
+	prune_blocks()
+	if upgrading then
+		schedule_next()
+		return
+	end
+
 	if check_explicit_restart() then
 		schedule_next()
 		return
@@ -916,9 +1201,15 @@ tick = function()
 
 	if spawned then
 		if tern.now() - spawned_at > GRACE_MS then
-			probe_companion(function(up)
+			probe_companion(function(up, probed)
+				if unloading or upgrading then
+					return
+				end
 				if up then
 					failures = 0
+					upgrade_retry_at = 0
+				elseif probed ~= nil and probed.version ~= EXPECTED_VERSION then
+					upgrade_companion()
 				else
 					failures += 1
 					if failures >= 3 then
@@ -936,16 +1227,19 @@ tick = function()
 			spawn_companion()
 		else
 			probe_companion(function(up, probed)
+				if unloading or upgrading then
+					return
+				end
 				if up then
 					idle_failures = 0
+					upgrade_retry_at = 0
+				elseif probed ~= nil and probed.version ~= EXPECTED_VERSION then
+					upgrade_companion()
 				else
 					idle_failures += 1
-					if probed and probed.version ~= EXPECTED_VERSION then
-						shutdown_companion(function()
-							spawn_companion()
-						end)
-					elseif idle_failures >= 2 then
+					if idle_failures >= 2 then
 						idle_failures = 0
+						retry_at = 0
 						spawn_companion()
 					end
 				end
@@ -957,14 +1251,9 @@ tick = function()
 end
 
 tern.on("locale", function(_ev: LocaleEvent)
-	if not hub_connected then
-		if hub_note_key ~= nil then
-			hub_note = i18n.t(hub_note_key, hub_note_args, hub_note_default)
-		end
-		if hub_stream_unsupported then
-			fetch_hub_once(nil)
-		elseif not hub_connecting then
-			connect_hub_stream()
+	for _, entry in pairs(mounted) do
+		if entry.note_key ~= nil then
+			entry.note = i18n.t(entry.note_key, entry.note_args, entry.note_default)
 		end
 	end
 	render_all_blocks()
@@ -980,13 +1269,8 @@ tern.on("unload", function()
 		restart_timer:cancel()
 		restart_timer = nil
 	end
-	if hub_reconnect_timer then
-		hub_reconnect_timer:cancel()
-		hub_reconnect_timer = nil
-	end
-	if hub_poll_timer then
-		hub_poll_timer:cancel()
-		hub_poll_timer = nil
+	for pane, entry in pairs(mounted) do
+		unmount_block(pane, entry)
 	end
 end)
 
@@ -1003,4 +1287,3 @@ end
 
 tick()
 schedule_restart_watch()
-connect_hub_stream()

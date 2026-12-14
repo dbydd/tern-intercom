@@ -34,6 +34,14 @@ export type AgentsState = {
 	show_detail: boolean,
 	detail_touched: boolean,
 	confirm: ConfirmState?,
+	-- Host-owned scope mirror; never persisted by `save`.
+	hub: { [string]: any }?, session_id: number?, history_revision: number?,
+}
+
+export type ScopeChange = {
+	session_changed: boolean?,
+	history_changed: boolean?,
+	initial: boolean?,
 }
 
 export type RenderOpts = {
@@ -84,6 +92,27 @@ function M.save(state: AgentsState): { [string]: any }
 		selected_pane = state.selected_pane,
 		show_detail = state.show_detail,
 	}
+end
+
+--- Clears selection and confirmation state that no longer belongs to the scoped snapshot.
+function M.reconcile(state: AgentsState, hub: { [string]: any }?, change: ScopeChange?)
+	if type(hub) ~= "table" or type(hub.agents) ~= "table" then
+		state.confirm = nil
+		return
+	end
+	local panes: { [number]: boolean } = {}
+	for _, a in ipairs(hub.agents) do
+		if type(a) == "table" and type(a.pane) == "number" then panes[a.pane] = true end
+	end
+	if state.confirm ~= nil and not panes[state.confirm.pane] then state.confirm = nil end
+	if state.selected_pane ~= nil and not panes[state.selected_pane] then
+		state.selected_pane = nil
+		state.confirm = nil
+	end
+	if change ~= nil and change.session_changed == true then
+		state.selected_pane = nil
+		state.confirm = nil
+	end
 end
 
 local STATE_RANK: { [string]: number } = {

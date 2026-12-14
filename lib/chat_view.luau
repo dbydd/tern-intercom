@@ -20,13 +20,20 @@ export type ChatEffects = {
 	render: () -> (),
 }
 export type RenderOpts = { connected: boolean, cols: number, rows: number, now_ms: number }
+export type ScopeChange = {
+	session_changed: boolean?,
+	history_changed: boolean?,
+	initial: boolean?,
+}
 type Edit = { text: string, cursor: number }
-type Reply = { id: string, thread: string, preview: string }
+type Reply = { id: string, thread: string, preview: string, pane: number? }
 type Draft = { text: string, cursor: number, images: { Record }, importing: boolean, dismissed: boolean, pick: number, undo: { Edit }, reply: Reply?, sending: boolean, error: string? }
 export type ChatState = {
 	target: Address?, label: string?, drafts: { [string]: Draft },
 	thread: string?, menu: string?, active: string?, editing: boolean, connected: boolean,
 	expanded: { [string]: boolean },
+	-- Host-owned scope mirror; never persisted by `save`.
+	hub: { [string]: any }?, session_id: number?, history_revision: number?,
 }
 
 local MAX_IMAGES = 8
@@ -139,13 +146,120 @@ function M.init(saved: any?, pending_target: ChatTarget?): ChatState
 	return state
 end
 
+local function reply_sender_exited(hub: Record?, pane: number?): boolean
+	if pane == nil then return false end
+	local a = agent_for(hub, pane)
+	return a ~= nil and a.state == "exited"
+end
+
+local function index_messages(hub: Record?): ({ [string]: boolean }, { [string]: boolean }, { [string]: boolean })
+	local ids: { [string]: boolean } = {}
+	local threads: { [string]: boolean } = {}
+	local gone: { [string]: boolean } = {}
+	for _, m in ipairs(messages(hub)) do
+		if type(m.id) == "string" then
+			ids[m.id] = true
+			if m.from_alive == false then gone[m.id] = true end
+		end
+		if type(m.thread_id) == "string" then threads[m.thread_id] = true end
+	end
+	return ids, threads, gone
+end
+
 function M.save(state: ChatState): Record
 	local drafts: Record = {}
+	local wants_reply_ids = false
+	for _, d in pairs(state.drafts) do
+		if d.reply ~= nil then
+			wants_reply_ids = true
+			break
+		end
+	end
+	local ids: { [string]: boolean }? = nil
+	local gone: { [string]: boolean }? = nil
+	if wants_reply_ids and type(state.hub) == "table" then
+		local _threads: { [string]: boolean }
+		ids, _threads, gone = index_messages(state.hub)
+	end
 	for address, d in pairs(state.drafts) do
-		if d.text ~= "" or #d.images > 0 then drafts[address] = { text = d.text, reply = d.reply, images = d.images } end
+		if d.text ~= "" or #d.images > 0 then
+			-- A reply save must never outlive its message or its exited sender.
+			local reply = d.reply
+			if reply ~= nil and ids ~= nil and (
+				not ids[reply.id]
+				or (gone ~= nil and gone[reply.id] == true)
+				or reply_sender_exited(state.hub, reply.pane)
+			) then
+				reply = nil
+			end
+			drafts[address] = { text = d.text, reply = reply, images = d.images }
+		end
 	end
 	-- Never silently restore a broadcast as the selected destination.
 	return { target = if state.target ~= ALL then state.target else nil, label = state.label, drafts = drafts }
+end
+
+local function move_target_to_note(state: ChatState)
+	local key = tostring(state.target or "")
+	local d = if key ~= "" then state.drafts[key] else nil
+	if d == nil then
+		state.target, state.label = nil, nil
+		return
+	end
+	-- A send or import still holds this draft; move it once that finishes.
+	if d.sending or d.importing then return end
+
+	local note = state.drafts[""]
+	if note == nil or (note.text == "" and #note.images == 0) then
+		state.drafts[""] = d
+	else
+		if d.text ~= "" then
+			note.text = if note.text == "" then d.text else note.text .. "\n" .. d.text
+		end
+		for _, image in ipairs(d.images) do
+			table.insert(note.images, image)
+		end
+		note.cursor = #note.text
+		if note.error == nil then note.error = d.error end
+		note.dismissed = false
+	end
+	state.drafts[key] = nil
+	state.target, state.label = nil, nil
+end
+
+--- Drops reply/thread/expanded selections that no longer exist in the scoped snapshot.
+--- Unsent draft text, images, and a still-valid recipient stay put.
+function M.reconcile(state: ChatState, hub: Record?, change: ScopeChange?)
+	if type(hub) ~= "table" then return end
+	local ids, threads, gone = index_messages(hub)
+	local validate = change ~= nil
+		and (change.session_changed == true or change.history_changed == true or change.initial == true)
+
+	for _, d in pairs(state.drafts) do
+		if d.reply ~= nil then
+			-- Drop a reply whose message left the snapshot or whose sender exited.
+			if gone[d.reply.id] == true
+				or reply_sender_exited(hub, d.reply.pane)
+				or (validate and not ids[d.reply.id])
+			then
+				d.reply = nil
+			end
+		end
+	end
+	if validate and state.thread ~= nil and not threads[state.thread] then state.thread = nil end
+	if validate and state.menu == THREAD and state.active ~= nil and state.active ~= "all" and not threads[state.active] then
+		state.menu, state.active = nil, nil
+	end
+	for id in pairs(state.expanded) do
+		if not ids[id] then state.expanded[id] = nil end
+	end
+	-- Only a real session change invalidates the recipient; an initial snapshot may still be
+	-- catching up with a just-opened chat target.
+	if change ~= nil and change.session_changed == true
+		and state.target ~= nil and agent_for(hub, state.target) == nil
+	then
+		move_target_to_note(state)
+	end
 end
 
 function M.title(state: ChatState, hub: Record?): string
@@ -374,7 +488,14 @@ local function find_message(hub: Record?, id: string): Record?
 end
 
 local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, prev: Record?, opts: RenderOpts, show_guard: boolean, effects: ChatEffects): any
-	local author, destination = sender(hub, m), display(hub, m.to_target)
+	local from_name, destination = sender(hub, m), display(hub, m.to_target)
+	local author = if m.from_alive == false
+		then from_name .. " · " .. i18n.t(
+			"state.label",
+			{ state = "exited" },
+			"{state, select, waiting_input {Needs input} working {Working} idle {Idle} exited {Exited} other {Idle}}"
+		)
+		else from_name
 	local continued = prev ~= nil and prev.thread_id == m.thread_id and prev.from_pane == m.from_pane
 		and prev.from_label == m.from_label and prev.to_target == m.to_target
 	local key = "msg_" .. m.id
@@ -382,7 +503,7 @@ local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, 
 	local avatar: string? = nil
 	if not continued and opts.cols >= 56 then
 		avatar = "main.feed." .. key .. ".avatar"
-		table.insert(children, ui.node("avatar", { key = "avatar", text = author, seed = author, size = "sm" }))
+		table.insert(children, ui.node("avatar", { key = "avatar", text = from_name, seed = from_name, size = "sm" }))
 	end
 	local body = m.body :: string
 	local limit = if opts.cols < 56 then 160 else 320
@@ -417,7 +538,7 @@ local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, 
 		}) }))
 	end
 	local actions: { Record } = {}
-	if type(m.from_pane) == "number" and agent_for(hub, m.from_pane) then
+	if type(m.from_pane) == "number" and agent_for(hub, m.from_pane) and m.from_alive ~= false then
 		table.insert(actions, { act = "reply=" .. m.id, icon = "send", title = i18n.t("chat.reply_to", { name = author }, "Reply to {name}") })
 	end
 	if not state.thread then
@@ -629,10 +750,15 @@ function M.on_event(state: ChatState, ev: any, hub: Record?, effects: ChatEffect
 		else
 			local m = find_message(hub, ev.value)
 			if not m then return end
-			if ev.act == "reply" and type(m.from_pane) == "number" and agent_for(hub, m.from_pane) then
+			if ev.act == "reply" and type(m.from_pane) == "number" and agent_for(hub, m.from_pane) and m.from_alive ~= false then
 				M.set_compose_target(state, { target = m.from_pane, label = sender(hub, m) })
 				state.thread = m.thread_id
-				draft(state).reply = { id = m.id, thread = m.thread_id, preview = if m.body == "" then i18n.t("common.image", nil, "Image") else util.strip_markdown(m.body, 24) }
+				draft(state).reply = {
+					id = m.id,
+					thread = m.thread_id,
+					pane = if type(m.from_pane) == "number" then m.from_pane else nil,
+					preview = if m.body == "" then i18n.t("common.image", nil, "Image") else util.strip_markdown(m.body, 24),
+				}
 				focus(state, effects)
 			elseif ev.act == "thread" then choose_thread(state, m.thread_id, effects)
 			elseif ev.act == "reset_loop" and m.loop_guarded then effects.reset_loop(m.thread_id)
