@@ -41,12 +41,174 @@ local last_hub: { [string]: any }? = nil
 local widget_tree: { agents_view.AgentTreeEntry }? = nil
 local cached_server: util.ServerInfo? = nil
 
+-- Named-session scoping (protocol v2). Every lookup, request and cached frame is
+-- bound to the session the window currently shows; a switch bumps `session_epoch`
+-- so an in-flight async sync cannot land on the wrong session.
+local current_session_id: number? = nil
+local current_session_name: string = ""
+local session_epoch = 0
+local tab_session_cache: { [number]: number } = {}
+local pane_session_cache: { [number]: number } = {}
+local last_resync_at: number = 0
+
 -- Track transient panel panes opened as glimpse popups or slide-out sidebars
 local glimpse_panes: { [number]: boolean } = {}
 local sidebar_panes: { [number]: string } = {}
 
 local function now_ms(): number
 	return math.floor(os.time() * 1000)
+end
+
+local function read_current_session(cx: WindowCx): (number?, string)
+	local ok, meta = pcall(function()
+		return cx.sessions:current()
+	end)
+	if ok and type(meta) == "table" and type(meta.id) == "number" and meta.id >= 0 then
+		local name = if type(meta.name) == "string" and meta.name ~= "" then meta.name else ("#" .. tostring(meta.id))
+		return meta.id, name
+	end
+	return nil, ""
+end
+
+--- Refresh the tracked current session. A change invalidates every cached hub
+--- frame and widget tree, so stale data from the previous session is never shown.
+local function observe_current_session(cx: WindowCx): (number?, boolean)
+	local sid, name = read_current_session(cx)
+	local changed = sid ~= current_session_id
+	tab_session_cache = rpc.build_tab_session_map(cx)
+	if changed then
+		session_epoch += 1
+		current_session_id = sid
+		current_session_name = name
+		last_hub = nil
+		widget_tree = nil
+		tern.chrome.refresh()
+	elseif name ~= "" then
+		current_session_name = name
+	end
+	return sid, changed
+end
+
+--- Session of `pane`: its live tab mapping, else the last observation (closed panes).
+local function pane_session_id(cx: WindowCx, pane: number, tab_map: { [number]: number }?): number?
+	local map = if tab_map ~= nil then tab_map else rpc.build_tab_session_map(cx)
+	local ok, info = pcall(function()
+		return cx.session:pane(pane)
+	end)
+	if ok and info ~= nil then
+		if type(info.tab) == "number" then
+			local sid = map[info.tab]
+			if type(sid) == "number" then
+				pane_session_cache[pane] = sid
+				return sid
+			end
+		end
+		return nil
+	end
+	return pane_session_cache[pane]
+end
+
+local function pane_is_current(cx: WindowCx, pane: number): boolean
+	observe_current_session(cx)
+	local sid = current_session_id
+	local ps = pane_session_id(cx, pane)
+	return sid ~= nil and ps == sid
+end
+
+local function panes_in_session(cx: WindowCx, sid: number?, map: { [number]: number }): { [number]: boolean }
+	local set: { [number]: boolean } = {}
+	if sid == nil then
+		return set
+	end
+	local ok, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok or type(panes) ~= "table" then
+		return set
+	end
+	for _, p in ipairs(panes) do
+		if type(p.pane) == "number" and type(p.tab) == "number" and map[p.tab] == sid then
+			set[p.pane] = true
+		end
+	end
+	return set
+end
+
+--- Pane/session pairs for every pane that still belongs to a tab. Parked panes are
+--- absent: their wire session is null and the server remembers their spawn scope.
+local function collect_pane_sessions(cx: WindowCx, map: { [number]: number }): { any }
+	local out: { any } = {}
+	local cache: { [number]: number } = {}
+	local ok, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok and type(panes) == "table" then
+		for _, p in ipairs(panes) do
+			if type(p.pane) == "number" and type(p.tab) == "number" then
+				local sid = map[p.tab]
+				if type(sid) == "number" then
+					cache[p.pane] = sid
+					table.insert(out, { pane = p.pane, session = sid })
+				end
+			end
+		end
+	end
+	pane_session_cache = cache
+	return tern.json.array(out)
+end
+
+local function collect_session_ids(cx: WindowCx): { number }
+	local ids: { [number]: boolean } = {}
+	local ok, sessions = pcall(function()
+		return cx.session:sessions()
+	end)
+	if ok and type(sessions) == "table" then
+		for _, s in ipairs(sessions) do
+			if type(s.id) == "number" and s.id >= 0 then
+				ids[s.id] = true
+			end
+		end
+	end
+	if current_session_id ~= nil then
+		ids[current_session_id] = true
+	end
+	local arr: { number } = {}
+	for id in pairs(ids) do
+		table.insert(arr, id)
+	end
+	table.sort(arr)
+	return tern.json.array(arr)
+end
+
+--- The hub frame only when it belongs to the tracked current session.
+local function current_hub(): { [string]: any }?
+	local hub = last_hub
+	if type(hub) ~= "table" or type(hub.session_id) ~= "number" then
+		return nil
+	end
+	if current_session_id == nil or hub.session_id ~= current_session_id then
+		return nil
+	end
+	return hub
+end
+
+--- The hub frame for the focused pane's session (chrome formatters get the pane).
+local function hub_for_pane(pane: StatusPaneInfo?): { [string]: any }?
+	local hub = last_hub
+	if type(hub) ~= "table" or type(hub.session_id) ~= "number" then
+		return nil
+	end
+	local expected: number? = current_session_id
+	if pane ~= nil and type(pane.tab) == "number" then
+		local tab_session = tab_session_cache[pane.tab]
+		if type(tab_session) == "number" then
+			expected = tab_session
+		end
+	end
+	if expected == nil or hub.session_id ~= expected then
+		return nil
+	end
+	return hub
 end
 
 local function log_info(...: any)
@@ -138,7 +300,8 @@ local function api_request(
 	method: string,
 	path: string,
 	body_tbl: any?,
-	cb: ((data: any?, err: string?, cx: WindowCx?) -> ())?
+	cb: ((data: any?, err: string?, cx: WindowCx?) -> ())?,
+	scope_session: number?
 )
 	local info = read_server(false) or read_server(true)
 	if not info then
@@ -151,6 +314,10 @@ local function api_request(
 	local headers: { [string]: string } = {
 		["X-Intercom-Token"] = info.token,
 	}
+	local session_scope = if type(scope_session) == "number" then scope_session else current_session_id
+	if session_scope ~= nil then
+		headers["X-Tern-Session"] = tostring(session_scope)
+	end
 	local body: string? = nil
 	if body_tbl ~= nil then
 		headers["Content-Type"] = "application/json"
@@ -285,18 +452,21 @@ local function is_glimpse_pane(cx: WindowCx, p: PaneInfo): boolean
 end
 
 local function find_block_pane(cx: WindowCx, block_kind: string, active_tab_only: boolean?): PaneInfo?
+	observe_current_session(cx)
+	local sid = current_session_id
+	local tab_map = rpc.build_tab_session_map(cx)
 	local focused_tab: number? = nil
 	local focused = cx.session:focused()
 	if focused ~= nil then
 		local fp = cx.session:pane(focused)
-		if fp ~= nil then
+		if fp ~= nil and pane_session_id(cx, focused, tab_map) == sid then
 			focused_tab = fp.tab
 		end
 	end
 
 	local fallback: PaneInfo? = nil
 	for _, p in ipairs(cx.session:panes()) do
-		if p.block == block_kind and not p.parked then
+		if p.block == block_kind and not p.parked and type(p.tab) == "number" and tab_map[p.tab] == sid then
 			if focused_tab ~= nil and p.tab == focused_tab then
 				return p
 			end
@@ -309,6 +479,9 @@ local function find_block_pane(cx: WindowCx, block_kind: string, active_tab_only
 end
 
 local function find_tiled_anchor(cx: WindowCx, exclude_pane: number?): number?
+	observe_current_session(cx)
+	local sid = current_session_id
+	local tab_map = rpc.build_tab_session_map(cx)
 	local focused = cx.session:focused()
 	local target_tab: number? = nil
 	if focused ~= nil then
@@ -330,7 +503,7 @@ local function find_tiled_anchor(cx: WindowCx, exclude_pane: number?): number?
 		end
 	end
 	for _, p in ipairs(cx.session:panes()) do
-		if not p.floating and not p.parked and not is_glimpse_pane(cx, p) and p.tab ~= nil and (target_tab == nil or p.tab == target_tab) and p.pane ~= exclude_pane then
+		if not p.floating and not p.parked and not is_glimpse_pane(cx, p) and type(p.tab) == "number" and tab_map[p.tab] == sid and (target_tab == nil or p.tab == target_tab) and p.pane ~= exclude_pane then
 			return p.pane
 		end
 	end
@@ -341,13 +514,16 @@ local function close_legacy_canvas_hubs(cx: WindowCx)
 	local ok_list, canvases = pcall(function()
 		return cx.canvas:list()
 	end)
-	if ok_list and type(canvases) == "table" then
-		for _, c in ipairs(canvases) do
-			if c.owner == PLUGIN_ID then
-				pcall(function()
-					cx.layout:close(c.pane)
-				end)
-			end
+	if not ok_list or type(canvases) ~= "table" then
+		return
+	end
+	local tab_map = rpc.build_tab_session_map(cx)
+	observe_current_session(cx)
+	for _, c in ipairs(canvases) do
+		if c.owner == PLUGIN_ID and pane_session_id(cx, c.pane, tab_map) == current_session_id then
+			pcall(function()
+				cx.layout:close(c.pane)
+			end)
 		end
 	end
 end
@@ -506,6 +682,12 @@ local function open_panel_with_placement(
 	recipient: string?
 ): (number?, string?)
 	close_legacy_canvas_hubs(cx)
+	if recipient ~= nil then
+		local recipient_pane = tonumber(recipient)
+		if recipient_pane ~= nil and not pane_is_current(cx, recipient_pane) then
+			recipient = nil
+		end
+	end
 	local focus_flag = if should_focus == false then false else true
 	local existing = find_block_pane(cx, block_kind, false)
 	if existing ~= nil then
@@ -602,20 +784,34 @@ local function post_sync(cx: WindowCx)
 		return
 	end
 	ensure_window_identity(cx)
+	local sid = observe_current_session(cx)
+	local epoch = session_epoch
 	local focused = cx.session:focused()
 	local agents = rpc.collect_agent_rows(cx)
 	local active_chat = find_block_pane(cx, BLOCK_CHAT, false)
+	local tab_map = rpc.build_tab_session_map(cx)
+	tab_session_cache = tab_map
+	local pane_sessions = collect_pane_sessions(cx, tab_map)
+	local session_ids = collect_session_ids(cx)
+	local session_panes = panes_in_session(cx, sid, tab_map)
 
 	local function send_payload(boards_arr: { any })
+		-- A session switch while the board awaitable ran invalidates this payload.
+		if unloading or epoch ~= session_epoch then
+			return
+		end
 		api_request("POST", "/bridge/sync", {
 			window_id = window_id,
 			conn_id = conn_id,
+			session_id = if sid ~= nil then sid else tern.json.null,
+			session_ids = session_ids,
+			pane_sessions = pane_sessions,
 			focused_pane = if focused ~= nil then focused else tern.json.null,
 			last_active_at = if last_active_at > 0 then last_active_at else now_ms(),
 			hub_pane = if active_chat ~= nil then active_chat.pane else tern.json.null,
 			agents = agents,
 			boards = boards_arr,
-		}, nil)
+		}, nil, sid)
 	end
 
 	local ok_b, aw = pcall(function()
@@ -623,14 +819,27 @@ local function post_sync(cx: WindowCx)
 	end)
 	if ok_b and aw ~= nil then
 		(aw :: Awaitable<{ { path: string, pane: number?, open: boolean } }>):next(function(list, err)
+			if unloading or epoch ~= session_epoch then
+				return
+			end
 			local arr: { any } = {}
 			if err == nil and type(list) == "table" then
 				for _, b in ipairs(list) do
-					table.insert(arr, {
-						path = b.path,
-						pane = if b.pane ~= nil then b.pane else tern.json.null,
-						open = b.open == true,
-					})
+					-- Board discovery spans every session in the window; only boards
+					-- open in the current session belong in its snapshot.
+					local include = sid == nil
+					if type(b.pane) == "number" then
+						include = sid ~= nil and session_panes[b.pane] == true
+					elseif b.pane ~= nil then
+						include = false
+					end
+					if include then
+						table.insert(arr, {
+							path = b.path,
+							pane = if b.pane ~= nil then b.pane else tern.json.null,
+							open = b.open == true,
+						})
+					end
 				end
 			end
 			send_payload(tern.json.array(arr))
@@ -645,13 +854,39 @@ local function post_event(cx: WindowCx, ev_type: string, payload: { [string]: an
 		return
 	end
 	ensure_window_identity(cx)
+	local sid = observe_current_session(cx)
+	if type(payload.pane) == "number" and payload.session == nil then
+		local pane_sid = pane_session_id(cx, payload.pane)
+		payload.session = if pane_sid ~= nil then pane_sid else tern.json.null
+	end
 	api_request("POST", "/bridge/event", {
 		window_id = window_id,
 		conn_id = conn_id,
+		session_id = if sid ~= nil then sid else tern.json.null,
 		type = ev_type,
 		at = now_ms(),
 		payload = payload,
-	}, nil)
+	}, nil, sid)
+end
+
+--- Clear and re-sync promptly after a switch or a session ending.
+local function refresh_session(cx: WindowCx): boolean
+	local _, changed = observe_current_session(cx)
+	if changed and connected and not unloading then
+		post_sync(cx)
+	end
+	return changed
+end
+
+local function maybe_resync(cx: WindowCx)
+	if not connected or unloading then
+		return
+	end
+	local at = now_ms()
+	if at - last_resync_at >= 1000 then
+		last_resync_at = at
+		post_sync(cx)
+	end
 end
 
 local function send_rpc_reply(rpc_id: string, ok: boolean, payload: any)
@@ -697,6 +932,15 @@ end
 
 local rpc_hooks: rpc.RpcHooks = {
 	open_hub = function(cx: WindowCx, params: { [string]: any })
+		observe_current_session(cx)
+		local target_session = if type(params) == "table" and type(params.session_id) == "number"
+			then params.session_id
+			else nil
+		if target_session ~= nil and target_session ~= current_session_id then
+			-- The server addressed a session this window does not show; opening the
+			-- hub here would put it in the wrong session.
+			return nil, i18n.t("errors.session_not_visible", nil, "That Tern session is not shown in this window")
+		end
 		local how = if type(params) == "table" and type(params.how) == "string" then params.how else "glimpse"
 		local focus_flag: boolean? = if type(params) == "table" and type(params.focus) == "boolean"
 			then params.focus
@@ -724,11 +968,28 @@ local function handle_sse_event(ev: sse.SseEvent, cx: WindowCx?)
 
 	if ev.event == "hub" then
 		local ok_dec, snap = pcall(tern.json.decode, ev.data)
-		if ok_dec and type(snap) == "table" then
-			last_hub = snap
-			widget_tree = nil
-			tern.chrome.refresh()
+		if not ok_dec or type(snap) ~= "table" then
+			return
 		end
+		local expected = current_session_id
+		if expected == nil and cx ~= nil then
+			local observed = observe_current_session(cx)
+			expected = observed
+		end
+		local frame_session = snap.session_id
+		if expected == nil or type(frame_session) ~= "number" or frame_session ~= expected then
+			-- Never show a global or other-session snapshot; ask the server for ours.
+			if cx ~= nil then
+				local _, changed = observe_current_session(cx)
+				if changed or type(frame_session) ~= "number" or frame_session ~= current_session_id then
+					maybe_resync(cx)
+				end
+			end
+			return
+		end
+		last_hub = snap
+		widget_tree = nil
+		tern.chrome.refresh()
 		return
 	end
 end
@@ -802,20 +1063,23 @@ end
 -- Zero-Panel Quick Interactive Flows (cx:pick & cx:prompt) --------------------
 
 local function get_hub_agents(): { { [string]: any } }
-	if type(last_hub) == "table" and type(last_hub.agents) == "table" then
-		return last_hub.agents
+	local hub = current_hub()
+	if hub ~= nil and type(hub.agents) == "table" then
+		return hub.agents
 	end
 	return {}
 end
 
 local function get_hub_messages(): { { [string]: any } }
-	if type(last_hub) == "table" and type(last_hub.messages) == "table" then
-		return last_hub.messages
+	local hub = current_hub()
+	if hub ~= nil and type(hub.messages) == "table" then
+		return hub.messages
 	end
 	return {}
 end
 
 local function build_agent_pick_items(cx: WindowCx, include_broadcast: boolean): { PickItem }
+	observe_current_session(cx)
 	local items: { PickItem } = {}
 	if include_broadcast then
 		table.insert(items, {
@@ -830,7 +1094,11 @@ local function build_agent_pick_items(cx: WindowCx, include_broadcast: boolean):
 
 	local agents = get_hub_agents()
 	if #agents == 0 then
+		local sid = current_session_id
 		for _, a in ipairs(rpc.collect_agent_rows(cx)) do
+			if type(a.session) ~= "number" or a.session ~= sid then
+				continue
+			end
 			local name = util.agent_display_name(a)
 			local state_text = i18n.t(
 				"state.short",
@@ -874,7 +1142,15 @@ local function build_agent_pick_items(cx: WindowCx, include_broadcast: boolean):
 	return items
 end
 
-local function prompt_send_to_target(cx: WindowCx, target: number | string, label: string, thread_id: string?, in_reply_to: string?)
+local function prompt_send_to_target(
+	cx: WindowCx,
+	target: number | string,
+	label: string,
+	thread_id: string?,
+	in_reply_to: string?,
+	inherited_scope: number?
+)
+	local scope_session = if type(inherited_scope) == "number" then inherited_scope else observe_current_session(cx)
 	local placeholder = if thread_id ~= nil
 		then i18n.t("flow.prompt_reply_to", { name = label }, "Reply to {name}…")
 		else i18n.t("flow.prompt_message_to", { name = label }, "Message to {name}…")
@@ -910,11 +1186,12 @@ local function prompt_send_to_target(cx: WindowCx, target: number | string, labe
 			else
 				active_cx:toast("success", i18n.t("toast.sent_to", { name = label }, "Sent to {name}"))
 			end
-		end)
+		end, scope_session)
 	end)
 end
 
 local function flow_quick_send(cx: WindowCx)
+	local scope_session = observe_current_session(cx)
 	local items = build_agent_pick_items(cx, true)
 	cx:pick({
 		items = items,
@@ -925,13 +1202,14 @@ local function flow_quick_send(cx: WindowCx)
 		if err ~= nil or choice == nil or fresh_cx == nil then
 			return
 		end
-		prompt_send_to_target(fresh_cx, choice.target, tostring(choice.display or choice.label), nil, nil)
+		prompt_send_to_target(fresh_cx, choice.target, tostring(choice.display or choice.label), nil, nil, scope_session)
 	end)
 end
 
 local function flow_jump_waiting_or_agent(cx: WindowCx)
+	local scope_session = observe_current_session(cx)
 	for _, a in ipairs(get_hub_agents()) do
-		if a.state == "waiting_input" and type(a.pane) == "number" then
+		if a.state == "waiting_input" and type(a.pane) == "number" and pane_is_current(cx, a.pane) then
 			pcall(function()
 				cx.layout:focus(a.pane)
 			end)
@@ -957,13 +1235,21 @@ local function flow_jump_waiting_or_agent(cx: WindowCx)
 		if err ~= nil or choice == nil or fresh_cx == nil or type(choice.pane) ~= "number" then
 			return
 		end
+		if pane_session_id(fresh_cx, choice.pane) ~= scope_session then
+			return
+		end
 		pcall(function()
 			fresh_cx.layout:focus(choice.pane)
 		end)
 	end)
 end
 
-local function flow_alias_pane(cx: WindowCx, pane_num: number)
+local function flow_alias_pane(cx: WindowCx, pane_num: number, inherited_scope: number?)
+	local scope_session = if type(inherited_scope) == "number" then inherited_scope else observe_current_session(cx)
+	if pane_session_id(cx, pane_num) ~= scope_session then
+		cx:toast("warning", i18n.t("errors.session_not_visible", nil, "That Tern session is not shown in this window"))
+		return
+	end
 	cx:prompt({
 		placeholder = i18n.t("flow.prompt_alias", nil, "New alias for agent (e.g. omp-left, reviewer)…"),
 		icon = "tag",
@@ -983,11 +1269,12 @@ local function flow_alias_pane(cx: WindowCx, pane_num: number)
 			else
 				active_cx:toast("success", i18n.t("toast.alias_saved", { alias = trimmed_alias }, "Alias saved: {alias}"))
 			end
-		end)
+		end, scope_session)
 	end)
 end
 
 local function flow_pick_and_control(cx: WindowCx, action: "alias" | "toggle_mute" | "interrupt" | "stop", placeholder: string)
+	local scope_session = observe_current_session(cx)
 	local items = build_agent_pick_items(cx, false)
 	if #items == 0 then
 		cx:toast("info", i18n.t("toast.no_agents", nil, "No active agents"))
@@ -1003,7 +1290,10 @@ local function flow_pick_and_control(cx: WindowCx, action: "alias" | "toggle_mut
 			return
 		end
 		if action == "alias" then
-			flow_alias_pane(fresh_cx, choice.pane)
+			flow_alias_pane(fresh_cx, choice.pane, scope_session)
+			return
+		end
+		if pane_session_id(fresh_cx, choice.pane) ~= scope_session then
 			return
 		end
 		local ctrl_action = if action == "toggle_mute"
@@ -1020,19 +1310,27 @@ local function flow_pick_and_control(cx: WindowCx, action: "alias" | "toggle_mut
 			else
 				active_cx:toast("info", i18n.t("toast.agent_action", { name = tostring(choice.display or choice.label), action = act_text }, "{name}: {action}"))
 			end
-		end)
+		end, scope_session)
 	end)
 end
 
 local function flow_spawn_agent(cx: WindowCx, selected_parent: number?)
-	local focused = selected_parent or cx.session:focused()
-	local parent = selected_parent
+	local scope_session = observe_current_session(cx)
+	local focused = cx.session:focused()
+	local parent: number? = nil
 	local default_cwd = ""
-	if focused ~= nil then
+	if focused ~= nil and pane_session_id(cx, focused) == scope_session then
 		local pinfo = cx.session:pane(focused)
 		if pinfo then
 			default_cwd = pinfo.cwd or ""
 			if pinfo.kind == "agent" then parent = focused end
+		end
+	end
+	if selected_parent ~= nil and pane_session_id(cx, selected_parent) == scope_session then
+		local pinfo = cx.session:pane(selected_parent)
+		if pinfo ~= nil then
+			default_cwd = pinfo.cwd or default_cwd
+			if pinfo.kind == "agent" then parent = selected_parent end
 		end
 	end
 	if default_cwd == "" then
@@ -1093,19 +1391,20 @@ local function flow_spawn_agent(cx: WindowCx, selected_parent: number?)
 						else i18n.t("toast.spawned", { name = choice.label }, "Spawned {name}")
 					active_cx:toast("success", msg, sub)
 				end
-			end)
+			end, scope_session)
 		end)
 	end)
 end
 
 local function default_open_lane(): string
-	if type(last_hub) == "table" and type(last_hub.board) == "table" and type(last_hub.board.lanes) == "table" then
-		for _, lane in ipairs(last_hub.board.lanes) do
+	local hub = current_hub()
+	if hub ~= nil and type(hub.board) == "table" and type(hub.board.lanes) == "table" then
+		for _, lane in ipairs(hub.board.lanes) do
 			if lane.complete ~= true and type(lane.title) == "string" and lane.title ~= "" then
 				return lane.title
 			end
 		end
-		local first = last_hub.board.lanes[1]
+		local first = hub.board.lanes[1]
 		if type(first) == "table" and type(first.title) == "string" and first.title ~= "" then
 			return first.title
 		end
@@ -1114,11 +1413,13 @@ local function default_open_lane(): string
 end
 
 local function flow_open_board(cx: WindowCx)
+	local scope_session = observe_current_session(cx)
+	local hub = current_hub()
 	local board_path: string? = nil
-	if type(last_hub) == "table" and type(last_hub.settings) == "table" and type(last_hub.settings.default_board_path) == "string" then
-		board_path = last_hub.settings.default_board_path
-	elseif type(last_hub) == "table" and type(last_hub.board) == "table" and type(last_hub.board.path) == "string" then
-		board_path = last_hub.board.path
+	if hub ~= nil and type(hub.board) == "table" and type(hub.board.path) == "string" and hub.board.path ~= "" then
+		board_path = hub.board.path
+	elseif hub ~= nil and type(hub.settings) == "table" and type(hub.settings.default_board_path) == "string" then
+		board_path = hub.settings.default_board_path
 	end
 	if board_path == nil or board_path == "" then
 		local focused = cx.session:focused()
@@ -1142,10 +1443,11 @@ local function flow_open_board(cx: WindowCx)
 				fresh_cx.board:open(board_path :: string, { how = "beside" })
 			end)
 		end
-	end)
+	end, scope_session)
 end
 
 local function flow_quick_board_add(cx: WindowCx)
+	local scope_session = observe_current_session(cx)
 	local target_lane = default_open_lane()
 	cx:prompt({
 		placeholder = i18n.t("flow.prompt_card", { lane = target_lane }, "New shared board card ({lane})…"),
@@ -1170,14 +1472,16 @@ local function flow_quick_board_add(cx: WindowCx)
 			else
 				active_cx:toast("success", i18n.t("toast.card_added", { lane = target_lane }, "Added card to {lane}"))
 			end
-		end)
+		end, scope_session)
 	end)
 end
 
 local function flow_toggle_pause(cx: WindowCx)
-	local currently_paused = type(last_hub) == "table"
-		and type(last_hub.settings) == "table"
-		and last_hub.settings.auto_push_paused == true
+	local scope_session = observe_current_session(cx)
+	local hub = current_hub()
+	local currently_paused = hub ~= nil
+		and type(hub.settings) == "table"
+		and hub.settings.auto_push_paused == true
 	local next_paused = not currently_paused
 	api_request("POST", "/api/settings", {
 		auto_push_paused = next_paused,
@@ -1193,10 +1497,11 @@ local function flow_toggle_pause(cx: WindowCx)
 					else i18n.t("toast.push_resumed", nil, "Intercom auto-push resumed")
 			)
 		end
-	end)
+	end, scope_session)
 end
 
 local function flow_flush_queue(cx: WindowCx)
+	local scope_session = observe_current_session(cx)
 	api_request("POST", "/api/messages/flush", {}, function(_data, err, fresh_cx)
 		local active_cx = fresh_cx or cx
 		if err then
@@ -1204,6 +1509,109 @@ local function flow_flush_queue(cx: WindowCx)
 		else
 			active_cx:toast("info", i18n.t("toast.flushed_deliveries", nil, "Flushed queued deliveries"))
 		end
+	end, scope_session)
+end
+
+--- Clear only this session's Chat history, behind an explicit confirmation.
+local function flow_clear_history(cx: WindowCx)
+	observe_current_session(cx)
+	local sid = current_session_id
+	if sid == nil then
+		cx:toast("error", i18n.t("errors.no_current_session", nil, "No current Tern session to clear"))
+		return
+	end
+	local session_label = if current_session_name ~= "" then current_session_name else ("#" .. tostring(sid))
+	local hub = current_hub()
+	local queued = if hub ~= nil and type(hub.counts) == "table" and type(hub.counts.queued_deliveries) == "number"
+		then hub.counts.queued_deliveries
+		else 0
+	local scope_detail = i18n.t(
+		"flow.clear_history_confirm_detail",
+		{ name = session_label, queued = queued },
+		"Delete messages and threads of “{name}”, including {queued, plural, one {# queued message} other {# queued messages}} and history image copies. Original files and settings are kept."
+	)
+
+	cx:pick({
+		items = {
+			{
+				label = i18n.t("flow.clear_history_cancel", nil, "Cancel"),
+				detail = i18n.t("flow.clear_history_keep", nil, "Keep this session's history"),
+				icon = "message",
+				cancel = true,
+			},
+			{
+				label = i18n.t("flow.clear_history_confirm", nil, "Clear history"),
+				detail = scope_detail,
+				icon = "bell",
+				confirm = true,
+			},
+		},
+		placeholder = i18n.t(
+			"flow.clear_history_title",
+			{ name = session_label },
+			"Clear Chat history for “{name}”?"
+		),
+		icon = "bell",
+		action = i18n.t("flow.action.clear_history", nil, "clear history"),
+	}):next(function(choice, err, fresh_cx)
+		local active_cx = fresh_cx or cx
+		if err ~= nil or choice == nil or choice.cancel == true then
+			return
+		end
+		-- A switch while the confirmation was open must never clear another session.
+		if fresh_cx == nil then
+			return
+		end
+		observe_current_session(fresh_cx)
+		if current_session_id ~= sid then
+			active_cx:toast(
+				"warning",
+				i18n.t("toast.history_clear_session_changed", nil, "Session changed during confirmation; Chat history was not cleared")
+			)
+			return
+		end
+		api_request("POST", "/api/history/clear", { confirm = true }, function(data, clear_err, cb_cx)
+			local out_cx = cb_cx or active_cx
+			if clear_err ~= nil then
+				out_cx:toast(
+					"error",
+					i18n.t("toast.history_clear_failed", nil, "Clearing Chat history failed"),
+					clear_err
+				)
+				return
+			end
+			local messages = if type(data) == "table" and type(data.messages) == "number" then data.messages else 0
+			local deliveries = if type(data) == "table" and type(data.deliveries) == "number" then data.deliveries else 0
+			local threads = if type(data) == "table" and type(data.threads) == "number" then data.threads else 0
+			local attachments = if type(data) == "table" and type(data.attachments) == "number" then data.attachments else 0
+			local attachment_errors = if type(data) == "table" and type(data.attachment_errors) == "number"
+				then data.attachment_errors
+				else 0
+			out_cx:toast(
+				"success",
+				i18n.t(
+					"toast.history_cleared",
+					{
+						name = session_label,
+						messages = i18n.number(messages),
+						deliveries = i18n.number(deliveries),
+						threads = i18n.number(threads),
+						attachments = i18n.number(attachments),
+					},
+					"Cleared {messages} messages, {deliveries} deliveries and {threads} threads ({attachments} images) from “{name}”"
+				)
+			)
+			if attachment_errors > 0 then
+				out_cx:toast(
+					"warning",
+					i18n.t(
+						"toast.history_clear_attachment_errors",
+						{ count = i18n.number(attachment_errors) },
+						"History cleared, but {count} image copies could not be removed"
+					)
+				)
+			end
+		end, sid)
 	end)
 end
 
@@ -1303,13 +1711,31 @@ end
 tern.on("window_start", function(cx: WindowCx)
 	last_active_at = now_ms()
 	ensure_window_identity(cx)
+	observe_current_session(cx)
 	connect_sse()
 	ensure_reconcile_loop()
 end)
 
 tern.on("focus", function(ev: FocusEvent, cx: WindowCx)
 	last_active_at = now_ms()
+	refresh_session(cx)
 	post_event(cx, "focus", { pane = ev.pane, tab = ev.tab })
+end)
+
+tern.on("session_ended", function(ev: SessionEndedEvent, cx: WindowCx)
+	local ended_current = current_session_id == ev.session
+	post_event(cx, "session_ended", {
+		session = ev.session,
+		name = ev.name,
+		shown = ev.shown,
+	})
+	local _, changed = observe_current_session(cx)
+	if ended_current or ev.shown or changed then
+		last_hub = nil
+		widget_tree = nil
+		tern.chrome.refresh()
+	end
+	maybe_resync(cx)
 end)
 
 tern.on("pane_created", function(ev: PaneEvent, cx: WindowCx)
@@ -1617,6 +2043,16 @@ tern.command({
 })
 
 tern.command({
+	id = "clear_history",
+	title = i18n.t("commands.clear_history", nil, "Intercom: Clear This Session's Chat History…"),
+	icon = "message",
+	group = CMD_GROUP,
+	run = function(cx: WindowCx)
+		flow_clear_history(cx)
+	end,
+})
+
+tern.command({
 	id = "restart_companion",
 	title = i18n.t("commands.restart_companion", nil, "Intercom: Restart Companion"),
 	icon = "power",
@@ -1636,7 +2072,7 @@ tern.bind(MOD .. "+n", CMD_PREFIX .. "spawn_agent")
 
 -- Ambient Bottom Bar & Independent Widget Bar Components ----------------------
 
-tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
+tern.chrome.status(function(pane: StatusPaneInfo): { StatusSegment }?
 	if not connected then
 		local offline_seg: StatusSegment = {
 			text = i18n.t("status.offline", nil, "Intercom offline"),
@@ -1647,9 +2083,13 @@ tern.chrome.status(function(_pane: StatusPaneInfo): { StatusSegment }?
 		return { offline_seg }
 	end
 
-	local counts = if type(last_hub) == "table" and type(last_hub.counts) == "table" then last_hub.counts else {}
-	local settings = if type(last_hub) == "table" and type(last_hub.settings) == "table" then last_hub.settings else {}
-	local board = if type(last_hub) == "table" and type(last_hub.board) == "table" then last_hub.board else nil
+	local hub = hub_for_pane(pane)
+	if hub == nil then
+		return nil
+	end
+	local counts = if type(hub.counts) == "table" then hub.counts else {}
+	local settings = if type(hub.settings) == "table" then hub.settings else {}
+	local board = if type(hub.board) == "table" then hub.board else nil
 
 	local online = if type(counts.agents_online) == "number" then counts.agents_online else 0
 	local waiting = if type(counts.agents_waiting) == "number" then counts.agents_waiting else 0
@@ -1718,7 +2158,7 @@ tern.chrome.widget("agents", {
 	description = i18n.t("widget.agents.description", nil, "Live omp & ACP agents with 1-click Focus, Message, Mute, and Peek"),
 	icon = "users",
 	styles = { "text" :: WidgetStyle },
-	render = function(_pane: StatusPaneInfo?): WidgetView?
+	render = function(pane: StatusPaneInfo?): WidgetView?
 		if not connected then
 			return {
 				text = i18n.t("widget.agents.offline", nil, "offline"),
@@ -1727,8 +2167,12 @@ tern.chrome.widget("agents", {
 				command = CMD_PREFIX .. "restart_companion",
 			}
 		end
-		local counts = if type(last_hub) == "table" and type(last_hub.counts) == "table" then last_hub.counts else {}
-		local settings = if type(last_hub) == "table" and type(last_hub.settings) == "table" then last_hub.settings else {}
+		local hub = hub_for_pane(pane)
+		if hub == nil then
+			return nil
+		end
+		local counts = if type(hub.counts) == "table" then hub.counts else {}
+		local settings = if type(hub.settings) == "table" then hub.settings else {}
 		local online = if type(counts.agents_online) == "number" then counts.agents_online else 0
 		local waiting = if type(counts.agents_waiting) == "number" then counts.agents_waiting else 0
 		local paused = settings.auto_push_paused == true
@@ -1749,7 +2193,7 @@ tern.chrome.widget("agents", {
 			},
 		}
 
-		local entries = widget_tree or agents_view.build_tree(last_hub)
+		local entries = widget_tree or agents_view.build_tree(hub)
 		widget_tree = entries
 		for i = 1, math.min(#entries, 12) do
 			local entry = entries[i]
@@ -1813,11 +2257,15 @@ tern.chrome.widget("messages", {
 	description = i18n.t("widget.chat.description", nil, "Quick entry to Intercom Chat, recent messages, and 1-click reply"),
 	icon = "message",
 	styles = { "text" :: WidgetStyle },
-	render = function(_pane: StatusPaneInfo?): WidgetView?
+	render = function(pane: StatusPaneInfo?): WidgetView?
 		if not connected then
 			return nil
 		end
-		local counts = if type(last_hub) == "table" and type(last_hub.counts) == "table" then last_hub.counts else {}
+		local hub = hub_for_pane(pane)
+		if hub == nil then
+			return nil
+		end
+		local counts = if type(hub.counts) == "table" then hub.counts else {}
 		local queued = if type(counts.queued_deliveries) == "number" then counts.queued_deliveries else 0
 		local unread = if type(counts.unread_messages) == "number" then counts.unread_messages else 0
 		local guarded = if type(counts.loop_guarded_threads) == "number" then counts.loop_guarded_threads else 0
@@ -1840,7 +2288,7 @@ tern.chrome.widget("messages", {
 			},
 		}
 
-		local msgs = get_hub_messages()
+		local msgs = if type(hub.messages) == "table" then hub.messages else {}
 		for i = 1, math.min(6, #msgs) do
 			local m = msgs[i]
 			local author = if m.from_label == "human"
@@ -1852,7 +2300,7 @@ tern.chrome.widget("messages", {
 			local msg_id = tostring(m.id or tostring(i))
 			local thread_id = tostring(m.thread_id or "")
 			local row_actions: { WidgetCardButton }? = nil
-			if thread_id ~= "" and type(m.from_pane) == "number" then
+			if thread_id ~= "" and type(m.from_pane) == "number" and m.from_alive ~= false then
 				row_actions = {
 					{ id = "reply", label = i18n.t("common.reply", nil, "Reply") },
 				}
@@ -1891,11 +2339,15 @@ tern.chrome.widget("board", {
 	description = i18n.t("widget.board.description", nil, "Shared Tern Markdown Board progress and quick card creation"),
 	icon = "kanban",
 	styles = { "ring" :: WidgetStyle, "bar" :: WidgetStyle, "text" :: WidgetStyle },
-	render = function(_pane: StatusPaneInfo?): WidgetView?
-		if not connected or type(last_hub) ~= "table" or type(last_hub.board) ~= "table" then
+	render = function(pane: StatusPaneInfo?): WidgetView?
+		if not connected then
 			return nil
 		end
-		local board = last_hub.board
+		local hub = hub_for_pane(pane)
+		if hub == nil or type(hub.board) ~= "table" then
+			return nil
+		end
+		local board = hub.board
 		if type(board.path) ~= "string" or board.path == "" then
 			return nil
 		end
@@ -1942,6 +2394,7 @@ tern.chrome.widget("board", {
 })
 
 tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
+	observe_current_session(cx)
 	if ev.widget == "agents" then
 		if ev.row == "ctrl" then
 			if ev.act == "peek" then
@@ -1958,7 +2411,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 		local pane_str = string.match(ev.row, "^agent:(%d+)$")
 		if pane_str then
 			local pane_num = tonumber(pane_str)
-			if pane_num ~= nil then
+			if pane_num ~= nil and pane_is_current(cx, pane_num) then
 				if ev.act == "focus" then
 					pcall(function()
 						cx.layout:focus(pane_num)
@@ -2002,7 +2455,7 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 		local msg_id = string.match(ev.row, "^msg:(.+)$")
 		if msg_id and ev.act == "reply" then
 			for _, m in ipairs(get_hub_messages()) do
-				if tostring(m.id) == msg_id and type(m.from_pane) == "number" then
+				if tostring(m.id) == msg_id and type(m.from_pane) == "number" and m.from_alive ~= false then
 					local target = m.from_pane
 					local label = tostring(m.from_label or target)
 					local thread_id = if type(m.thread_id) == "string" and m.thread_id ~= "" then m.thread_id else nil
@@ -2036,7 +2489,8 @@ end)
 
 -- Carly Exports & Request Context ---------------------------------------------
 
-local function carly_api(call: ExportCall, method: string, path: string, body_tbl: any?): ExportWait
+local function carly_api(cx: WindowCx, call: ExportCall, method: string, path: string, body_tbl: any?): ExportWait
+	local scope_session = observe_current_session(cx)
 	api_request(method, path, body_tbl, function(data, err)
 		if call.cancelled then
 			return
@@ -2046,30 +2500,30 @@ local function carly_api(call: ExportCall, method: string, path: string, body_tb
 		else
 			call:reply(data)
 		end
-	end)
+	end, scope_session)
 	return call:wait(15000)
 end
 
 tern.carly.export("status", {
 	sig = "() -> table",
-	doc = "Get Tern Intercom status, counts, connected windows, and settings.",
-}, function(_cx: WindowCx, call: ExportCall)
-	return carly_api(call, "GET", "/api/status", nil)
+	doc = "Get Tern Intercom status for the caller's session: counts, connected windows, and settings.",
+}, function(cx: WindowCx, call: ExportCall)
+	return carly_api(cx, call, "GET", "/api/status", nil)
 end)
 
 tern.carly.export("list_agents", {
 	sig = "() -> table",
-	doc = "List all live omp and ACP agents tracked by Tern Intercom.",
-}, function(_cx: WindowCx, call: ExportCall)
-	return carly_api(call, "GET", "/api/agents", nil)
+	doc = "List live omp and ACP agents tracked by Tern Intercom in the caller's session.",
+}, function(cx: WindowCx, call: ExportCall)
+	return carly_api(cx, call, "GET", "/api/agents", nil)
 end)
 
 tern.carly.export("send", {
 	sig = "(to: number | string, body: string, opts: table?) -> table",
 	doc = "Send an intercom message to a pane id, alias, or '@all'.",
-}, function(to: any, body: any, opts: any, _cx: WindowCx, call: ExportCall)
+}, function(to: any, body: any, opts: any, cx: WindowCx, call: ExportCall)
 	local o: { [string]: any } = if type(opts) == "table" then opts else {}
-	return carly_api(call, "POST", "/api/messages/send", {
+	return carly_api(cx, call, "POST", "/api/messages/send", {
 		from_label = "carly",
 		to = to,
 		body = body,
@@ -2084,7 +2538,7 @@ end)
 tern.carly.export("inbox", {
 	sig = "(opts: table?) -> table",
 	doc = "Query intercom messages (optional pane, alias, thread_id, unread_only, limit).",
-}, function(opts: any, _cx: WindowCx, call: ExportCall)
+}, function(opts: any, cx: WindowCx, call: ExportCall)
 	local o: { [string]: any } = if type(opts) == "table" then opts else {}
 	local q: { string } = {}
 	if o.pane ~= nil then
@@ -2105,29 +2559,29 @@ tern.carly.export("inbox", {
 		table.insert(q, "limit=" .. tostring(o.limit))
 	end
 	local qs = if #q > 0 then ("?" .. table.concat(q, "&")) else ""
-	return carly_api(call, "GET", "/api/messages/inbox" .. qs, nil)
+	return carly_api(cx, call, "GET", "/api/messages/inbox" .. qs, nil)
 end)
 
 tern.carly.export("spawn", {
 	sig = "(opts: table) -> table",
 	doc = "Spawn a new managed omp or ACP agent via Tern Intercom ({agent?, command?, cwd, prompt, alias?, role?, parent?, parked?, how?}).",
-}, function(opts: any, _cx: WindowCx, call: ExportCall)
-	return carly_api(call, "POST", "/api/agents/spawn", opts)
+}, function(opts: any, cx: WindowCx, call: ExportCall)
+	return carly_api(cx, call, "POST", "/api/agents/spawn", opts)
 end)
 
 tern.carly.export("board_read", {
 	sig = "(board: (string | number)?) -> table",
 	doc = "Read the shared Tern Markdown Board lanes and cards.",
-}, function(board: any, _cx: WindowCx, call: ExportCall)
-	return carly_api(call, "POST", "/api/board/read", { board = board })
+}, function(board: any, cx: WindowCx, call: ExportCall)
+	return carly_api(cx, call, "POST", "/api/board/read", { board = board })
 end)
 
 tern.carly.export("board_add", {
 	sig = "(lane: string, text: string, opts: table?) -> table",
 	doc = "Add a card to the shared Tern Markdown Board.",
-}, function(lane: any, text: any, opts: any, _cx: WindowCx, call: ExportCall)
+}, function(lane: any, text: any, opts: any, cx: WindowCx, call: ExportCall)
 	local o: { [string]: any } = if type(opts) == "table" then opts else {}
-	return carly_api(call, "POST", "/api/board/add", {
+	return carly_api(cx, call, "POST", "/api/board/add", {
 		board = o.board,
 		lane = lane,
 		text = text,
@@ -2150,17 +2604,24 @@ tern.carly.export("open_control_room", {
 	return { pane = pane }
 end)
 
-tern.carly.context(function(_cx: WindowCx): string?
-	if not connected or type(last_hub) ~= "table" then
+tern.carly.context(function(cx: WindowCx): string?
+	if not connected then
 		return nil
 	end
-	local counts = if type(last_hub.counts) == "table" then last_hub.counts else {}
+	observe_current_session(cx)
+	local hub = current_hub()
+	if hub == nil or type(hub.counts) ~= "table" then
+		return nil
+	end
+	local counts = hub.counts
 	local online = if type(counts.agents_online) == "number" then counts.agents_online else 0
 	local working = if type(counts.agents_working) == "number" then counts.agents_working else 0
 	local queued = if type(counts.queued_deliveries) == "number" then counts.queued_deliveries else 0
 	local unread = if type(counts.unread_messages) == "number" then counts.unread_messages else 0
+	local session_label = if current_session_name ~= "" then current_session_name else "current session"
 	return string.format(
-		"Tern Intercom: %d agents online (%d working), %d queued pushes, %d unread. Use plugins['tern-intercom'] to coordinate.",
+		"Tern Intercom (%s): %d agents online (%d working), %d queued pushes, %d unread. Use plugins['tern-intercom'] to coordinate.",
+		session_label,
 		online,
 		working,
 		queued,
