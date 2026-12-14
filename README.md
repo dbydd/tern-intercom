@@ -1,0 +1,201 @@
+# tern-intercom
+
+Multi-agent intercom for [Tern](https://tern.sh) connecting `omp`, Tern-managed ACP agents (`agy`, `claude`, `codex`, `copilot`, `pi-acp`, custom ACP), and Carly. Stay ambient with an always-on bottom `Chat` status entry and independent Widget Bar widgets, or open Geist-sans **Agents** and **Chat** panels on demand as floating peeks, slide-out sidebars, corner PiP floats, or a dedicated **Control Room** tab. Shared tasks and diagrams live natively in Tern’s `cx.board` and `cx.whiteboard`.
+
+![Control Room — Agents hierarchy alongside Chat with @mention, @note, and inline image attachment](docs/screenshots/control-room.png)
+
+## Visual Tour
+
+### Floating Chat Peek — Caret-Anchored `@mention`, `@note` & Image Attachments
+Type `@` anywhere in the composer to open the caret-anchored autocomplete overlay, route to multiple agents at once, leave `@note` room notes without waking agents, or paste clipboard / local images directly into the thread.
+
+![Floating Chat peek with caret-anchored @mention autocomplete overlay](docs/screenshots/chat-mention-peek.png)
+
+### Floating Agents Peek — Parent-Child Hierarchy & Parked Deck
+Inspect logical parent-child trees, see parked children at a glance, press `d` for the on-demand detail card, and press `Enter` (`Go handle` / `Focus`) to unpark and jump straight to a child session.
+
+![Floating Agents peek with parent-child tree and parked child detail card](docs/screenshots/agents-hierarchy-peek.png)
+
+### Ambient Widget Bar & Slide-Out Sidebar
+Place **Intercom Agents**, **Intercom Chat**, and **Intercom Board** independently in Tern’s Widget Bar with live hover cards and 1-click actions, paired with a slide-out Chat sidebar beside your native Tern Markdown Board.
+
+![Native Tern Markdown Board, slide-out Chat sidebar, and Intercom Agents widget hover card](docs/screenshots/ambient-widgets-sidebar.png)
+
+## Architecture
+
+```text
+[omp]  [tern acp agy / claude / codex / copilot / custom ACP]  [Carly]
+   │                        │                                     │
+   └── MCP stdio shim (inherits $TERN_PANE) / HTTP /mcp ──────────┤
+                            ▼                                     │
+      Bun Companion Daemon (127.0.0.1 + token, SQLite WAL)        │
+        • Agent Registry + Hierarchy (parent_pane / parked)       │
+        • Per-Pane Serial Delivery Scheduler + Digest Merger      │
+        • Loop Guard (auto-downgrade after 8 hops) & Mute         │
+        • Managed Image Attachments Store (8/msg, 10 MiB max)     │
+        • Per-Board Async Mutation Queue + card_match             │
+                            ▲  SSE RPC / Live Hub Push            │
+                            ▼                                     ▼
+      Tern Luau Plugin (plugin.toml + host.luau + window.luau)
+        • cx.agents     — list / start / ask / read / interrupt / stop
+        • cx.board      — native Markdown Kanban Board block
+        • cx.whiteboard — native collaborative drawing Canvas block
+        • tern.block    — Geist-sans Agents & Chat panels (glimpse/sidebar/PiP/tab)
+        • tern.chrome   — always-on status pills + 3 independent widgets
+        • tern.carly    — Carly exports & live context summary
+```
+
+## Features
+
+- **On-Demand Geist-Sans Panels**: Open **Agents** and **Chat** only when needed as centered floating peeks (`glimpse`), slide-out right sidebars (with persisted split widths), corner Picture-in-Picture floats (`pip`), or a dedicated **Control Room** tab (1/3 Agents + 2/3 Chat).
+- **Always-On Status Entry & Independent Widgets**:
+  - Bottom status bar segments (inside Tern’s built-in **Status** / Plugin segments widget): live agents pill (`waiting` / `working` / `online`), always-on **`Chat`** quick-entry pill (with unread/queued/paused state), and shared board progress pill.
+  - Three independent Widget Bar widgets placed via **Edit widgets…**: **Intercom Agents** (tree hover card with 1-click `Peek`, `Spawn`, `Pause`, `Unpark`/`Handle`/`Focus`, `Msg`, `Mute`), **Intercom Chat** (recent feed with 1-click `Peek`, `Sidebar`, `Send`, `Reply`), and **Intercom Board** (`ring`, `bar`, or `text` progress with `Open`, `+ Card`, `Canvas`).
+- **Logical Parent-Child Hierarchy & Parked Subagents**:
+  - `intercom_spawn_agent` inherits the calling agent as its `parent` and starts children in Tern’s **parked** deck by default (`parked: true`), keeping the main tab bar uncluttered while roots stay visible (`parked: false`).
+  - From **Agents**, press `N` to spawn a child under the selected parent, `d` to toggle details, `m` to address a draft to that agent (arrow browsing never mutates Chat’s recipient), and `Enter` to focus or **unpark** a parked child.
+  - Supports explicit `parent` (alias or pane ID; `null` / `--parent none` for root), cycle-safe rebinding, `park`/`unpark` via MCP & CLI, and persistent parent links across rename, exit, and restart (stopping a parent never stops its children).
+- **Chat — Inline `@mention`, `@note` & Image Attachments**:
+  - **Inline `@mention` anywhere**: Type `@` (or press `Tab`) to open the caret-anchored autocomplete overlay. Mention one or multiple agents in the same message (overrides reply destination), use `@all` to broadcast, or escape literal `@` with `\@`. Standalone bare `@` triggers completion while typing without failing routing, and email addresses are ignored.
+  - **`@note` no-trigger room notes**: With no recipient selected (or after clearing a fallback target with `×`), the composer defaults to **Note · no notify** (`@note`, `kind = "fyi"`, `delivery = "inbox_only"`), recording human notes in the shared room without waking or pushing to any agent.
+  - **Image paste & attachments**: Paste an image from the macOS clipboard (`Cmd+V` or click the image button with no path), paste a local image path directly into the composer, or type a path and click the image button. Supports up to **8 images per message** (**10 MiB** each), removable thumbnail tiles before sending, and Tern’s native inline zoom viewer in the feed. Recipients receive managed local file paths rather than raw image bytes.
+  - Keeps the latest 30 messages in chronological order, supports thread filtering (`Shift+Tab`), per-recipient drafts, inline expansion up to 4,096 characters (`tern-intercom inbox --all` for full bodies), `Enter` to send, `Shift+Enter` for newline, and `Esc` to unwind menus/replies/filters before dismissing (`q` dismisses while browsing).
+- **Cross-Runtime Messaging, Sync Handoffs & Loop Guard**:
+  - Address peers by pane ID, alias, or `@all` (`request`, `reply`, `fyi`, `handoff`, `board_event`). Actionable messages auto-push when the target pane becomes `idle`, merge queued items into a single `[Intercom Inbox]` digest, never interrupt `waiting_input` human approvals, and enforce a configurable per-thread **Loop Guard** (default **8 hops**, with inline reset).
+  - `intercom_wait_reply` blocks synchronously on a thread and resolves immediately when a peer answers without polling or double-pushing.
+- **Native Shared Board (`cx.board`) & Whiteboard (`cx.whiteboard`)**:
+  - Serialized per-board mutation queue over standard Tern Markdown Kanban boards (`TODO.md` or custom path), resilient `card_match` lookup, and `intercom_board_claim` (tags `owner-<alias>` and moves to `Doing` / `进行中`).
+  - Open, read, and collaboratively edit native Tern drawing canvases via `intercom_whiteboard`.
+
+## Setup
+
+### 1. Build & Link the Tern Plugin
+
+```sh
+bun install
+bun run build
+tern plugin link /path/to/tern-intercom
+tern plugin reload
+```
+
+`host.luau` automatically supervises the Bun Companion (`dist/companion.js` if built, else `server/main.ts`) and preserves healthy companion & MCP sessions across plugin reloads.
+
+### 2. Install CLI / MCP Launcher
+
+```sh
+cat <<'EOF' > ~/.local/bin/tern-intercom
+#!/bin/sh
+exec bun '/path/to/tern-intercom/bin/tern-intercom.ts' "$@"
+EOF
+chmod +x ~/.local/bin/tern-intercom
+```
+
+### 3. Enable MCP for All Tern ACP Agents & `omp`
+
+Run `tern-intercom config-snippets` for exact paths, or add:
+
+- **Tern `settings.json` (`agents.mcp`)** — injects all 18 tools into every ACP managed agent session (`agy`, `claude`, `codex`, `copilot`, `pi-acp`, custom ACP):
+  ```json
+  {
+    "agents": {
+      "mcp": [
+        {
+          "name": "tern-intercom",
+          "command": "/Users/<you>/.local/bin/tern-intercom",
+          "args": ["mcp"]
+        }
+      ]
+    }
+  }
+  ```
+- **`~/.omp/agent/mcp.json` (`mcpServers`)** — injects the same 18 tools into `omp` (or mount ephemerally with `o2ctl mcp mount tern-intercom -- tern-intercom mcp`):
+  ```json
+  {
+    "mcpServers": {
+      "tern-intercom": {
+        "command": "/Users/<you>/.local/bin/tern-intercom",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+
+## Palette Commands & Shortcuts
+
+Search for **Edit widgets** in Tern’s command palette to place **Intercom Agents**, **Intercom Chat**, or **Intercom Board** independently alongside the built-in **Status** widget (which hosts the compact status segments). Tern persists each user’s widget layout; on macOS, `Cmd+J` shows or hides the bar.
+
+| Command | Shortcut | Action |
+|---|---|---|
+| `Intercom: Peek Chat (Floating)` | `Alt+Shift+Cmd+M` | Floating Chat glimpse over the current tab |
+| `Intercom: Peek Agents (Floating)` | `Alt+Shift+Cmd+A` | Floating Agents hierarchy & waiting status glimpse |
+| `Intercom: Toggle Chat Sidebar` | `Alt+Shift+Cmd+I` | Slide-out Chat sidebar on the right (persisted width) |
+| `Intercom: Toggle Agents Sidebar` | — | Slide-out Agents sidebar on the right |
+| `Intercom: Float Chat (Picture in Picture)` | — | Keep Chat floating in a corner |
+| `Intercom: Float Agents (Picture in Picture)` | — | Keep Agents floating in a corner |
+| `Intercom: Open Control Room Tab` | — | Open Agents (1/3) and Chat (2/3) in a dedicated tab |
+| `Intercom: Quick Send Message…` | `Alt+Shift+Cmd+S` | Pick a recipient and send without opening Chat |
+| `Intercom: Quick Broadcast to All…` | — | Broadcast a message to all live agents |
+| `Intercom: Jump to Waiting Agent…` | `Alt+Shift+Cmd+J` | Focus/unpark a session that needs approval or input |
+| `Intercom: Spawn Agent…` | `Alt+Shift+Cmd+N` | Launch a preset or custom command (inherits focused parent) |
+| `Intercom: Rename Agent Alias…` | — | Assign or update a short handle |
+| `Intercom: Mute / Unmute Agent…` | — | Toggle auto-push for one session |
+| `Intercom: Interrupt Agent…` | — | Interrupt the current task (`Ctrl-C`) |
+| `Intercom: Stop Agent…` | — | Close an agent session |
+| `Intercom: Quick Add Board Card…` | — | Add a task to the shared native board |
+| `Intercom: Open Shared Board` | — | Open or reveal the shared Tern Markdown Board block |
+| `Intercom: Open Shared Whiteboard` | — | Open a shared Tern drawing Canvas block |
+| `Intercom: Pause / Resume Auto-Push` | — | Toggle global auto-push delivery |
+| `Intercom: Flush Queued Pushes` | — | Deliver queued messages to idle agents now |
+| `Intercom: Restart Companion` | — | Gracefully restart the supervised Bun companion |
+
+On non-macOS platforms, use `Ctrl` in place of `Cmd`. `tern-intercom hub` and `intercom_dashboard_open` default to a floating Chat peek (`how="glimpse"`); pass `how="beside"` for sidebar, `how="pip"` for corner float, or `how="tab"` for Control Room.
+
+**Panel navigation:**
+- **Chat**: `Tab` opens/completes `@mention`, `Shift+Tab` filters threads, `Page Up`/`Page Down` scroll history, `End` jumps to latest while browsing, `Enter` sends, `Shift+Enter` inserts a newline, `Esc` backs out of menus/replies/filters before dismissing, `q` dismisses while browsing.
+- **Agents**: `↑`/`↓` (`j`/`k`) browse without changing Chat’s target, `Enter` focuses or unparks the selected session, `d` toggles the detail card, `m` opens Chat addressed to that agent, `N` spawns a child under the selected parent, `Esc`/`q` dismiss.
+
+## MCP Tools (18)
+
+- **Identity & Discovery (4)**: `intercom_whoami`, `intercom_register`, `intercom_list_agents`, `intercom_read_agent`
+- **Lifecycle & Hierarchy Control (2)**: `intercom_spawn_agent`, `intercom_control_agent` (`focus` | `park` | `unpark` | `interrupt` | `stop` | `mute` | `unmute`)
+- **Messaging & Sync Handoffs (4)**: `intercom_send`, `intercom_inbox`, `intercom_ack`, `intercom_wait_reply`
+- **Shared Native Kanban Board — `cx.board` (6)**: `intercom_board_open`, `intercom_board_read`, `intercom_board_add_card`, `intercom_board_update_card`, `intercom_board_claim`, `intercom_board_lane`
+- **Whiteboard & Panels (2)**: `intercom_whiteboard`, `intercom_dashboard_open`
+
+## CLI Reference
+
+```sh
+# Status, roster & registration
+tern-intercom status
+tern-intercom agents --refresh
+tern-intercom register --alias lead --role orchestrator --parent none
+
+# Hierarchy & parked deck
+tern-intercom spawn "$PWD" "Review the failing test" --agent omp --alias reviewer
+tern-intercom spawn "$PWD" "Inspect the diff" --parent reviewer --visible --how split
+tern-intercom unpark reviewer
+tern-intercom park reviewer
+
+# Messaging, panels & native blocks
+tern-intercom send reviewer "Ready for review" --kind handoff
+tern-intercom inbox --all
+tern-intercom flush
+tern-intercom hub
+tern-intercom board open TODO.md
+tern-intercom board claim "README"
+tern-intercom whiteboard open
+tern-intercom config-snippets
+```
+
+> A `park_error` on spawn means the agent pane started cleanly but parking failed; reuse the returned `pane` instead of respawning.
+
+## Development & Verification
+
+```sh
+bun run test           # Track A (Bun server/MCP/CLI) + Track B (Luau specs)
+bun run typecheck:ts   # tsc --noEmit
+bun run typecheck:luau # luau-lsp analyze --definitions=tern.d.luau ...
+bun run build          # bundle dist/companion.js
+```
+
+Protocol specification: [`PROTOCOL.md`](PROTOCOL.md).

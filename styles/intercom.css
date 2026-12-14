@@ -1,0 +1,32 @@
+/* tern-intercom — quiet Geist skin over Tern's native sans blocks and bar chrome.
+   Theme tokens only: follows light, dark, and custom themes with zero hex literals. */
+
+.sf-main[data-surface='plugin.tern-intercom.agents'],
+.sf-main[data-surface='plugin.tern-intercom.chat'] {
+	padding-top: 6px;
+}
+
+.sf-dock[data-surface='plugin.tern-intercom.agents'],
+.sf-dock[data-surface='plugin.tern-intercom.chat'] {
+	border-top: 1px solid var(--l2);
+	padding-top: 6px;
+}
+
+/* Keep the log inside the screen region, below the one-line filter. */
+.sf-main[data-surface='plugin.tern-intercom.chat'] {
+	position: relative;
+}
+
+.sf-main[data-surface='plugin.tern-intercom.chat'] > .sf-scroll {
+	position: absolute;
+	inset: calc(var(--sf-lh) + 16px) 0 0;
+	min-height: 0;
+}
+
+#widgetbar .wg-seg[data-plugin='tern-intercom'] {
+	font-variant-numeric: tabular-nums;
+}
+
+#widgetbar .wg-seg[data-plugin='tern-intercom'][data-tone='warn'] {
+	font-weight: 550;
+}

@@ -1,0 +1,24 @@
+{
+  "name": "tern-intercom",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Tern intercom for omp and ACP agents with on-demand Chat and Agents panels, native boards and ambient widgets",
+  "bin": {
+    "tern-intercom": "./bin/tern-intercom.ts"
+  },
+  "scripts": {
+    "companion": "bun server/main.ts",
+    "mcp": "bun bin/tern-intercom.ts mcp",
+    "build": "bun build server/main.ts --target=bun --outfile=dist/companion.js",
+    "test:server": "bun test tests/server",
+    "test:luau": "luau tests/luau/sse_spec.luau && luau tests/luau/util_spec.luau && luau tests/luau/i18n_spec.luau && luau tests/luau/agents_view_spec.luau && luau tests/luau/chat_view_spec.luau && luau tests/luau/rpc_spec.luau",
+    "test": "bun run test:server && bun run test:luau",
+    "typecheck:ts": "tsc --noEmit",
+    "typecheck:luau": "luau-lsp analyze --definitions=tern.d.luau lib host.luau window.luau tests/luau"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}

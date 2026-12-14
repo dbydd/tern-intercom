@@ -1,0 +1,878 @@
+import { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
+import type {
+	AgentRecord,
+	AgentState,
+	AgentSyncRow,
+	BoardSnapshot,
+	DeliveryMode,
+	DeliveryRecord,
+	DeliveryStatus,
+	HubBoardSummary,
+	HubSnapshot,
+	InboxItem,
+	IntercomSettings,
+	MessageKind,
+	MessageRecord,
+	ThreadRecord,
+} from "./types.ts";
+
+export function makeId(prefix: string): string {
+	return `${prefix}_${randomBytes(4).toString("hex")}`;
+}
+
+export class IntercomDb {
+	readonly sqlite: Database;
+	private cachedBoard: HubBoardSummary | null = null;
+
+	constructor(filename: string) {
+		this.sqlite = new Database(filename, { create: true });
+		this.sqlite.exec("PRAGMA journal_mode = WAL;");
+		this.sqlite.exec("PRAGMA busy_timeout = 5000;");
+		this.sqlite.exec("PRAGMA foreign_keys = ON;");
+		this.initSchema();
+	}
+
+	close(): void {
+		this.sqlite.close();
+	}
+
+	private initSchema(): void {
+		this.sqlite.exec(`
+			CREATE TABLE IF NOT EXISTS agents (
+				pane INTEGER PRIMARY KEY,
+				alias TEXT UNIQUE,
+				role TEXT,
+				tags_json TEXT NOT NULL DEFAULT '[]',
+				title TEXT,
+				cwd TEXT,
+				command TEXT,
+				program TEXT,
+				model TEXT,
+				state TEXT NOT NULL DEFAULT 'idle',
+				last_message TEXT,
+				delivery_error TEXT,
+				window_id TEXT,
+				session_id INTEGER,
+				tab_id INTEGER,
+				muted INTEGER NOT NULL DEFAULT 0,
+				alive INTEGER NOT NULL DEFAULT 1,
+				updated_at INTEGER NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS threads (
+				id TEXT PRIMARY KEY,
+				subject TEXT,
+				auto_hops INTEGER NOT NULL DEFAULT 0,
+				loop_guarded INTEGER NOT NULL DEFAULT 0,
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS messages (
+				id TEXT PRIMARY KEY,
+				thread_id TEXT NOT NULL,
+				in_reply_to TEXT,
+				from_pane INTEGER,
+				from_label TEXT NOT NULL,
+				to_target TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				body TEXT NOT NULL,
+				meta_json TEXT NOT NULL DEFAULT '{}',
+				created_at INTEGER NOT NULL,
+				FOREIGN KEY(thread_id) REFERENCES threads(id)
+			);
+
+			CREATE TABLE IF NOT EXISTS deliveries (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				message_id TEXT NOT NULL,
+				target_pane INTEGER NOT NULL,
+				mode TEXT NOT NULL,
+				status TEXT NOT NULL,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				last_error TEXT,
+				pushed_at INTEGER,
+				acked_at INTEGER,
+				created_at INTEGER NOT NULL,
+				FOREIGN KEY(message_id) REFERENCES messages(id)
+			);
+
+			CREATE INDEX IF NOT EXISTS idx_deliveries_target_status
+				ON deliveries(target_pane, status, created_at);
+			CREATE INDEX IF NOT EXISTS idx_deliveries_message
+				ON deliveries(message_id);
+			CREATE INDEX IF NOT EXISTS idx_messages_thread_created
+				ON messages(thread_id, created_at);
+
+			CREATE TABLE IF NOT EXISTS settings (
+				key TEXT PRIMARY KEY,
+				value_json TEXT NOT NULL
+			);
+		`);
+		// Apply the same additive migration to new and pre-hierarchy databases.
+		const columns = this.sqlite.query<{ name: string }, []>("PRAGMA table_info(agents)").all();
+		if (!columns.some(c => c.name === "parent_pane")) {
+			this.sqlite.exec("ALTER TABLE agents ADD COLUMN parent_pane INTEGER REFERENCES agents(pane) CHECK(parent_pane <> pane)");
+		}
+		if (!columns.some(c => c.name === "parked")) {
+			this.sqlite.exec("ALTER TABLE agents ADD COLUMN parked INTEGER NOT NULL DEFAULT 0");
+		}
+	}
+
+	// ---- Settings ----
+
+	getSettings(): IntercomSettings {
+		const rows = this.sqlite.query<{ key: string; value_json: string }, []>("SELECT key, value_json FROM settings").all();
+		const map = new Map<string, unknown>();
+		for (const row of rows) {
+			try {
+				map.set(row.key, JSON.parse(row.value_json));
+			} catch {
+				// Ignore malformed entry.
+			}
+		}
+		return {
+			auto_push_paused: map.get("auto_push_paused") === true,
+			max_auto_hops:
+				typeof map.get("max_auto_hops") === "number" && (map.get("max_auto_hops") as number) > 0
+					? Math.floor(map.get("max_auto_hops") as number)
+					: 8,
+			default_board_path:
+				typeof map.get("default_board_path") === "string" && (map.get("default_board_path") as string).length > 0
+					? (map.get("default_board_path") as string)
+					: null,
+		};
+	}
+
+	updateSettings(patch: Partial<IntercomSettings>): IntercomSettings {
+		const stmt = this.sqlite.query(
+			"INSERT INTO settings(key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+		);
+		if (patch.auto_push_paused !== undefined) {
+			stmt.run("auto_push_paused", JSON.stringify(Boolean(patch.auto_push_paused)));
+		}
+		if (patch.max_auto_hops !== undefined) {
+			const hops = Math.max(1, Math.min(100, Math.floor(patch.max_auto_hops)));
+			stmt.run("max_auto_hops", JSON.stringify(hops));
+		}
+		if (patch.default_board_path !== undefined) {
+			stmt.run("default_board_path", JSON.stringify(patch.default_board_path));
+		}
+		return this.getSettings();
+	}
+
+	setCachedBoard(snapshot: BoardSnapshot | null): void {
+		if (!snapshot) {
+			this.cachedBoard = null;
+			return;
+		}
+		this.cachedBoard = {
+			path: snapshot.path,
+			open_count: snapshot.open,
+			done_count: snapshot.done,
+			lanes: snapshot.lanes.map((l) => ({
+				title: l.title || "(untitled)",
+				count: l.cards.length + (l.more ?? 0),
+				complete: Boolean(l.complete),
+			})),
+		};
+	}
+
+	getCachedBoard(): HubBoardSummary | null {
+		return this.cachedBoard;
+	}
+
+	// ---- Agents ----
+
+	private mapAgent(row: Record<string, unknown>): AgentRecord {
+		let tags: string[] = [];
+		try {
+			const parsed = JSON.parse(String(row.tags_json ?? "[]"));
+			if (Array.isArray(parsed)) tags = parsed.map(String);
+		} catch {
+			tags = [];
+		}
+		return {
+			pane: Number(row.pane),
+			parent_pane: row.parent_pane == null ? null : Number(row.parent_pane),
+			parked: row.parked === 1,
+			alias: (row.alias as string | null) ?? null,
+			role: (row.role as string | null) ?? null,
+			tags,
+			title: (row.title as string | null) ?? null,
+			cwd: (row.cwd as string | null) ?? null,
+			command: (row.command as string | null) ?? null,
+			program: (row.program as string | null) ?? null,
+			model: (row.model as string | null) ?? null,
+			state: (row.state as AgentState) ?? "idle",
+			last_message: (row.last_message as string | null) ?? null,
+			delivery_error: (row.delivery_error as string | null) ?? null,
+			window_id: (row.window_id as string | null) ?? null,
+			session_id: row.session_id === null || row.session_id === undefined ? null : Number(row.session_id),
+			tab_id: row.tab_id === null || row.tab_id === undefined ? null : Number(row.tab_id),
+			muted: Number(row.muted ?? 0) !== 0,
+			alive: Number(row.alive ?? 1) !== 0,
+			updated_at: Number(row.updated_at ?? 0),
+		};
+	}
+
+	getAgent(pane: number): AgentRecord | null {
+		const row = this.sqlite
+			.query<Record<string, unknown>, [number]>("SELECT * FROM agents WHERE pane = ?")
+			.get(pane);
+		return row ? this.mapAgent(row) : null;
+	}
+
+	getAgentByAlias(alias: string): AgentRecord | null {
+		const row = this.sqlite
+			.query<Record<string, unknown>, [string]>("SELECT * FROM agents WHERE lower(alias) = lower(?)")
+			.get(alias);
+		return row ? this.mapAgent(row) : null;
+	}
+
+	listAgents(opts: { aliveOnly?: boolean } = {}): AgentRecord[] {
+		const sql = opts.aliveOnly
+			? "SELECT * FROM agents WHERE alive = 1 ORDER BY pane ASC"
+			: "SELECT * FROM agents ORDER BY alive DESC, updated_at DESC, pane ASC";
+		return this.sqlite
+			.query<Record<string, unknown>, []>(sql)
+			.all()
+			.map((r) => this.mapAgent(r));
+	}
+
+	resolveAgent(target: number | string): AgentRecord | null {
+		if (typeof target === "number" && Number.isFinite(target)) {
+			return this.getAgent(target);
+		}
+		const raw = String(target).trim();
+		if (!raw) return null;
+		const stripped = raw.startsWith("pane:") ? raw.slice(5) : raw;
+		if (/^\d+$/.test(stripped)) {
+			return this.getAgent(Number(stripped));
+		}
+		const byAlias = this.getAgentByAlias(raw);
+		if (byAlias) return byAlias;
+		// Fallback: unique title substring match among alive agents.
+		const alive = this.listAgents({ aliveOnly: true });
+		const lower = raw.toLowerCase();
+		const matches = alive.filter(
+			(a) => (a.title && a.title.toLowerCase().includes(lower)) || (a.role && a.role.toLowerCase() === lower),
+		);
+		return matches.length === 1 ? (matches[0] ?? null) : null;
+	}
+
+	syncWindowAgents(windowId: string, rows: AgentSyncRow[], now = Date.now()): void {
+		const seenPanes = new Set<number>();
+		const upsert = this.sqlite.query(`
+			INSERT INTO agents (
+				pane, title, cwd, command, program, model, state, last_message, delivery_error,
+				window_id, session_id, tab_id, parked, alive, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+			ON CONFLICT(pane) DO UPDATE SET
+				title = COALESCE(excluded.title, agents.title),
+				cwd = COALESCE(excluded.cwd, agents.cwd),
+				command = excluded.command,
+				program = COALESCE(excluded.program, agents.program),
+				model = COALESCE(excluded.model, agents.model),
+				state = excluded.state,
+				last_message = COALESCE(excluded.last_message, agents.last_message),
+				delivery_error = excluded.delivery_error,
+				window_id = excluded.window_id,
+				session_id = COALESCE(excluded.session_id, agents.session_id),
+				tab_id = excluded.tab_id,
+				parked = excluded.parked,
+				alive = 1,
+				updated_at = excluded.updated_at
+		`);
+
+		const tx = this.sqlite.transaction(() => {
+			for (const r of rows) {
+				if (!Number.isFinite(r.pane)) continue;
+				seenPanes.add(r.pane);
+				upsert.run(
+					r.pane,
+					r.title ?? null,
+					r.cwd ?? null,
+					r.command ?? null,
+					r.program ?? null,
+					r.model ?? null,
+					r.state ?? "idle",
+					r.last_message ?? null,
+					r.delivery_error ?? null,
+					windowId,
+					r.session ?? null,
+					r.parked ? null : r.tab ?? null,
+					r.parked ? 1 : 0,
+					now,
+				);
+			}
+			// Mark panes previously owned by this window that vanished as not alive.
+			const prevRows = this.sqlite
+				.query<{ pane: number }, [string]>("SELECT pane FROM agents WHERE window_id = ? AND alive = 1")
+				.all(windowId);
+			const markDead = this.sqlite.query(
+				"UPDATE agents SET alive = 0, state = 'exited', updated_at = ? WHERE pane = ?",
+			);
+			for (const prev of prevRows) {
+				if (!seenPanes.has(prev.pane)) {
+					markDead.run(now, prev.pane);
+				}
+			}
+		});
+		tx();
+	}
+
+	updateAgentState(
+		pane: number,
+		state: AgentState,
+		extra: {
+			window_id?: string;
+			last_message?: string | null;
+			delivery_error?: string | null;
+			title?: string | null;
+			cwd?: string | null;
+			command?: string | null;
+			model?: string | null;
+			alive?: boolean;
+		} = {},
+		now = Date.now(),
+	): AgentRecord {
+		const existing = this.getAgent(pane);
+		if (!existing) {
+			this.sqlite
+				.query(
+					`INSERT INTO agents (pane, state, last_message, delivery_error, title, cwd, command, model, window_id, alive, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					pane,
+					state,
+					extra.last_message ?? null,
+					extra.delivery_error ?? null,
+					extra.title ?? null,
+					extra.cwd ?? null,
+					extra.command ?? null,
+					extra.model ?? null,
+					extra.window_id ?? null,
+					extra.alive === false ? 0 : 1,
+					now,
+				);
+		} else {
+			this.sqlite
+				.query(
+					`UPDATE agents SET
+						state = ?,
+						last_message = COALESCE(?, last_message),
+						delivery_error = ?,
+						title = COALESCE(?, title),
+						cwd = COALESCE(?, cwd),
+						command = COALESCE(?, command),
+						model = COALESCE(?, model),
+						window_id = COALESCE(?, window_id),
+						alive = ?,
+						updated_at = ?
+					 WHERE pane = ?`,
+				)
+				.run(
+					state,
+					extra.last_message ?? null,
+					extra.delivery_error === undefined ? existing.delivery_error : extra.delivery_error,
+					extra.title ?? null,
+					extra.cwd ?? null,
+					extra.command ?? null,
+					extra.model ?? null,
+					extra.window_id ?? null,
+					extra.alive === undefined ? (state === "exited" ? 0 : existing.alive ? 1 : 0) : extra.alive ? 1 : 0,
+					now,
+					pane,
+				);
+		}
+		return this.getAgent(pane)!;
+	}
+
+	markPaneClosed(pane: number, now = Date.now()): void {
+		this.sqlite
+			.query("UPDATE agents SET alive = 0, state = 'exited', updated_at = ? WHERE pane = ?")
+			.run(now, pane);
+	}
+
+	setPlacement(pane: number, parked: boolean): void {
+		this.sqlite.query("UPDATE agents SET parked = ?, tab_id = CASE WHEN ? THEN NULL ELSE tab_id END WHERE pane = ?")
+			.run(parked ? 1 : 0, parked ? 1 : 0, pane);
+	}
+
+	registerAgent(
+		pane: number,
+		opts: { alias?: string | null; role?: string | null; tags?: string[]; muted?: boolean; cwd?: string | null; parent_pane?: number | null },
+		now = Date.now(),
+	): AgentRecord {
+		if (opts.parent_pane != null) {
+			const cycle = this.sqlite.query(`WITH RECURSIVE ancestors(id) AS (
+				SELECT ? UNION SELECT parent_pane FROM agents JOIN ancestors ON pane = id WHERE parent_pane IS NOT NULL
+			) SELECT 1 FROM ancestors WHERE id = ?`).get(opts.parent_pane, pane);
+			if (cycle) throw new Error("Agent parent would create a cycle");
+		}
+		const alias = opts.alias?.trim() || null;
+		if (alias) {
+			// Clear stale dead agent owning this alias so re-registration works cleanly.
+			const holder = this.getAgentByAlias(alias);
+			if (holder && holder.pane !== pane) {
+				if (!holder.alive) {
+					this.sqlite.query("UPDATE agents SET alias = NULL WHERE pane = ?").run(holder.pane);
+				} else {
+					throw new Error(`alias "${alias}" is already in use by live pane ${holder.pane}`);
+				}
+			}
+		}
+		const existing = this.getAgent(pane);
+		if (!existing) {
+			this.sqlite
+				.query(
+					`INSERT INTO agents (pane, alias, role, tags_json, parent_pane, cwd, state, muted, alive, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, 1, ?)`,
+				)
+				.run(
+					pane,
+					alias,
+					opts.role?.trim() || null,
+					JSON.stringify(opts.tags ?? []),
+					opts.parent_pane ?? null,
+					opts.cwd ?? null,
+					opts.muted ? 1 : 0,
+					now,
+				);
+		} else {
+			this.sqlite
+				.query(
+					`UPDATE agents SET
+						alias = CASE WHEN ? THEN ? ELSE alias END,
+						role = CASE WHEN ? THEN ? ELSE role END,
+						tags_json = CASE WHEN ? THEN ? ELSE tags_json END,
+						muted = CASE WHEN ? THEN ? ELSE muted END,
+						parent_pane = CASE WHEN ? THEN ? ELSE parent_pane END,
+						cwd = COALESCE(?, cwd),
+						updated_at = ?
+					 WHERE pane = ?`,
+				)
+				.run(
+					opts.alias !== undefined ? 1 : 0,
+					alias,
+					opts.role !== undefined ? 1 : 0,
+					opts.role?.trim() || null,
+					opts.tags !== undefined ? 1 : 0,
+					JSON.stringify(opts.tags ?? []),
+					opts.muted !== undefined ? 1 : 0,
+					opts.muted ? 1 : 0,
+					opts.parent_pane !== undefined ? 1 : 0,
+					opts.parent_pane ?? null,
+					opts.cwd ?? null,
+					now,
+					pane,
+				);
+		}
+		return this.getAgent(pane)!;
+	}
+
+	setAgentMuted(pane: number, muted: boolean, now = Date.now()): AgentRecord | null {
+		const existing = this.getAgent(pane);
+		if (!existing) return null;
+		this.sqlite.query("UPDATE agents SET muted = ?, updated_at = ? WHERE pane = ?").run(muted ? 1 : 0, now, pane);
+		return this.getAgent(pane);
+	}
+
+	// ---- Threads & Messages ----
+
+	getThread(threadId: string): ThreadRecord | null {
+		const row = this.sqlite
+			.query<Record<string, unknown>, [string]>("SELECT * FROM threads WHERE id = ?")
+			.get(threadId);
+		if (!row) return null;
+		return {
+			id: String(row.id),
+			subject: (row.subject as string | null) ?? null,
+			auto_hops: Number(row.auto_hops ?? 0),
+			loop_guarded: Number(row.loop_guarded ?? 0) !== 0,
+			created_at: Number(row.created_at ?? 0),
+			updated_at: Number(row.updated_at ?? 0),
+		};
+	}
+
+	ensureThread(threadId: string | undefined, subject: string | null, now = Date.now()): ThreadRecord {
+		const id = threadId?.trim() || makeId("thr");
+		const existing = this.getThread(id);
+		if (existing) {
+			this.sqlite.query("UPDATE threads SET updated_at = ? WHERE id = ?").run(now, id);
+			return this.getThread(id)!;
+		}
+		this.sqlite
+			.query(
+				"INSERT INTO threads (id, subject, auto_hops, loop_guarded, created_at, updated_at) VALUES (?, ?, 0, 0, ?, ?)",
+			)
+			.run(id, subject, now, now);
+		return this.getThread(id)!;
+	}
+
+	incrementThreadHops(threadId: string, maxAutoHops: number, now = Date.now()): ThreadRecord {
+		const thread = this.ensureThread(threadId, null, now);
+		const nextHops = thread.auto_hops + 1;
+		const guarded = nextHops > maxAutoHops ? 1 : 0;
+		this.sqlite
+			.query("UPDATE threads SET auto_hops = ?, loop_guarded = ?, updated_at = ? WHERE id = ?")
+			.run(nextHops, guarded, now, threadId);
+		return this.getThread(threadId)!;
+	}
+
+	resetThreadLoopGuard(threadId: string, now = Date.now()): ThreadRecord | null {
+		const existing = this.getThread(threadId);
+		if (!existing) return null;
+		this.sqlite
+			.query("UPDATE threads SET auto_hops = 0, loop_guarded = 0, updated_at = ? WHERE id = ?")
+			.run(now, threadId);
+		return this.getThread(threadId);
+	}
+
+	createMessage(
+		input: {
+			id?: string;
+			thread_id: string;
+			in_reply_to?: string | null;
+			from_pane?: number | null;
+			from_label: string;
+			to_target: string;
+			kind: MessageKind;
+			body: string;
+			meta?: Record<string, unknown>;
+		},
+		now = Date.now(),
+	): MessageRecord {
+		const id = input.id || makeId("msg");
+		this.ensureThread(input.thread_id, input.body.slice(0, 80), now);
+		this.sqlite
+			.query(
+				`INSERT INTO messages (id, thread_id, in_reply_to, from_pane, from_label, to_target, kind, body, meta_json, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				id,
+				input.thread_id,
+				input.in_reply_to ?? null,
+				input.from_pane ?? null,
+				input.from_label,
+				input.to_target,
+				input.kind,
+				input.body,
+				JSON.stringify(input.meta ?? {}),
+				now,
+			);
+		return {
+			id,
+			thread_id: input.thread_id,
+			in_reply_to: input.in_reply_to ?? null,
+			from_pane: input.from_pane ?? null,
+			from_label: input.from_label,
+			to_target: input.to_target,
+			kind: input.kind,
+			body: input.body,
+			meta: input.meta ?? {},
+			created_at: now,
+		};
+	}
+
+	createDelivery(
+		messageId: string,
+		targetPane: number,
+		mode: DeliveryMode,
+		status: DeliveryStatus,
+		now = Date.now(),
+	): DeliveryRecord {
+		const res = this.sqlite
+			.query(
+				`INSERT INTO deliveries (message_id, target_pane, mode, status, attempts, created_at)
+				 VALUES (?, ?, ?, ?, 0, ?)`,
+			)
+			.run(messageId, targetPane, mode, status, now);
+		const id = Number(res.lastInsertRowid);
+		return this.getDelivery(id)!;
+	}
+
+	getDelivery(id: number): DeliveryRecord | null {
+		const row = this.sqlite
+			.query<Record<string, unknown>, [number]>("SELECT * FROM deliveries WHERE id = ?")
+			.get(id);
+		if (!row) return null;
+		return {
+			id: Number(row.id),
+			message_id: String(row.message_id),
+			target_pane: Number(row.target_pane),
+			mode: row.mode as DeliveryMode,
+			status: row.status as DeliveryStatus,
+			attempts: Number(row.attempts ?? 0),
+			last_error: (row.last_error as string | null) ?? null,
+			pushed_at: row.pushed_at === null || row.pushed_at === undefined ? null : Number(row.pushed_at),
+			acked_at: row.acked_at === null || row.acked_at === undefined ? null : Number(row.acked_at),
+			created_at: Number(row.created_at ?? 0),
+		};
+	}
+
+	markDeliveriesStatus(
+		ids: number[],
+		status: DeliveryStatus,
+		extra: { error?: string | null; incrementAttempts?: boolean; pushedAt?: number | null } = {},
+	): void {
+		if (ids.length === 0) return;
+		const stmt = this.sqlite.query(
+			`UPDATE deliveries SET
+				status = ?,
+				attempts = attempts + ?,
+				last_error = CASE WHEN ? THEN ? ELSE last_error END,
+				pushed_at = COALESCE(?, pushed_at)
+			 WHERE id = ?`,
+		);
+		const tx = this.sqlite.transaction(() => {
+			for (const id of ids) {
+				stmt.run(
+					status,
+					extra.incrementAttempts ? 1 : 0,
+					extra.error !== undefined ? 1 : 0,
+					extra.error ?? null,
+					extra.pushedAt ?? null,
+					id,
+				);
+			}
+		});
+		tx();
+	}
+
+	ackMessages(messageIds: string[], pane?: number, now = Date.now()): number {
+		if (messageIds.length === 0) return 0;
+		let count = 0;
+		const stmtWithPane = this.sqlite.query(
+			"UPDATE deliveries SET status = 'acked', acked_at = ? WHERE message_id = ? AND target_pane = ? AND status != 'acked'",
+		);
+		const stmtAny = this.sqlite.query(
+			"UPDATE deliveries SET status = 'acked', acked_at = ? WHERE message_id = ? AND status != 'acked'",
+		);
+		const tx = this.sqlite.transaction(() => {
+			for (const msgId of messageIds) {
+				const res = pane !== undefined ? stmtWithPane.run(now, msgId, pane) : stmtAny.run(now, msgId);
+				count += res.changes;
+			}
+		});
+		tx();
+		return count;
+	}
+
+	listQueuedPushDeliveries(pane: number): InboxItem[] {
+		const rows = this.sqlite
+			.query<Record<string, unknown>, [number]>(
+				`SELECT
+					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
+					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
+					d.mode, d.status, t.loop_guarded, m.created_at, d.pushed_at, d.acked_at
+				 FROM deliveries d
+				 JOIN messages m ON m.id = d.message_id
+				 JOIN threads t ON t.id = m.thread_id
+				 WHERE d.target_pane = ?
+				   AND d.status = 'queued'
+				   AND d.mode IN ('push_when_idle', 'push_now')
+				 ORDER BY d.created_at ASC, d.id ASC`,
+			)
+			.all(pane);
+		return rows.map((r) => this.mapInbox(r));
+	}
+
+	listInbox(opts: { pane?: number; thread_id?: string; unread_only?: boolean; limit?: number } = {}): InboxItem[] {
+		const clauses: string[] = [];
+		const params: Array<string | number> = [];
+		if (opts.pane !== undefined) {
+			clauses.push("d.target_pane = ?");
+			params.push(opts.pane);
+		}
+		if (opts.thread_id) {
+			clauses.push("m.thread_id = ?");
+			params.push(opts.thread_id);
+		}
+		if (opts.unread_only) {
+			clauses.push("d.status != 'acked'");
+		}
+		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+		const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
+		params.push(limit);
+		const rows = this.sqlite
+			.query<Record<string, unknown>, Array<string | number>>(
+				`SELECT
+					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
+					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
+					d.mode, d.status, t.loop_guarded, m.created_at, d.pushed_at, d.acked_at
+				 FROM deliveries d
+				 JOIN messages m ON m.id = d.message_id
+				 JOIN threads t ON t.id = m.thread_id
+				 ${where}
+				 ORDER BY m.created_at DESC, d.id DESC
+				 LIMIT ?`,
+			)
+			.all(...params);
+		return rows.map((r) => this.mapInbox(r));
+	}
+
+	findNewReplyInThread(threadId: string, opts: { pane?: number; afterMessageId?: string }): InboxItem | null {
+		let afterTime = 0;
+		if (opts.afterMessageId) {
+			const row = this.sqlite
+				.query<{ created_at: number }, [string]>("SELECT created_at FROM messages WHERE id = ?")
+				.get(opts.afterMessageId);
+			if (row) afterTime = row.created_at;
+		}
+		const params: Array<string | number> = [threadId, afterTime];
+		let extraWhere = "";
+		if (opts.pane !== undefined) {
+			extraWhere += " AND d.target_pane = ?";
+			params.push(opts.pane);
+		}
+		if (opts.afterMessageId) {
+			extraWhere += " AND m.id != ?";
+			params.push(opts.afterMessageId);
+		}
+		const row = this.sqlite
+			.query<Record<string, unknown>, Array<string | number>>(
+				`SELECT
+					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
+					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
+					d.mode, d.status, t.loop_guarded, m.created_at, d.pushed_at, d.acked_at
+				 FROM deliveries d
+				 JOIN messages m ON m.id = d.message_id
+				 JOIN threads t ON t.id = m.thread_id
+				 WHERE m.thread_id = ?
+				   AND m.created_at >= ?
+				   ${extraWhere}
+				 ORDER BY m.created_at DESC, d.id DESC
+				 LIMIT 1`,
+			)
+			.get(...params);
+		return row ? this.mapInbox(row) : null;
+	}
+
+	private mapInbox(row: Record<string, unknown>): InboxItem {
+		return {
+			message_id: String(row.message_id),
+			delivery_id: Number(row.delivery_id),
+			thread_id: String(row.thread_id),
+			in_reply_to: (row.in_reply_to as string | null) ?? null,
+			from_pane: row.from_pane === null || row.from_pane === undefined ? null : Number(row.from_pane),
+			from_label: String(row.from_label),
+			to_target: String(row.to_target),
+			target_pane: Number(row.target_pane),
+			kind: row.kind as MessageKind,
+			body: String(row.body),
+			meta: JSON.parse(String(row.meta_json)),
+			mode: row.mode as DeliveryMode,
+			status: row.status as DeliveryStatus,
+			loop_guarded: Number(row.loop_guarded ?? 0) !== 0,
+			created_at: Number(row.created_at ?? 0),
+			pushed_at: row.pushed_at === null || row.pushed_at === undefined ? null : Number(row.pushed_at),
+			acked_at: row.acked_at === null || row.acked_at === undefined ? null : Number(row.acked_at),
+		};
+	}
+
+	// ---- Hub Snapshot ----
+
+	buildHubSnapshot(now = Date.now()): HubSnapshot {
+		const settings = this.getSettings();
+		const aliveAgents = this.listAgents({ aliveOnly: true });
+
+		const queueCounts = new Map<number, number>();
+		for (const row of this.sqlite
+			.query<{ target_pane: number; cnt: number }, []>(
+				"SELECT target_pane, COUNT(*) AS cnt FROM deliveries WHERE status = 'queued' AND mode IN ('push_when_idle', 'push_now') GROUP BY target_pane",
+			)
+			.all()) {
+			queueCounts.set(row.target_pane, row.cnt);
+		}
+
+		const unreadCounts = new Map<number, number>();
+		for (const row of this.sqlite
+			.query<{ target_pane: number; cnt: number }, []>(
+				"SELECT target_pane, COUNT(*) AS cnt FROM deliveries WHERE status != 'acked' GROUP BY target_pane",
+			)
+			.all()) {
+			unreadCounts.set(row.target_pane, row.cnt);
+		}
+
+		const recentMsgs = this.sqlite
+			.query<Record<string, unknown>, []>(
+				`SELECT
+					m.id, m.thread_id, m.in_reply_to, m.from_pane, m.from_label, m.to_target, m.kind,
+					CASE WHEN length(m.body) > 4096 THEN substr(m.body, 1, 4096) || '…' ELSE m.body END AS body, m.created_at, m.meta_json,
+					t.loop_guarded,
+					(SELECT d.status FROM deliveries d WHERE d.message_id = m.id ORDER BY d.id DESC LIMIT 1) AS delivery_status
+				 FROM messages m
+				 JOIN threads t ON t.id = m.thread_id
+				 ORDER BY m.created_at DESC, m.rowid DESC
+				 LIMIT 30`,
+			)
+			.all();
+
+		const loopGuardedRow = this.sqlite
+			.query<{ cnt: number }, []>("SELECT COUNT(*) AS cnt FROM threads WHERE loop_guarded = 1")
+			.get();
+
+		let queuedTotal = 0;
+		let unreadTotal = 0;
+		let working = 0;
+		let idle = 0;
+		let waiting = 0;
+		for (const a of aliveAgents) {
+			if (a.state === "working") working++;
+			else if (a.state === "waiting_input") waiting++;
+			else if (a.state === "idle") idle++;
+			queuedTotal += queueCounts.get(a.pane) ?? 0;
+			unreadTotal += unreadCounts.get(a.pane) ?? 0;
+		}
+
+		return {
+			generated_at: now,
+			settings,
+			counts: {
+				agents_online: aliveAgents.length,
+				agents_working: working,
+				agents_idle: idle,
+				agents_waiting: waiting,
+				queued_deliveries: queuedTotal,
+				unread_messages: unreadTotal,
+				loop_guarded_threads: loopGuardedRow?.cnt ?? 0,
+			},
+			agents: aliveAgents.map((a) => ({
+				pane: a.pane,
+				parent_pane: a.parent_pane,
+				parked: a.parked,
+				alias: a.alias,
+				role: a.role,
+				title: a.title,
+				cwd: a.cwd,
+				program: a.program,
+				command: a.command,
+				model: a.model,
+				state: a.state,
+				muted: a.muted,
+				queued_count: queueCounts.get(a.pane) ?? 0,
+				unread_count: unreadCounts.get(a.pane) ?? 0,
+				last_message: a.last_message ? a.last_message.slice(0, 240) : null,
+			})),
+			messages: recentMsgs.map((m) => ({
+				id: String(m.id),
+				thread_id: String(m.thread_id),
+				in_reply_to: m.in_reply_to === null ? null : String(m.in_reply_to),
+				from_pane: m.from_pane === null ? null : Number(m.from_pane),
+				from_label: String(m.from_label),
+				to_target: String(m.to_target),
+				kind: m.kind as MessageKind,
+				body: String(m.body),
+				meta: JSON.parse(String(m.meta_json)),
+				delivery_status: ((m.delivery_status as DeliveryStatus | null) ?? "none") as DeliveryStatus | "none",
+				loop_guarded: Number(m.loop_guarded ?? 0) !== 0,
+				created_at: Number(m.created_at ?? 0),
+			})),
+			board: this.cachedBoard,
+		};
+	}
+}

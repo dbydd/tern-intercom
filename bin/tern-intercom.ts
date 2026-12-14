@@ -1,0 +1,256 @@
+#!/usr/bin/env bun
+import { resolve } from "node:path";
+import { runMcpStdioShim } from "../server/mcp-stdio.ts";
+import { readServerJson, resolveDataDir } from "../server/paths.ts";
+
+function parseFlags(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
+	const positionals: string[] = [];
+	const flags: Record<string, string | boolean> = {};
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			if (eq !== -1) {
+				flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+			} else {
+				const key = arg.slice(2);
+				const next = argv[i + 1];
+				if (key !== "visible" && key !== "parked" && next !== undefined && !next.startsWith("--")) {
+					flags[key] = next;
+					i++;
+				} else {
+					flags[key] = true;
+				}
+			}
+		} else {
+			positionals.push(arg);
+		}
+	}
+	return { positionals, flags };
+}
+
+function parentFlag(flags: Record<string, string | boolean>) {
+	if (flags.parent === undefined) return undefined;
+	if (typeof flags.parent !== "string" || !flags.parent.trim()) throw new Error("--parent requires an alias, pane id, or 'none'");
+	if (flags.parent === "none") return null;
+	return /^\d+$/.test(flags.parent) ? Number(flags.parent) : flags.parent;
+}
+
+async function apiCall(method: string, path: string, body?: unknown): Promise<unknown> {
+	const dataDir = resolveDataDir();
+	const server = readServerJson(dataDir);
+	if (!server) {
+		throw new Error(`tern-intercom companion is not running (${dataDir}/server.json missing).`);
+	}
+	const headers: Record<string, string> = {
+		"x-intercom-token": server.token,
+	};
+	if (process.env.TERN_PANE) {
+		headers["x-tern-pane"] = process.env.TERN_PANE;
+	}
+	if (body !== undefined) {
+		headers["content-type"] = "application/json";
+	}
+	const res = await fetch(`http://${server.host}:${server.port}${path}`, {
+		method,
+		headers,
+		body: body !== undefined ? JSON.stringify(body) : undefined,
+	});
+	const text = await res.text();
+	const parsed = text ? JSON.parse(text) : {};
+	if (!res.ok) {
+		throw new Error(parsed?.error?.message ?? `HTTP ${res.status}: ${text}`);
+	}
+	return parsed;
+}
+
+function usage(): void {
+	console.log(`tern-intercom — CLI & MCP shim for Tern multi-agent intercom
+
+Commands:
+  mcp [--pane <id>]                                Run stdio MCP server (inherits $TERN_PANE)
+  status                                           Show companion status & connected windows
+  agents [--refresh]                               List live Tern agents (omp + ACP)
+  register [--alias A] [--role R] [--pane N] [--parent <alias|id|none>]
+  send <target|@all> <message...> [--kind K] [--delivery D] [--thread T] [--human]
+  inbox [--pane N] [--all]                         Show inbox messages
+  ack <msg_id...>                                  Acknowledge messages
+  spawn <cwd> <prompt...> [--agent omp|agy|...] [--alias A] [--how split|tab] [--parent <alias|id|none>] [--visible|--parked]
+  park <alias|id> | unpark <alias|id>              Move an agent into or out of the parked deck
+  flush [--pane N]                                 Flush queued deliveries to idle panes
+  hub                                              Peek at Intercom Chat or focus it if open
+  board open <path> | read [board] | add <lane> <text> | claim <match>
+  whiteboard open | read
+  config-snippets                                  Print Tern agents.mcp & omp mcp.json snippets`);
+}
+
+async function main(): Promise<void> {
+	const { positionals, flags } = parseFlags(process.argv.slice(2));
+	const cmd = positionals[0];
+
+	if (!cmd || cmd === "help" || flags.help || flags.h) {
+		usage();
+		return;
+	}
+
+	if (cmd === "mcp") {
+		const pane = typeof flags.pane === "string" ? Number(flags.pane) : undefined;
+		await runMcpStdioShim({ pane });
+		return;
+	}
+
+	if (cmd === "config-snippets") {
+		const entry = resolve(import.meta.dir, "tern-intercom.ts");
+		const bunBin = Bun.which("bun") ?? "/opt/homebrew/bin/bun";
+		console.log("=== Tern settings.json -> agents.mcp entry ===");
+		console.log(
+			JSON.stringify(
+				{
+					name: "tern-intercom",
+					command: bunBin,
+					args: [entry, "mcp"],
+				},
+				null,
+				2,
+			),
+		);
+		console.log("\n=== ~/.omp/agent/mcp.json -> mcpServers.tern-intercom ===");
+		console.log(
+			JSON.stringify(
+				{
+					command: bunBin,
+					args: [entry, "mcp"],
+				},
+				null,
+				2,
+			),
+		);
+		return;
+	}
+
+	switch (cmd) {
+		case "status":
+			console.log(JSON.stringify(await apiCall("GET", "/api/status"), null, 2));
+			break;
+		case "agents": {
+			const q = flags.refresh ? "?refresh=1" : "";
+			console.log(JSON.stringify(await apiCall("GET", `/api/agents${q}`), null, 2));
+			break;
+		}
+		case "register": {
+			const pane =
+				typeof flags.pane === "string"
+					? Number(flags.pane)
+					: process.env.TERN_PANE
+						? Number(process.env.TERN_PANE)
+						: NaN;
+			if (!Number.isFinite(pane)) throw new Error("Provide --pane or run inside a Tern pane.");
+			const res = await apiCall("POST", "/api/agents/register", {
+				pane,
+				parent: parentFlag(flags),
+				alias: typeof flags.alias === "string" ? flags.alias : undefined,
+				role: typeof flags.role === "string" ? flags.role : undefined,
+			});
+			console.log(JSON.stringify(res, null, 2));
+			break;
+		}
+		case "send": {
+			const target = positionals[1];
+			const body = positionals.slice(2).join(" ");
+			if (!target || !body) throw new Error("Usage: send <target|@all> <message...>");
+			const res = await apiCall("POST", "/api/messages/send", {
+				to: target,
+				body,
+				kind: typeof flags.kind === "string" ? flags.kind : undefined,
+				delivery: typeof flags.delivery === "string" ? flags.delivery : undefined,
+				thread_id: typeof flags.thread === "string" ? flags.thread : undefined,
+				in_reply_to: typeof flags["reply-to"] === "string" ? flags["reply-to"] : undefined,
+				human: flags.human === true,
+			});
+			console.log(JSON.stringify(res, null, 2));
+			break;
+		}
+		case "inbox": {
+			const params = new URLSearchParams();
+			if (typeof flags.pane === "string") params.set("pane", flags.pane);
+			if (flags.all === true) params.set("unread_only", "0");
+			console.log(JSON.stringify(await apiCall("GET", `/api/messages/inbox?${params}`), null, 2));
+			break;
+		}
+		case "ack": {
+			const ids = positionals.slice(1);
+			if (ids.length === 0) throw new Error("Usage: ack <msg_id...>");
+			console.log(JSON.stringify(await apiCall("POST", "/api/messages/ack", { message_ids: ids }), null, 2));
+			break;
+		}
+		case "park":
+		case "unpark": {
+			const target = positionals[1];
+			if (!target) throw new Error("Specify an agent alias or pane id");
+			console.log(JSON.stringify(await apiCall("POST", "/api/agents/control", { target, action: cmd }), null, 2));
+			break;
+		}
+		case "spawn": {
+			if (flags.visible !== undefined && flags.parked !== undefined) throw new Error("Choose --visible or --parked");
+			const cwd = positionals[1];
+			const prompt = positionals.slice(2).join(" ");
+			if (!cwd || !prompt) throw new Error("Usage: spawn <cwd> <prompt...>");
+			const res = await apiCall("POST", "/api/agents/spawn", {
+				cwd,
+				prompt,
+				agent: typeof flags.agent === "string" ? flags.agent : undefined,
+				command: typeof flags.command === "string" ? flags.command : undefined,
+				alias: typeof flags.alias === "string" ? flags.alias : undefined,
+				role: typeof flags.role === "string" ? flags.role : undefined,
+				how: typeof flags.how === "string" ? flags.how : undefined,
+				parent: parentFlag(flags),
+				parked: flags.visible === true ? false : flags.parked === true ? true : undefined,
+			});
+			console.log(JSON.stringify(res, null, 2));
+			break;
+		}
+		case "flush": {
+			const pane = typeof flags.pane === "string" ? Number(flags.pane) : undefined;
+			console.log(JSON.stringify(await apiCall("POST", "/api/messages/flush", { pane }), null, 2));
+			break;
+		}
+		case "hub":
+			console.log(JSON.stringify(await apiCall("POST", "/api/hub/open", {}), null, 2));
+			break;
+		case "board": {
+			const sub = positionals[1];
+			if (sub === "open") {
+				const path = positionals[2] ?? "TODO.md";
+				console.log(JSON.stringify(await apiCall("POST", "/api/board/open", { path }), null, 2));
+			} else if (sub === "read") {
+				console.log(
+					JSON.stringify(await apiCall("POST", "/api/board/read", { board: positionals[2] }), null, 2),
+				);
+			} else if (sub === "add") {
+				const lane = positionals[2];
+				const text = positionals.slice(3).join(" ");
+				if (!lane || !text) throw new Error("Usage: board add <lane> <text>");
+				console.log(JSON.stringify(await apiCall("POST", "/api/board/add", { lane, text }), null, 2));
+			} else if (sub === "claim") {
+				const match = positionals.slice(2).join(" ");
+				if (!match) throw new Error("Usage: board claim <card_match>");
+				console.log(JSON.stringify(await apiCall("POST", "/api/board/claim", { card_match: match }), null, 2));
+			} else {
+				throw new Error("Usage: board open|read|add|claim");
+			}
+			break;
+		}
+		case "whiteboard": {
+			const sub = positionals[1] ?? "open";
+			console.log(JSON.stringify(await apiCall("POST", "/api/whiteboard", { op: sub }), null, 2));
+			break;
+		}
+		default:
+			throw new Error(`Unknown command "${cmd}". Run with --help.`);
+	}
+}
+
+main().catch((err) => {
+	console.error(err instanceof Error ? err.message : String(err));
+	process.exit(1);
+});

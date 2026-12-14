@@ -1,0 +1,19 @@
+schema = 1
+id = "tern-intercom"
+name = "Tern Intercom"
+version = "0.2.0"
+description = "Multi-agent intercom for Tern: ambient bar widgets, on-demand floating/sidebar Agents & Chat panels, quick commands, and native Board & Whiteboard integration."
+icon = "broadcast"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles/intercom.css"]
+
+[[blocks]]
+id = "agents"
+title = "Intercom Agents"
+icon = "users"
+
+[[blocks]]
+id = "chat"
+title = "Intercom Chat"
+icon = "message"

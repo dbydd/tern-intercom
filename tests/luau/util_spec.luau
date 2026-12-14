@@ -1,0 +1,129 @@
+--!strict
+
+local util = require("../../lib/util")
+
+local passed = 0
+local failed = 0
+
+local function assert_eq<T>(actual: T, expected: T, msg: string)
+	if actual ~= expected then
+		error(string.format("%s: expected %q, got %q", msg, tostring(expected), tostring(actual)), 2)
+	end
+end
+
+local function assert_true(cond: boolean, msg: string)
+	if not cond then
+		error(msg, 2)
+	end
+end
+
+local function test(name: string, fn: () -> ())
+	local ok, err = (pcall :: any)(fn)
+	if ok then
+		passed += 1
+	else
+		failed += 1
+		print(string.format("FAIL [%s]: %s", name, tostring(err)))
+	end
+end
+
+test("trim, truncate, and first_line", function()
+	assert_eq(util.trim("  hi \t\n"), "hi", "trim")
+	assert_eq(util.trim(nil), "", "trim nil")
+	assert_eq(util.truncate("abcdef", 4), "abc…", "truncate")
+	assert_eq(util.truncate("abc", 4), "abc", "no truncate")
+	assert_eq(util.first_line("\n  first line\r\nsecond line", 8), "first l…", "first_line")
+end)
+
+test("url_encode encodes reserved characters", function()
+	assert_eq(util.url_encode("win 1/a?b=c"), "win%201%2Fa%3Fb%3Dc", "url_encode")
+end)
+
+test("normalize_toast_level handles warn alias", function()
+	assert_eq(util.normalize_toast_level("warn"), "warning", "warn -> warning")
+	assert_eq(util.normalize_toast_level("warning"), "warning", "warning")
+	assert_eq(util.normalize_toast_level("success"), "success", "success")
+	assert_eq(util.normalize_toast_level("error"), "error", "error")
+	assert_eq(util.normalize_toast_level("other"), "info", "default info")
+end)
+
+test("validate_server_info accepts valid server.json and rejects malformed", function()
+	local good = util.validate_server_info({
+		version = 1,
+		pid = 4242,
+		host = "127.0.0.1",
+		port = 49152,
+		token = "deadbeef",
+		started_at = "2026-12-14T05:30:00Z",
+	})
+	assert_true(good ~= nil, "good server info")
+	if good then
+		assert_eq(util.base_url(good), "http://127.0.0.1:49152", "base_url")
+		assert_eq(good.pid, 4242, "pid")
+	end
+	assert_eq(util.validate_server_info({ port = 0, token = "abc" }), nil, "port 0 rejected")
+	assert_eq(util.validate_server_info({ port = 49152, token = "" }), nil, "empty token rejected")
+	assert_eq(util.validate_server_info("not a table"), nil, "non-table rejected")
+end)
+
+test("bun_candidates prioritizes env override, HOME, and plugin_dir fallback", function()
+	local list = util.bun_candidates(function(k: string): string?
+		if k == "TERN_INTERCOM_BUN" then
+			return "/custom/bun"
+		elseif k == "HOME" then
+			return "/Users/dev"
+		end
+		return nil
+	end)
+	assert_eq(list[1], "/custom/bun", "override first")
+	assert_eq(list[2], "/Users/dev/.bun/bin/bun", "HOME/.bun/bin/bun second")
+
+	local derived = util.bun_candidates(function(_k: string): string?
+		return nil
+	end, "/Users/alice/progs/tern-intercom")
+	assert_eq(derived[1], "/Users/alice/.bun/bin/bun", "derived home fallback")
+end)
+
+test("resolve_agent_command matches PROTOCOL.md §6 preset table", function()
+	assert_eq(util.resolve_agent_command("omp", nil), "omp", "omp")
+	assert_eq(util.resolve_agent_command("agy", nil), "tern acp agy", "agy")
+	assert_eq(util.resolve_agent_command("antigravity", nil), "tern acp agy", "antigravity")
+	assert_eq(util.resolve_agent_command("codex", nil), "tern acp codex", "codex")
+	assert_eq(util.resolve_agent_command("copilot", nil), "tern acp copilot", "copilot")
+	assert_eq(util.resolve_agent_command("pi-acp", nil), "tern acp pi-acp", "pi-acp")
+	assert_eq(util.resolve_agent_command("default", nil), nil, "default -> nil")
+	assert_eq(util.resolve_agent_command("omp", "custom-cmd --flag"), "custom-cmd --flag", "explicit wins")
+end)
+
+test("agent_display_name, agent_kind_label, next_backoff_ms, basename", function()
+	assert_eq(util.agent_display_name({ alias = "omp-left", pane = 1 }), "omp-left", "alias wins")
+	assert_eq(util.agent_display_name({ program = "omp", pane = 56938381443084 }), "omp · 3084", "shortens 14-digit pane id")
+	assert_eq(util.agent_display_name({ command = "tern acp agy", pane = 56938381443096 }), "acp:agy · 3096", "acp short label")
+	assert_eq(util.agent_kind_label({ command = "tern acp agy" }), "acp:agy", "acp extract")
+	assert_eq(util.agent_kind_label({ program = "omp" }), "omp", "omp program")
+
+	-- UTF-8 boundary safety for CJK text
+	local cjk = "你好世界协作看板白板"
+	local t1 = util.truncate(cjk, 5)
+	assert_eq(t1, "你好世界…", "UTF-8 truncate keeps whole codepoints")
+	assert_true(utf8.len(t1) == 5, "valid UTF-8 length 5")
+
+	local cjk_path = "/用户/项目目录/协作系统/看板文件.md"
+	local mid = util.truncate_middle(cjk_path, 12)
+	assert_true(utf8.len(mid) == 12, "UTF-8 truncate_middle valid codepoint length")
+	assert_true(string.find(mid, "…", 1, true) ~= nil, "has ellipsis")
+
+	assert_eq(util.next_backoff_ms(nil), 500, "backoff init")
+	assert_eq(util.next_backoff_ms(500), 1000, "500 -> 1000")
+	assert_eq(util.next_backoff_ms(1000), 2000, "1000 -> 2000")
+	assert_eq(util.next_backoff_ms(2000), 5000, "2000 -> 5000")
+	assert_eq(util.next_backoff_ms(5000), 5000, "5000 cap")
+
+	assert_eq(util.basename("/Users/dev/projects/tern-intercom/TODO.md"), "TODO.md", "basename file")
+	assert_eq(util.basename("/Users/dev/projects/tern-intercom/"), "tern-intercom", "basename trailing slash")
+end)
+
+print(string.format("util_spec: %d passed, %d failed", passed, failed))
+if failed > 0 then
+	error("util_spec failed")
+end

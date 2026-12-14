@@ -1,0 +1,240 @@
+import type { Attachment } from "./attachments.ts";
+
+export type AgentState = "idle" | "working" | "waiting_input" | "exited";
+export type MessageKind = "request" | "reply" | "fyi" | "handoff" | "board_event";
+export type DeliveryPreference = "auto" | "push_when_idle" | "push_now" | "inbox_only";
+export type DeliveryMode = "push_when_idle" | "push_now" | "inbox_only";
+export type DeliveryStatus = "queued" | "pushing" | "delivered" | "acked" | "suppressed" | "failed";
+
+export interface ServerInfo {
+	version: number;
+	pid: number;
+	host: string;
+	port: number;
+	token: string;
+	started_at: string;
+}
+
+export interface AgentSyncRow {
+	pane: number;
+	title?: string | null;
+	cwd: string;
+	command?: string | null;
+	program?: string | null;
+	model?: string | null;
+	state: AgentState;
+	last_message?: string | null;
+	delivery_error?: string | null;
+	session?: number | null;
+	tab?: number | null;
+	focused?: boolean;
+	parked?: boolean;
+}
+
+export interface BoardDiscoveryRow {
+	path: string;
+	pane: number | null;
+	open: boolean;
+}
+
+export interface WindowSyncPayload {
+	window_id: string;
+	conn_id: string;
+	focused_pane?: number | null;
+	last_active_at?: number;
+	hub_pane?: number | null;
+	agents?: AgentSyncRow[];
+	boards?: BoardDiscoveryRow[];
+}
+
+export interface WindowEventPayload {
+	window_id: string;
+	conn_id: string;
+	type: "agent_state" | "agent_finished" | "pane_created" | "pane_closed" | "focus";
+	at?: number;
+	payload: Record<string, unknown>;
+}
+
+export interface RpcRequest {
+	id: string;
+	method: string;
+	params: Record<string, unknown>;
+}
+
+export interface RpcReply {
+	id: string;
+	ok: boolean;
+	result?: unknown;
+	error?: {
+		code: string;
+		message: string;
+	};
+}
+
+export interface AgentRecord {
+	pane: number;
+	parent_pane: number | null;
+	parked: boolean;
+	alias: string | null;
+	role: string | null;
+	tags: string[];
+	title: string | null;
+	cwd: string | null;
+	command: string | null;
+	program: string | null;
+	model: string | null;
+	state: AgentState;
+	last_message: string | null;
+	delivery_error: string | null;
+	window_id: string | null;
+	session_id: number | null;
+	tab_id: number | null;
+	muted: boolean;
+	alive: boolean;
+	updated_at: number;
+}
+
+export interface ThreadRecord {
+	id: string;
+	subject: string | null;
+	auto_hops: number;
+	loop_guarded: boolean;
+	created_at: number;
+	updated_at: number;
+}
+
+export interface MessageRecord {
+	id: string;
+	thread_id: string;
+	in_reply_to: string | null;
+	from_pane: number | null;
+	from_label: string;
+	to_target: string;
+	kind: MessageKind;
+	body: string;
+	meta: Record<string, unknown>;
+	created_at: number;
+}
+
+export interface DeliveryRecord {
+	id: number;
+	message_id: string;
+	target_pane: number;
+	mode: DeliveryMode;
+	status: DeliveryStatus;
+	attempts: number;
+	last_error: string | null;
+	pushed_at: number | null;
+	acked_at: number | null;
+	created_at: number;
+}
+
+export interface InboxItem {
+	message_id: string;
+	delivery_id: number;
+	thread_id: string;
+	in_reply_to: string | null;
+	from_pane: number | null;
+	from_label: string;
+	to_target: string;
+	target_pane: number;
+	kind: MessageKind;
+	body: string;
+	meta: { attachments?: Attachment[] };
+	mode: DeliveryMode;
+	status: DeliveryStatus;
+	loop_guarded: boolean;
+	created_at: number;
+	pushed_at: number | null;
+	acked_at: number | null;
+}
+
+export interface IntercomSettings {
+	auto_push_paused: boolean;
+	max_auto_hops: number;
+	default_board_path: string | null;
+}
+
+export interface BoardCard {
+	id: string;
+	text: string;
+	done: boolean;
+	tags: string[];
+	due?: string | null;
+}
+
+export interface BoardLane {
+	id: string;
+	title?: string | null;
+	complete: boolean;
+	more?: number;
+	cards: BoardCard[];
+}
+
+export interface BoardSnapshot {
+	path: string;
+	phase: string;
+	open: number;
+	done: number;
+	first?: number;
+	total?: number;
+	more?: number;
+	lanes: BoardLane[];
+}
+
+export interface HubAgentSummary {
+	pane: number;
+	parent_pane: number | null;
+	parked: boolean;
+	alias: string | null;
+	role: string | null;
+	title: string | null;
+	cwd: string | null;
+	program: string | null;
+	command: string | null;
+	model: string | null;
+	state: AgentState;
+	muted: boolean;
+	queued_count: number;
+	unread_count: number;
+	last_message: string | null;
+}
+
+export interface HubMessageSummary {
+	id: string;
+	thread_id: string;
+	in_reply_to: string | null;
+	from_pane: number | null;
+	from_label: string;
+	to_target: string;
+	kind: MessageKind;
+	body: string;
+	meta: { attachments?: Attachment[] };
+	delivery_status: DeliveryStatus | "none";
+	loop_guarded: boolean;
+	created_at: number;
+}
+
+export interface HubBoardSummary {
+	path: string;
+	open_count: number;
+	done_count: number;
+	lanes: Array<{ title: string; count: number; complete: boolean }>;
+}
+
+export interface HubSnapshot {
+	generated_at: number;
+	settings: IntercomSettings;
+	counts: {
+		agents_online: number;
+		agents_working: number;
+		agents_idle: number;
+		agents_waiting: number;
+		queued_deliveries: number;
+		unread_messages: number;
+		loop_guarded_threads: number;
+	};
+	agents: HubAgentSummary[];
+	messages: HubMessageSummary[];
+	board: HubBoardSummary | null;
+}

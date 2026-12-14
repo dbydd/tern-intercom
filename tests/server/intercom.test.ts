@@ -1,0 +1,662 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { formatInboxDigest } from "../../server/scheduler.ts";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { WindowBridge, type WindowConnection } from "../../server/bridge.ts";
+import { IntercomDb } from "../../server/db.ts";
+import { startCompanionServer, type RunningCompanion } from "../../server/http.ts";
+import { MCP_TOOLS, dispatchMcpTool, handleMcpJsonRpc } from "../../server/mcp.ts";
+import type { Attachment } from "../../server/attachments.ts";
+import { IntercomService, type SendMessageResult } from "../../server/service.ts";
+import type { BoardSnapshot, HubSnapshot, RpcRequest } from "../../server/types.ts";
+
+const tempDirs: string[] = [];
+const runningServers: RunningCompanion[] = [];
+
+function makeTempDir(): string {
+	const dir = mkdtempSync(join(tmpdir(), "tern-intercom-test-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(() => {
+	while (runningServers.length > 0) {
+		runningServers.pop()?.stop();
+	}
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+interface MockWindowHarness {
+	conn: WindowConnection;
+	sentRpcs: RpcRequest[];
+	hubSnapshots: unknown[];
+}
+
+function attachMockWindow(
+	bridge: WindowBridge,
+	opts: {
+		windowId: string;
+		connId: string;
+		panes: number[];
+		lastActiveAt: number;
+		handler: (req: RpcRequest) => unknown | Promise<unknown>;
+	},
+): MockWindowHarness {
+	const sentRpcs: RpcRequest[] = [];
+	const hubSnapshots: unknown[] = [];
+	const conn: WindowConnection = {
+		windowId: opts.windowId,
+		connId: opts.connId,
+		ownedPanes: new Set(opts.panes),
+		focusedPane: opts.panes[0] ?? null,
+		lastActiveAt: opts.lastActiveAt,
+		connectedAt: opts.lastActiveAt,
+		sendFrame: (event, data) => {
+			if (event === "rpc") {
+				const req = data as RpcRequest;
+				sentRpcs.push(req);
+				queueMicrotask(async () => {
+					try {
+						const result = await opts.handler(req);
+						bridge.handleReply({ id: req.id, ok: true, result });
+					} catch (err) {
+						bridge.handleReply({
+							id: req.id,
+							ok: false,
+							error: { code: "ERR", message: err instanceof Error ? err.message : String(err) },
+						});
+					}
+				});
+			} else if (event === "hub") {
+				hubSnapshots.push(data);
+			}
+			return true;
+		},
+		sendComment: () => true,
+		close: () => {},
+	};
+	bridge.registerMockConnection(conn);
+	return { conn, sentRpcs, hubSnapshots };
+}
+
+describe("WindowBridge multi-window routing", () => {
+	test("routes pane RPC to owning window and global create RPC to single most-recent window", async () => {
+		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
+		const w1 = attachMockWindow(bridge, {
+			windowId: "default",
+			connId: "c1",
+			panes: [101, 102],
+			lastActiveAt: 1000,
+			handler: (req) => ({ from: "w1", method: req.method, params: req.params }),
+		});
+		const w2 = attachMockWindow(bridge, {
+			windowId: "window-2",
+			connId: "c2",
+			panes: [201],
+			lastActiveAt: 2000,
+			handler: (req) => ({ from: "w2", method: req.method, params: req.params }),
+		});
+
+		// Pane 101 lives in w1 even though w2 was active more recently.
+		const paneRes = await bridge.callRpc<{ from: string }>("agents.ask", { pane: 101, text: "hi" }, { pane: 101 });
+		expect(paneRes.from).toBe("w1");
+		expect(w1.sentRpcs.length).toBe(1);
+		expect(w2.sentRpcs.length).toBe(0);
+
+		// Global spawn must hit ONLY w2 (most recently active), never broadcast to w1.
+		const globalRes = await bridge.callRpc<{ from: string }>("agents.start", { cwd: "/tmp", prompt: "go" });
+		expect(globalRes.from).toBe("w2");
+		expect(w1.sentRpcs.length).toBe(1);
+		expect(w2.sentRpcs.length).toBe(1);
+
+		bridge.destroy();
+	});
+});
+
+describe("Agent lineage and placement", () => {
+	test("MCP and HTTP preserve distinct parent and placement across sync, exit and restart", async () => {
+		const dir = makeTempDir();
+		const server = startCompanionServer({ dataDir: dir, heartbeatMs: 0, orphanTimeoutMs: 0 });
+		runningServers.push(server);
+		const { service, bridge, info } = server;
+		let next = 40;
+		const window = attachMockWindow(bridge, {
+			windowId: "default", connId: "child-test", panes: [10], lastActiveAt: 1,
+			handler: ({ method, params }) => {
+				if (method === "agents.start") return { pane: ++next, parked: params.parked };
+				if (method === "layout.focus") return { ok: true };
+				throw new Error(method);
+			},
+		});
+		service.registerAgent({ pane: 10, alias: "root" });
+		const task = { cwd: "/tmp", prompt: "Review" };
+		const child = await dispatchMcpTool(service, "intercom_spawn_agent", { ...task, alias: "child" }, { pane: 10 });
+		expect(JSON.parse(child.content[0]!.text)).toMatchObject({ pane: 41, parent_pane: 10, parked: true });
+		const response = await fetch(`http://${info.host}:${info.port}/api/agents/spawn`, {
+			method: "POST", headers: { "x-tern-pane": "41", "x-intercom-token": info.token },
+			body: JSON.stringify({ ...task, parked: false, how: "split" }),
+		});
+		expect(await response.json()).toMatchObject({ pane: 42, parent_pane: 41, parked: false });
+		expect(() => service.registerAgent({ pane: 10, parent: 42 })).toThrow(/cycle/);
+		expect(() => service.registerAgent({ pane: 41, parent: "child" })).toThrow(/cycle/);
+		await expect(service.spawnAgent({ ...task, parent: "missing" })).rejects.toThrow(/live agent/);
+		expect(window.sentRpcs).toHaveLength(2);
+		service.registerAgent({ pane: 41, alias: "renamed" });
+		await service.controlAgent({ target: "renamed", action: "focus" });
+		expect(service.whoami(41).agent).toMatchObject({ parked: false, parent_pane: 10 });
+		const hub = await service.handleWindowSync({window_id: "default", conn_id: "child-test", agents: [
+			{ pane: 41, cwd: "/tmp", state: "idle", parked: true }, { pane: 42, cwd: "/tmp", state: "working", tab: 5 },
+		] });
+		expect(hub.agents.find(a => a.pane === 41)).toMatchObject({ parent_pane: 10, parked: true });
+		service.db.markPaneClosed(10);
+		server.stop();
+		runningServers.pop();
+		const restarted = startCompanionServer({ dataDir: dir, heartbeatMs: 0, orphanTimeoutMs: 0 });
+		runningServers.push(restarted);
+		expect(restarted.service.whoami(41).agent).toMatchObject({ parent_pane: 10, alias: "renamed", parked: true, tab_id: null });
+		expect(restarted.service.whoami(42).agent?.parent_pane).toBe(41);
+		expect(restarted.service.registerAgent({ pane: 42, parent: null }).parent_pane).toBeNull();
+	});
+
+	test("roots remain visible and a failed park returns the running child without respawning", async () => {
+		const service = new IntercomService(new IntercomDb(":memory:"), new WindowBridge({ heartbeatMs: 0 }));
+		const w = attachMockWindow(service.bridge, {
+			windowId: "default", connId: "park-test", panes: [], lastActiveAt: 1,
+			handler: ({ params }) => params.parked ? { pane: 91, parked: false, park_error: "deck unavailable" } : { pane: 90, parked: false },
+		});
+		try {
+			const task = { cwd: "/tmp", prompt: "Review" };
+			expect(await service.spawnAgent({ ...task, alias: "root" })).toMatchObject({ parent_pane: null, parked: false });
+			expect(await service.spawnAgent({ ...task, parent: "root" })).toMatchObject({ pane: 91, parent_pane: 90, parked: false, park_error: "deck unavailable" });
+			expect(service.whoami(91).agent).toMatchObject({ alive: true, parked: false, parent_pane: 90 });
+			await expect(service.controlAgent({ target: 91, action: "oops" as never })).rejects.toThrow(/Unknown agent action/);
+			expect(w.sentRpcs).toHaveLength(2);
+		} finally {
+			service.destroy();
+		}
+	});
+});
+
+test("forward one managed image to distinct live panes; invalid routes and ids leave no partial deliveries", async () => {
+	const dataDir = makeTempDir();
+	const server = startCompanionServer({ dataDir, heartbeatMs: 0, orphanTimeoutMs: 0 });
+	runningServers.push(server);
+	const { info, service } = server;
+	const post = async <T>(route: string, payload: unknown) => {
+		const response = await fetch(`http://${info.host}:${info.port}/api/${route}`, {
+			method: "POST", headers: { "x-intercom-token": info.token }, body: JSON.stringify(payload),
+		});
+		return await response.json() as T;
+	};
+	service.registerAgent({ pane: 1, alias: "one" });
+	service.registerAgent({ pane: 2, alias: "two" });
+	const path = join(dataDir, "source.png");
+	writeFileSync(path, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
+	const image = await post<Attachment>("attachments/image", { path });
+	expect(image).toMatchObject({ mime: "image/png", width: 1, height: 1 });
+	const result = await post<SendMessageResult>("messages/send", {
+		targets: [1, "one", "two"], body: "", human: true, delivery: "inbox_only",
+		meta: { attachments: [{ id: image.id, path: "/wrong.png" }] },
+	});
+	expect(result.deliveries.map((d: { target_pane: number }) => d.target_pane)).toEqual([1, 2]);
+	const inbox = service.db.listInbox({ pane: 1 });
+	expect(inbox[0]?.meta.attachments).toEqual([image]);
+	expect(service.db.findNewReplyInThread(result.thread_id, { pane: 2 })?.meta.attachments).toEqual([image]);
+	expect(service.getHubSnapshot().messages[0]?.meta.attachments).toEqual([image]);
+	expect(formatInboxDigest(1, inbox)).toContain(`[Attachment 1 (image/png, 1x1): ${image.path}]`);
+	const forward = await dispatchMcpTool(service, "intercom_send", {
+		targets: [2], body: "Forwarded", meta: { attachments: [{ id: image.id }] },
+	}, { pane: 1 });
+	expect(JSON.parse(forward.content[0]!.text).deliveries[0].target_pane).toBe(2);
+	expect(service.db.listQueuedPushDeliveries(2)[0]?.meta.attachments).toEqual([image]);
+	for (const bad of [{ targets: [1, "missing"] }, { targets: [] }, { targets: [1], to: 2 },
+		{ to: 1, meta: { attachments: [{ id: "../source.png" }] } }]) {
+		await expect(service.sendMessage({ ...bad, body: "reject" })).rejects.toThrow();
+	}
+	expect(service.db.listInbox({ pane: 1 })).toHaveLength(1);
+
+	// @note saves a room note in Chat history without creating deliveries or waking agents
+	const note = await service.sendMessage({
+		to: "@note",
+		body: "Standing note with literal @ symbol",
+		human: true,
+		from_label: "human",
+		delivery: "inbox_only",
+	});
+	expect(note.to_target).toBe("@note");
+	expect(note.kind).toBe("fyi");
+	expect(note.deliveries).toEqual([]);
+	expect(note.loop_guarded).toBe(false);
+	const latestHubMsg = service.getHubSnapshot().messages[0];
+	expect(latestHubMsg?.to_target).toBe("@note");
+	expect(latestHubMsg?.delivery_status).toBe("none");
+	expect(latestHubMsg?.body).toBe("Standing note with literal @ symbol");
+	expect(service.db.listInbox({ pane: 1 })).toHaveLength(1);
+	expect(service.db.listInbox({ pane: 2 })).toHaveLength(2);
+});
+
+describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait_reply", () => {
+	test("queues while working, merges into one digest on idle, and never pushes while waiting_input", async () => {
+		const dir = makeTempDir();
+		const db = new IntercomDb(join(dir, "intercom.sqlite"));
+		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
+		const asks: Array<{ pane: number; text: string }> = [];
+
+		attachMockWindow(bridge, {
+			windowId: "default",
+			connId: "c1",
+			panes: [10, 20],
+			lastActiveAt: 1000,
+			handler: (req) => {
+				if (req.method === "agents.ask") {
+					asks.push({ pane: Number(req.params.pane), text: String(req.params.text) });
+					return { delivered: true };
+				}
+				return { ok: true };
+			},
+		});
+
+		const service = new IntercomService(db, bridge, { inFlightTtlMs: 5_000 });
+		await service.handleWindowSync({
+			window_id: "default",
+			conn_id: "c1",
+			agents: [
+				{ pane: 10, cwd: "/tmp", state: "working", program: "omp" },
+				{ pane: 20, cwd: "/tmp", state: "working", command: "tern acp agy" },
+			],
+		});
+		service.registerAgent({ pane: 10, alias: "omp-left" });
+		service.registerAgent({ pane: 20, alias: "agy-right" });
+
+		// Send two actionable requests while pane 20 is working -> queued, not pushed yet.
+		await service.sendMessage({ from_pane: 10, to: "agy-right", body: "First task" });
+		await service.sendMessage({ from_pane: 10, to: "agy-right", body: "Second task" });
+		expect(asks.length).toBe(0);
+
+		// Transition to waiting_input -> STILL must NOT push!
+		await service.handleWindowEvent({
+			window_id: "default",
+			conn_id: "c1",
+			type: "agent_state",
+			payload: { pane: 20, old: "working", new: "waiting_input" },
+		});
+		expect(asks.length).toBe(0);
+
+		// Transition to idle -> merges both messages into ONE digest prompt!
+		await service.handleWindowEvent({
+			window_id: "default",
+			conn_id: "c1",
+			type: "agent_state",
+			payload: { pane: 20, old: "waiting_input", new: "idle" },
+		});
+		expect(asks.length).toBe(1);
+		expect(asks[0]!.pane).toBe(20);
+		expect(asks[0]!.text).toContain("2 message(s)");
+		expect(asks[0]!.text).toContain("First task");
+		expect(asks[0]!.text).toContain("Second task");
+
+		// Simulate target starting work -> clears in-flight lock and marks delivered.
+		await service.handleWindowEvent({
+			window_id: "default",
+			conn_id: "c1",
+			type: "agent_state",
+			payload: { pane: 20, old: "idle", new: "working" },
+		});
+		const inbox = service.getInbox({ pane: 20, unread_only: true });
+		expect(inbox.every((m) => m.status === "delivered")).toBe(true);
+
+		service.destroy();
+	});
+
+	test("enforces Loop Guard after max_auto_hops and resets on human message", async () => {
+		const dir = makeTempDir();
+		const db = new IntercomDb(join(dir, "intercom.sqlite"));
+		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
+		let askCount = 0;
+		let toastCount = 0;
+		const toastSeen = Promise.withResolvers<void>();
+
+		attachMockWindow(bridge, {
+			windowId: "default",
+			connId: "c1",
+			panes: [10, 20],
+			lastActiveAt: 1000,
+			handler: (req) => {
+				if (req.method === "agents.ask") askCount++;
+				if (req.method === "ui.toast") {
+					toastCount++;
+					toastSeen.resolve();
+				}
+				return { ok: true };
+			},
+		});
+
+		const service = new IntercomService(db, bridge, { inFlightTtlMs: 50 });
+		service.updateSettings({ max_auto_hops: 2 });
+		await service.handleWindowSync({
+			window_id: "default",
+			conn_id: "c1",
+			agents: [
+				{ pane: 10, cwd: "/tmp", state: "idle", program: "omp" },
+				{ pane: 20, cwd: "/tmp", state: "idle", command: "tern acp agy" },
+			],
+		});
+
+		const r1 = await service.sendMessage({ from_pane: 10, to: 20, body: "hop 1" });
+		expect(r1.loop_guarded).toBe(false);
+		expect(askCount).toBe(1);
+
+		const r2 = await service.sendMessage({ from_pane: 20, to: 10, thread_id: r1.thread_id, body: "hop 2" });
+		expect(r2.loop_guarded).toBe(false);
+		expect(askCount).toBe(2);
+
+		// Hop 3 exceeds max_auto_hops=2 -> suppressed / inbox_only, toast fired, no agents.ask!
+		const r3 = await service.sendMessage({ from_pane: 10, to: 20, thread_id: r1.thread_id, body: "hop 3" });
+		expect(r3.loop_guarded).toBe(true);
+		expect(r3.deliveries[0]!.mode).toBe("inbox_only");
+		expect(askCount).toBe(2);
+		await toastSeen.promise;
+		expect(toastCount).toBe(1);
+
+		// Human intervention resets loop guard.
+		const r4 = await service.sendMessage({ to: 20, thread_id: r1.thread_id, body: "human unblock", human: true });
+		expect(r4.loop_guarded).toBe(false);
+
+		service.destroy();
+	});
+
+	test("wait_reply resolves immediately without double-pushing via agents.ask", async () => {
+		const dir = makeTempDir();
+		const db = new IntercomDb(join(dir, "intercom.sqlite"));
+		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
+		let askCount = 0;
+
+		attachMockWindow(bridge, {
+			windowId: "default",
+			connId: "c1",
+			panes: [10, 20],
+			lastActiveAt: 1000,
+			handler: (req) => {
+				if (req.method === "agents.ask") askCount++;
+				return { ok: true };
+			},
+		});
+
+		const service = new IntercomService(db, bridge);
+		await service.handleWindowSync({
+			window_id: "default",
+			conn_id: "c1",
+			agents: [
+				{ pane: 10, cwd: "/tmp", state: "idle", program: "omp" },
+				{ pane: 20, cwd: "/tmp", state: "idle", command: "tern acp agy" },
+			],
+		});
+
+		const reqMsg = await service.sendMessage({ from_pane: 10, to: 20, body: "Ready?" });
+		expect(askCount).toBe(1);
+
+		const waitPromise = service.waitReply({
+			thread_id: reqMsg.thread_id,
+			pane: 10,
+			after_message_id: reqMsg.message_id,
+			timeout_ms: 5_000,
+		});
+
+		const replyMsg = await service.sendMessage({
+			from_pane: 20,
+			to: 10,
+			thread_id: reqMsg.thread_id,
+			in_reply_to: reqMsg.message_id,
+			kind: "reply",
+			body: "Yes, Track B ready!",
+		});
+
+		const received = await waitPromise;
+		expect(received).not.toBeNull();
+		expect(received!.message_id).toBe(replyMsg.message_id);
+		expect(received!.body).toBe("Yes, Track B ready!");
+		// Must NOT double-push into pane 10 since pane 10 was actively awaiting reply!
+		expect(askCount).toBe(1);
+
+		service.destroy();
+	});
+});
+
+describe("Shared Board serialization, card_match, and claim", () => {
+	test("cold sync restores progress from the saved board even when its pane is closed", async () => {
+		const db = new IntercomDb(join(makeTempDir(), "intercom.sqlite"));
+		const bridge = new WindowBridge({ heartbeatMs: 0 });
+		const service = new IntercomService(db, bridge);
+		const path = "/repo/TODO.md";
+		db.updateSettings({ default_board_path: path });
+		const sync = { window_id: "default", conn_id: "c1", boards: [] };
+		let available = false;
+		attachMockWindow(bridge, {
+			windowId: sync.window_id, connId: sync.conn_id, panes: [], lastActiveAt: 1,
+			handler: (req) => {
+				if (!available) throw new Error("Board unavailable");
+				return { path: req.params.board, phase: "ready", open: 0, done: 4,
+					lanes: [{ id: "l1", title: "Done", complete: true, cards: [], more: 4 }] };
+			},
+		});
+		try {
+			expect((await service.handleWindowSync(sync)).board).toBeNull();
+			available = true;
+			const hub = await service.handleWindowSync(sync);
+			expect(hub.board).toEqual({ path, open_count: 0, done_count: 4, lanes: [{ title: "Done", complete: true, count: 4 }] });
+		} finally {
+			service.destroy();
+		}
+	});
+	test("claims a card by card_match, tags owner-<alias>, moves to Doing, and serializes writes", async () => {
+		const dir = makeTempDir();
+		const db = new IntercomDb(join(dir, "intercom.sqlite"));
+		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
+
+		const boardState: BoardSnapshot = {
+			path: "/repo/TODO.md",
+			phase: "ready",
+			open: 1,
+			done: 0,
+			lanes: [
+				{
+					id: "lane-todo",
+					title: "Todo",
+					complete: false,
+					cards: [{ id: "card-1", text: "Build SSE bridge", done: false, tags: ["track-b"] }],
+				},
+				{ id: "lane-doing", title: "Doing", complete: false, cards: [] },
+			],
+		};
+
+		attachMockWindow(bridge, {
+			windowId: "default",
+			connId: "c1",
+			panes: [10],
+			lastActiveAt: 1000,
+			handler: (req) => {
+				if (req.method === "board.read") return structuredClone(boardState);
+				if (req.method === "board.edit") {
+					const card = boardState.lanes.flatMap((l) => l.cards).find((c) => c.id === req.params.card_id)!;
+					if (Array.isArray(req.params.tags)) card.tags = req.params.tags as string[];
+					return { edited: true, snapshot: structuredClone(boardState) };
+				}
+				if (req.method === "board.move") {
+					let movedCard;
+					for (const lane of boardState.lanes) {
+						const idx = lane.cards.findIndex((c) => c.id === req.params.card_id);
+						if (idx !== -1) movedCard = lane.cards.splice(idx, 1)[0];
+					}
+					const dest = boardState.lanes.find((l) => l.title === req.params.lane || l.id === req.params.lane)!;
+					if (movedCard) dest.cards.push(movedCard);
+					return { moved: true, snapshot: structuredClone(boardState) };
+				}
+				return { ok: true };
+			},
+		});
+
+		const service = new IntercomService(db, bridge);
+		service.updateSettings({ default_board_path: "/repo/TODO.md" });
+		service.registerAgent({ pane: 10, alias: "agy-right" });
+
+		const claimed = await service.claimBoardCard({
+			caller_pane: 10,
+			card_match: "sse bridge",
+		});
+		expect(claimed.ok).toBe(true);
+		expect(claimed.owner).toBe("agy-right");
+		expect(claimed.lane).toBe("Doing");
+		const doingCards = claimed.snapshot.lanes.find((l) => l.title === "Doing")!.cards;
+		expect(doingCards.length).toBe(1);
+		expect(doingCards[0]!.tags).toEqual(["track-b", "owner-agy-right"]);
+
+		service.destroy();
+	});
+});
+
+describe("HTTP + SSE + Streamable MCP + Stdio Shim end-to-end", () => {
+	test("host observes authenticated snapshots and replies without taking window RPCs", async () => {
+		const server = startCompanionServer({ dataDir: makeTempDir(), heartbeatMs: 50, orphanTimeoutMs: 0 });
+		runningServers.push(server);
+		const url = `http://${server.info.host}:${server.info.port}/api/hub/stream`;
+		expect((await fetch(url)).status).toBe(401);
+		const response = await fetch(url, {
+			headers: { "X-Intercom-Token": server.info.token },
+			signal: AbortSignal.timeout(2500),
+		});
+		const reader = response.body!.getReader();
+		const decoder = new TextDecoder();
+		let buffer = "";
+		async function frame() {
+			while (!buffer.includes("\n\n")) {
+				const { value, done } = await reader.read();
+				if (done) throw new Error("Host stream ended before the expected event");
+				buffer += decoder.decode(value, { stream: true });
+			}
+			const end = buffer.indexOf("\n\n");
+			const event = buffer.slice(0, end);
+			buffer = buffer.slice(end + 2);
+			return event;
+		}
+		async function nextHub(): Promise<HubSnapshot> {
+			let event = await frame();
+			while (event === ": ping") event = await frame();
+			expect(event.startsWith("event: hub\ndata: ")).toBe(true);
+			return JSON.parse(event.slice(event.indexOf("data: ") + 6));
+		}
+		try {
+			expect(await frame()).toBe(": connected");
+			expect((await nextHub()).messages).toEqual([]);
+			expect(server.bridge.selectConnection()).toBeNull();
+			expect(await frame()).toBe(": ping");
+			const { service } = server;
+			service.registerAgent({ pane: 12, alias: "reviewer" });
+			const root = await service.sendMessage({ to: 12, human: true, body: "Review", delivery: "inbox_only" });
+			const body = "已核对".repeat(200);
+			await service.sendMessage({ from_pane: 12, to: 14, thread_id: root.thread_id, in_reply_to: root.message_id, body, delivery: "inbox_only" });
+			const { messages } = await nextHub();
+			expect(messages[0]).toMatchObject({ from_pane: 12, from_label: "reviewer", in_reply_to: root.message_id, body });
+			expect(messages[1]).toMatchObject({ from_pane: null, in_reply_to: null, id: root.message_id });
+		} finally {
+			await reader.cancel();
+		}
+	});
+	test("serves SSE frames, handles MCP JSON-RPC, and runs bin/tern-intercom.ts mcp with inherited TERN_PANE", async () => {
+		const dir = makeTempDir();
+		const running = startCompanionServer({
+			dataDir: dir,
+			port: 0,
+			heartbeatMs: 0,
+			orphanTimeoutMs: 0,
+		});
+		runningServers.push(running);
+
+		// 1. Verify /healthz (unauthenticated) and auth gate on /api/status.
+		const healthRes = await fetch(`http://${running.info.host}:${running.info.port}/healthz`);
+		expect(healthRes.status).toBe(200);
+		const unauthRes = await fetch(`http://${running.info.host}:${running.info.port}/api/status`);
+		expect(unauthRes.status).toBe(401);
+
+		// 2. Open real SSE stream as a Tern window and sync two agents.
+		const sseAbort = new AbortController();
+		const sseRes = await fetch(
+			`http://${running.info.host}:${running.info.port}/bridge/stream?window_id=default&conn_id=win-test-1`,
+			{
+				headers: { "x-intercom-token": running.info.token, accept: "text/event-stream" },
+				signal: sseAbort.signal,
+			},
+		);
+		expect(sseRes.status).toBe(200);
+
+		const syncRes = await fetch(`http://${running.info.host}:${running.info.port}/bridge/sync`, {
+			method: "POST",
+			headers: {
+				"x-intercom-token": running.info.token,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({
+				window_id: "default",
+				conn_id: "win-test-1",
+				agents: [{ pane: 777, cwd: dir, state: "idle", program: "omp" }],
+			}),
+		});
+		expect(syncRes.status).toBe(200);
+
+		// 3. Test direct handleMcpJsonRpc for tools/list (all 18 tools).
+		const listResp = await handleMcpJsonRpc(
+			running.service,
+			{ jsonrpc: "2.0", id: 1, method: "tools/list" },
+			{ pane: 777 },
+		);
+		const listResult = listResp?.result;
+		const tools =
+			listResult && typeof listResult === "object" && "tools" in listResult && Array.isArray(listResult.tools)
+				? listResult.tools
+				: [];
+		expect(tools.length).toBe(MCP_TOOLS.length);
+		expect(tools.length).toBe(18);
+
+		// 4. Spawn real stdio MCP shim inheriting TERN_PANE=777 and call intercom_whoami + intercom_register.
+		const binEntry = resolve(import.meta.dir, "../../bin/tern-intercom.ts");
+		const proc = Bun.spawn([process.execPath, binEntry, "mcp"], {
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: {
+				...process.env,
+				TERN_INTERCOM_DATA: dir,
+				TERN_PANE: "777",
+			},
+		});
+
+		const reqs = [
+			{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } },
+			{ jsonrpc: "2.0", method: "notifications/initialized" },
+			{ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "intercom_register", arguments: { alias: "omp-e2e", role: "tester" } } },
+			{ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "intercom_whoami", arguments: {} } },
+		];
+		for (const r of reqs) {
+			proc.stdin.write(`${JSON.stringify(r)}\n`);
+		}
+		proc.stdin.end();
+
+		const stdout = await new Response(proc.stdout).text();
+		await proc.exited;
+		sseAbort.abort();
+
+		const lines = stdout
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l) as { id: number; result?: { content?: Array<{ text: string }> } });
+		expect(lines.length).toBe(3); // notification produces no response
+		const whoamiText = lines.find((l) => l.id === 3)!.result!.content![0]!.text;
+		const whoami = JSON.parse(whoamiText) as { pane: number; agent: { alias: string; role: string } };
+		expect(whoami.pane).toBe(777);
+		expect(whoami.agent.alias).toBe("omp-e2e");
+		expect(whoami.agent.role).toBe("tester");
+	});
+});

@@ -1,0 +1,598 @@
+import type { AgentAction, IntercomService, SpawnAgentInput } from "./service.ts";
+import type { DeliveryPreference, MessageKind } from "./types.ts";
+
+export interface McpToolDef {
+	name: string;
+	description: string;
+	inputSchema: Record<string, unknown>;
+}
+
+export interface JsonRpcRequest {
+	jsonrpc?: string;
+	id?: string | number | null;
+	method: string;
+	params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+	jsonrpc: "2.0";
+	id: string | number | null;
+	result?: unknown;
+	error?: { code: number; message: string; data?: unknown };
+}
+
+export interface McpCallerContext {
+	pane?: number | null;
+}
+
+export const MCP_TOOLS: McpToolDef[] = [
+	{
+		name: "intercom_whoami",
+		description: "Return your detected Tern pane id, registered alias/role, state, cwd, and unread/queued counts.",
+		inputSchema: { type: "object", properties: {} },
+	},
+	{
+		name: "intercom_register",
+		description: "Register or update your alias, role, tags, or explicit pane id in Tern Intercom.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				pane: { type: "number", description: "Explicit Tern pane id (optional when TERN_PANE is inherited)." },
+				parent: { type: ["integer", "string", "null"], description: "Parent pane ID or exact alias; null makes a root." },
+				alias: { type: "string", description: "Short unique handle (e.g. 'omp-left', 'agy-right', 'reviewer')." },
+				role: { type: "string", description: "Role label (e.g. 'backend', 'luau-plugin', 'qa')." },
+				tags: { type: "array", items: { type: "string" } },
+				muted: { type: "boolean", description: "Pause auto-push prompts into your pane." },
+			},
+		},
+	},
+	{
+		name: "intercom_list_agents",
+		description: "List all live Tern managed agents (omp + ACP agents like agy/claude/codex/copilot) with state, alias, cwd, parent_pane and parked status.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				refresh: { type: "boolean", description: "Request a fresh live list from Tern window before returning." },
+				include_exited: { type: "boolean", description: "Include exited agents." },
+			},
+		},
+	},
+	{
+		name: "intercom_read_agent",
+		description: "Read a peer agent's recent output (structured transcript for omp; last_message + surface screen text fallback for ACP agents).",
+		inputSchema: {
+			type: "object",
+			required: ["target"],
+			properties: {
+				target: { type: ["number", "string"], description: "Target pane id or alias." },
+				last: { type: "number", description: "Number of omp transcript messages (default 20)." },
+				lines: { type: "number", description: "Fallback screen lines for ACP agents (default 80)." },
+				max_chars: { type: "number", description: "Character cap for screen fallback (default 16000)." },
+			},
+		},
+	},
+	{
+		name: "intercom_spawn_agent",
+		description: "Launch a new Tern managed agent pane (omp, agy, claude, codex, copilot, pi-acp, or custom command) with an initial prompt. Children inherit the calling agent as parent and start parked by default. A park_error means the pane already exists; do not respawn.",
+		inputSchema: {
+			type: "object",
+			required: ["cwd", "prompt"],
+			properties: {
+				agent: {
+					type: "string",
+					description: "Agent preset: 'omp', 'agy', 'claude', 'codex', 'copilot', 'pi-acp', or omitted for Tern default.",
+				},
+				command: { type: "string", description: "Explicit shell command overriding agent preset." },
+				cwd: { type: "string", description: "Working directory for the new agent pane." },
+				prompt: { type: "string", description: "Initial task prompt submitted once ready." },
+				alias: { type: "string", description: "Alias to pre-register on the spawned pane." },
+				role: { type: "string", description: "Role to pre-register on the spawned pane." },
+				parent: { type: ["integer", "string", "null"], description: "Parent pane ID or exact alias; null makes a root." },
+				parked: { type: "boolean", description: "Default true for children, false for roots. Set false to keep the pane visible." },
+				how: { type: "string", enum: ["split", "tab", "replace_if_alone"], description: "Placement when not parked." },
+			},
+		},
+	},
+	{
+		name: "intercom_control_agent",
+		description: "Control a peer agent pane: focus, park, unpark, interrupt (Ctrl-C), stop (close), mute, or unmute auto-push.",
+		inputSchema: {
+			type: "object",
+			required: ["target", "action"],
+			properties: {
+				target: { type: ["number", "string"], description: "Target pane id or alias." },
+				action: { type: "string", enum: ["focus", "park", "unpark", "interrupt", "stop", "mute", "unmute"] },
+			},
+		},
+	},
+	{
+		name: "intercom_send",
+		description: "Send a message to another Tern agent (by pane id, alias, or '@all'). Actionable kinds ('request'/'handoff') auto-push when target is idle; 'fyi' goes to inbox silently.",
+		inputSchema: {
+			type: "object",
+			required: ["body"],
+			properties: {
+				to: { type: ["number", "string"], description: "Use to (pane, alias or @all) or targets, never both." },
+				targets: { type: "array", items: { type: ["integer", "string"] }, description: "Exact aliases or numeric pane IDs for one shared message." },
+				meta: { type: "object", properties: { attachments: { type: "array", maxItems: 8, items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, description: "Forward images by managed attachment id from inbox." } } },
+				body: { type: "string", description: "Message text." },
+				kind: {
+					type: "string",
+					enum: ["request", "reply", "fyi", "handoff", "board_event"],
+					description: "Semantic type (default 'reply' if in_reply_to set, else 'request').",
+				},
+				delivery: {
+					type: "string",
+					enum: ["auto", "push_when_idle", "push_now", "inbox_only"],
+					description: "Delivery strategy (default 'auto').",
+				},
+				thread_id: { type: "string", description: "Existing thread id to continue." },
+				in_reply_to: { type: "string", description: "Message id being answered." },
+			},
+		},
+	},
+	{
+		name: "intercom_inbox",
+		description: "Read messages addressed to you (or another pane/thread).",
+		inputSchema: {
+			type: "object",
+			properties: {
+				pane: { type: "number", description: "Filter by target pane (defaults to caller pane)." },
+				thread_id: { type: "string", description: "Filter by thread id." },
+				unread_only: { type: "boolean", description: "Only unacknowledged messages (default true)." },
+				limit: { type: "number", description: "Max rows (default 30)." },
+			},
+		},
+	},
+	{
+		name: "intercom_ack",
+		description: "Acknowledge one or more received message ids.",
+		inputSchema: {
+			type: "object",
+			required: ["message_ids"],
+			properties: {
+				message_ids: { type: "array", items: { type: "string" } },
+			},
+		},
+	},
+	{
+		name: "intercom_wait_reply",
+		description: "Wait synchronously for the next reply on a thread without polling (resolves immediately on reply without double-pushing).",
+		inputSchema: {
+			type: "object",
+			required: ["thread_id"],
+			properties: {
+				thread_id: { type: "string" },
+				after_message_id: { type: "string", description: "Ignore this message id and earlier." },
+				timeout_ms: { type: "number", description: "Timeout in ms (default 60000, max 300000)." },
+			},
+		},
+	},
+	{
+		name: "intercom_board_open",
+		description: "Open or reveal a native Tern Markdown Kanban Board block (cx.board) and optionally set it as the shared default board.",
+		inputSchema: {
+			type: "object",
+			required: ["path"],
+			properties: {
+				path: { type: "string", description: "Path to the Markdown task board file (e.g. TODO.md)." },
+				how: { type: "string", enum: ["default", "beside", "below", "tab", "pip", "preview"] },
+				set_default: { type: "boolean", description: "Set as shared default board (default true)." },
+			},
+		},
+	},
+	{
+		name: "intercom_board_read",
+		description: "Read lanes and cards from the shared native Tern Kanban Board.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				board: { type: ["string", "number"], description: "Board path or pane id (defaults to shared board)." },
+				rows: { type: "number" },
+				from: { type: "number" },
+			},
+		},
+	},
+	{
+		name: "intercom_board_add_card",
+		description: "Add a card to a lane on the shared native Tern Kanban Board.",
+		inputSchema: {
+			type: "object",
+			required: ["lane", "text"],
+			properties: {
+				board: { type: ["string", "number"] },
+				lane: { type: "string", description: "Exact lane title or id (e.g. 'Todo', 'Doing', 'Done')." },
+				text: { type: "string" },
+				tags: { type: "array", items: { type: "string" }, description: "Tags without leading #." },
+				due: { type: "string", description: "YYYY-MM-DD due date." },
+				subtasks: { type: "array", items: { type: "string" } },
+				notify: { type: "boolean", description: "Emit a board_event fyi to peers." },
+			},
+		},
+	},
+	{
+		name: "intercom_board_update_card",
+		description: "Move, check/uncheck, edit, or remove a card on the shared Tern Kanban Board (supports card_id OR card_match title substring).",
+		inputSchema: {
+			type: "object",
+			required: ["op"],
+			properties: {
+				board: { type: ["string", "number"] },
+				op: { type: "string", enum: ["move", "check", "edit", "remove"] },
+				card_id: { type: "string" },
+				card_match: { type: "string", description: "Case-insensitive title substring (resilient against stale IDs)." },
+				lane: { type: "string", description: "Destination lane for op=move." },
+				position: { type: "number", description: "1-based position for op=move." },
+				done: { type: "boolean", description: "Completion flag for op=check." },
+				text: { type: "string", description: "New title for op=edit." },
+				tags: { type: "array", items: { type: "string" } },
+				due: { type: ["string", "boolean"], description: "YYYY-MM-DD or false to clear." },
+				notify: { type: "boolean" },
+			},
+		},
+	},
+	{
+		name: "intercom_board_claim",
+		description: "Claim a shared Tern Kanban card, tag it with owner-<alias>, move it to the active or chosen lane, and optionally notify peers.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				board: { type: ["string", "number"] },
+				card_id: { type: "string" },
+				card_match: { type: "string" },
+				owner: { type: "string", description: "Owner tag suffix (defaults to caller alias)." },
+				lane: { type: "string", description: "Target lane (default 'Doing')." },
+				notify_to: { type: "string", description: "Optional target alias/pane/'@all' to send a handoff notification." },
+			},
+		},
+	},
+	{
+		name: "intercom_board_lane",
+		description: "Add, rename, or remove a lane on the shared Tern Kanban Board.",
+		inputSchema: {
+			type: "object",
+			required: ["op"],
+			properties: {
+				board: { type: ["string", "number"] },
+				op: { type: "string", enum: ["add", "rename", "remove"] },
+				title: { type: "string", description: "Lane title for add/rename." },
+				lane: { type: "string", description: "Existing lane title or id for rename/remove." },
+				position: { type: "number", description: "1-based position for add." },
+			},
+		},
+	},
+	{
+		name: "intercom_whiteboard",
+		description: "Open, read, or edit a shared native Tern drawing Canvas block (cx.whiteboard) for collaborative architecture diagrams.",
+		inputSchema: {
+			type: "object",
+			required: ["op"],
+			properties: {
+				op: { type: "string", enum: ["open", "read", "edit"] },
+				pane: { type: ["number", "string"], description: "Optional whiteboard pane id (nil = focused or sole open whiteboard)." },
+				how: { type: "string", enum: ["default", "beside", "below", "tab", "pip", "preview"] },
+				focus: { type: "boolean" },
+				query: { type: "object", description: "For op=read: { ids?, area?, max_shapes? }." },
+				edits: { type: "array", items: { type: "object" }, description: "For op=edit: list of Tern WhiteboardEdit operations." },
+			},
+		},
+	},
+	{
+		name: "intercom_dashboard_open",
+		description: "Open or focus Intercom Chat. Defaults to a floating glimpse. Use beside for the sidebar, pip for a corner float or tab for Control Room with Agents and Chat.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				how: { type: "string", enum: ["default", "beside", "below", "tab", "glimpse", "over", "pip"] },
+				focus: { type: "boolean" },
+			},
+		},
+	},
+];
+
+function toolResult(data: unknown, isError = false): { content: Array<{ type: "text"; text: string }>; isError?: boolean } {
+	return {
+		content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
+		...(isError ? { isError: true } : {}),
+	};
+}
+
+export async function dispatchMcpTool(
+	service: IntercomService,
+	name: string,
+	args: Record<string, unknown>,
+	ctx: McpCallerContext,
+): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
+	const callerPane = ctx.pane ?? null;
+	try {
+		switch (name) {
+			case "intercom_whoami":
+				return toolResult(service.whoami(callerPane));
+
+			case "intercom_register": {
+				const pane = typeof args.pane === "number" ? args.pane : callerPane;
+				if (!pane || !Number.isFinite(pane)) {
+					return toolResult(
+						"No pane id detected from TERN_PANE; pass explicit `pane` (check intercom_list_agents).",
+						true,
+					);
+				}
+				const rec = service.registerAgent({
+					pane,
+					parent: args.parent as SpawnAgentInput["parent"],
+					alias: typeof args.alias === "string" ? args.alias : undefined,
+					role: typeof args.role === "string" ? args.role : undefined,
+					tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+					muted: typeof args.muted === "boolean" ? args.muted : undefined,
+				});
+				return toolResult(rec);
+			}
+
+			case "intercom_list_agents": {
+				const agents = await service.listAgents({
+					refresh: args.refresh !== false,
+					aliveOnly: args.include_exited !== true,
+				});
+				return toolResult({
+					caller_pane: callerPane,
+					count: agents.length,
+					agents,
+				});
+			}
+
+			case "intercom_read_agent": {
+				const target = args.target as number | string;
+				const res = await service.readAgent({
+					target,
+					last: typeof args.last === "number" ? args.last : undefined,
+					lines: typeof args.lines === "number" ? args.lines : undefined,
+					max_chars: typeof args.max_chars === "number" ? args.max_chars : undefined,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_spawn_agent": {
+				const res = await service.spawnAgent({
+					agent: typeof args.agent === "string" ? args.agent : undefined,
+					command: typeof args.command === "string" ? args.command : undefined,
+					cwd: String(args.cwd ?? ""),
+					prompt: String(args.prompt ?? ""),
+					alias: typeof args.alias === "string" ? args.alias : undefined,
+					role: typeof args.role === "string" ? args.role : undefined,
+					caller_pane: callerPane,
+					parent: args.parent as SpawnAgentInput["parent"],
+					parked: args.parked as boolean | undefined,
+					how: args.how as SpawnAgentInput["how"],
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_control_agent": {
+				const res = await service.controlAgent({
+					target: args.target as number | string,
+					action: args.action as AgentAction,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_send": {
+				const res = await service.sendMessage({
+					from_pane: callerPane,
+					to: args.to as number | string,
+					targets: args.targets as (number | string)[] | undefined,
+					meta: args.meta as Record<string, unknown> | undefined,
+					body: String(args.body ?? ""),
+					kind: args.kind as MessageKind | undefined,
+					delivery: args.delivery as DeliveryPreference | undefined,
+					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
+					in_reply_to: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_inbox": {
+				const targetPane = typeof args.pane === "number" ? args.pane : callerPane ?? undefined;
+				const items = service.getInbox({
+					pane: targetPane,
+					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
+					unread_only: args.unread_only !== false,
+					limit: typeof args.limit === "number" ? args.limit : 30,
+				});
+				return toolResult({ pane: targetPane ?? null, count: items.length, messages: items });
+			}
+
+			case "intercom_ack": {
+				const ids = Array.isArray(args.message_ids) ? args.message_ids.map(String) : [];
+				const res = service.ackMessages(ids, callerPane ?? undefined);
+				return toolResult(res);
+			}
+
+			case "intercom_wait_reply": {
+				const threadId = String(args.thread_id ?? "").trim();
+				if (!threadId) return toolResult("thread_id is required", true);
+				const item = await service.waitReply({
+					thread_id: threadId,
+					pane: callerPane ?? undefined,
+					after_message_id: typeof args.after_message_id === "string" ? args.after_message_id : undefined,
+					timeout_ms: typeof args.timeout_ms === "number" ? args.timeout_ms : 60_000,
+				});
+				return toolResult(item ? { received: true, message: item } : { received: false, timed_out: true });
+			}
+
+			case "intercom_board_open": {
+				const res = await service.openBoard({
+					path: String(args.path ?? ""),
+					how: args.how as "default" | "beside" | "below" | "tab" | "pip" | "preview" | undefined,
+					set_default: args.set_default !== false,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_board_read": {
+				const snap = await service.readBoard({
+					board: args.board as string | number | undefined,
+					caller_pane: callerPane,
+					rows: typeof args.rows === "number" ? args.rows : undefined,
+					from: typeof args.from === "number" ? args.from : undefined,
+				});
+				return toolResult(snap);
+			}
+
+			case "intercom_board_add_card": {
+				const res = await service.addBoardCard({
+					board: args.board as string | number | undefined,
+					caller_pane: callerPane,
+					lane: String(args.lane ?? ""),
+					text: String(args.text ?? ""),
+					tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+					due: typeof args.due === "string" ? args.due : undefined,
+					subtasks: Array.isArray(args.subtasks) ? (args.subtasks as string[]) : undefined,
+					notify: args.notify === true,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_board_update_card": {
+				const res = await service.updateBoardCard({
+					board: args.board as string | number | undefined,
+					caller_pane: callerPane,
+					op: args.op as "move" | "check" | "edit" | "remove",
+					card_id: typeof args.card_id === "string" ? args.card_id : undefined,
+					card_match: typeof args.card_match === "string" ? args.card_match : undefined,
+					lane: typeof args.lane === "string" ? args.lane : undefined,
+					position: typeof args.position === "number" ? args.position : undefined,
+					done: typeof args.done === "boolean" ? args.done : undefined,
+					text: typeof args.text === "string" ? args.text : undefined,
+					tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+					due: typeof args.due === "string" || args.due === false ? args.due : undefined,
+					notify: args.notify === true,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_board_claim": {
+				const res = await service.claimBoardCard({
+					board: args.board as string | number | undefined,
+					caller_pane: callerPane,
+					card_id: typeof args.card_id === "string" ? args.card_id : undefined,
+					card_match: typeof args.card_match === "string" ? args.card_match : undefined,
+					owner: typeof args.owner === "string" ? args.owner : undefined,
+					lane: typeof args.lane === "string" ? args.lane : undefined,
+					notify_to: typeof args.notify_to === "string" ? args.notify_to : undefined,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_board_lane": {
+				const res = await service.manageBoardLane({
+					board: args.board as string | number | undefined,
+					caller_pane: callerPane,
+					op: args.op as "add" | "rename" | "remove",
+					title: typeof args.title === "string" ? args.title : undefined,
+					lane: typeof args.lane === "string" ? args.lane : undefined,
+					position: typeof args.position === "number" ? args.position : undefined,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_whiteboard": {
+				const res = await service.whiteboard({
+					op: args.op as "open" | "read" | "edit",
+					pane: args.pane as number | string | undefined,
+					how: typeof args.how === "string" ? args.how : undefined,
+					focus: typeof args.focus === "boolean" ? args.focus : undefined,
+					query: (args.query as Record<string, unknown> | undefined) ?? undefined,
+					edits: Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : undefined,
+				});
+				return toolResult(res);
+			}
+
+			case "intercom_dashboard_open": {
+				const res = await service.openDashboard({
+					how: typeof args.how === "string" ? args.how : undefined,
+					focus: typeof args.focus === "boolean" ? args.focus : undefined,
+				});
+				return toolResult(res);
+			}
+
+			default:
+				return toolResult(`Unknown MCP tool "${name}"`, true);
+		}
+	} catch (err) {
+		return toolResult(err instanceof Error ? err.message : String(err), true);
+	}
+}
+
+export async function handleMcpJsonRpc(
+	service: IntercomService,
+	req: JsonRpcRequest,
+	ctx: McpCallerContext,
+): Promise<JsonRpcResponse | null> {
+	// Notifications have no id -> return null (HTTP 202 / no stdio write).
+	const isNotification = req.id === undefined;
+
+	switch (req.method) {
+		case "initialize": {
+			const clientVersion =
+				typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "2025-03-26";
+			return {
+				jsonrpc: "2.0",
+				id: req.id ?? null,
+				result: {
+					protocolVersion: clientVersion,
+					capabilities: {
+						tools: { listChanged: false },
+					},
+					serverInfo: {
+						name: "tern-intercom",
+						version: "0.2.0",
+					},
+					instructions:
+						"Tern Intercom connects omp and ACP managed agents in Tern. Use intercom_whoami or intercom_list_agents to discover peers, intercom_send for messages, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
+				},
+			};
+		}
+
+		case "notifications/initialized":
+		case "notifications/cancelled":
+			return null;
+
+		case "ping":
+			return isNotification ? null : { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+
+		case "tools/list":
+			return isNotification
+				? null
+				: {
+						jsonrpc: "2.0",
+						id: req.id ?? null,
+						result: { tools: MCP_TOOLS },
+					};
+
+		case "tools/call": {
+			if (isNotification) return null;
+			const toolName = typeof req.params?.name === "string" ? req.params.name : "";
+			const toolArgs =
+				req.params?.arguments && typeof req.params.arguments === "object"
+					? (req.params.arguments as Record<string, unknown>)
+					: {};
+			const result = await dispatchMcpTool(service, toolName, toolArgs, ctx);
+			return {
+				jsonrpc: "2.0",
+				id: req.id ?? null,
+				result,
+			};
+		}
+
+		default:
+			if (isNotification) return null;
+			return {
+				jsonrpc: "2.0",
+				id: req.id ?? null,
+				error: {
+					code: -32601,
+					message: `Method not found: ${req.method}`,
+				},
+			};
+	}
+}
