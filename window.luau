@@ -38,6 +38,7 @@ local backoff_ms = 500
 local reconnect_timer: TimerHandle? = nil
 local reconcile_timer: TimerHandle? = nil
 local last_hub: { [string]: any }? = nil
+local pane_aliases: { [number]: string } = {}
 local widget_tree: { agents_view.AgentTreeEntry }? = nil
 local cached_server: util.ServerInfo? = nil
 
@@ -969,6 +970,14 @@ local function handle_sse_event(ev: sse.SseEvent, cx: WindowCx?)
 			return
 		end
 		last_hub = snap
+		-- Chrome formatters run once per tab on a 4 ms budget. Index this room
+		-- once per accepted frame, replacing renamed, cleared and departed aliases.
+		table.clear(pane_aliases)
+		for _, agent in ipairs(snap.agents) do
+			if type(agent.alias) == "string" and agent.alias ~= "" then
+				pane_aliases[agent.pane] = string.gsub(agent.alias, "%c+", " ")
+			end
+		end
 		widget_tree = nil
 		tern.chrome.refresh()
 		return
@@ -2048,6 +2057,28 @@ tern.bind(MOD .. "+i", CMD_PREFIX .. "toggle_chat_sidebar")
 tern.bind(MOD .. "+s", CMD_PREFIX .. "quick_send")
 tern.bind(MOD .. "+j", CMD_PREFIX .. "jump_waiting")
 tern.bind(MOD .. "+n", CMD_PREFIX .. "spawn_agent")
+
+-- The focused pane owns the display label, never the shared session name.
+-- Returning nil restores Tern's title, including any name the user has set.
+local function agent_title(pane: number?, name: string?): string?
+	if not connected or pane == nil or current_hub() == nil then return nil end
+	local alias = pane_aliases[pane]
+	if alias == nil then return nil end
+	if type(name) == "string" and name ~= "" and name ~= alias then
+		return alias .. " · " .. name
+	end
+	return alias
+end
+
+tern.chrome.tab_title(function(tab: TabInfo): string?
+	if tab.session ~= current_session_id then return nil end
+	return agent_title(tab.pane, tab.name)
+end)
+
+tern.chrome.window_title(function(win: WindowInfo): string?
+	if win.space ~= current_session_name then return nil end
+	return agent_title(win.pane, win.space)
+end)
 
 -- Ambient Bottom Bar & Independent Widget Bar Components ----------------------
 
