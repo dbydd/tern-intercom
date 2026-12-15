@@ -9,7 +9,7 @@ import {
 	removeServerJsonIfOwned,
 	writeServerJsonAtomic,
 } from "./paths.ts";
-import { IntercomService, type SpawnAgentInput, type AgentAction } from "./service.ts";
+import { IntercomService, type SpawnAgentInput, type AgentAction, type SendMessageInput } from "./service.ts";
 import { importImage } from "./attachments.ts";
 import { isSessionId, type RpcReply, type ServerInfo, type WindowEventPayload, type WindowSyncPayload } from "./types.ts";
 
@@ -251,6 +251,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						from_label: typeof body.from_label === "string" ? body.from_label : undefined,
 						to: body.to as number | string,
 						targets: body.targets as (number | string)[] | undefined,
+						task: body.task as SendMessageInput["task"],
 						meta: body.meta as Record<string, unknown> | undefined,
 						body: String(body.body ?? ""),
 						kind: body.kind as never,

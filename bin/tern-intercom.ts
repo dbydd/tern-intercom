@@ -72,6 +72,7 @@ Commands:
   status                                           Show companion status & connected windows
   agents [--refresh]                               List live Tern agents (omp + ACP)
   register [--alias A] [--role R] [--pane N] [--parent <alias|id|none>]
+  send '<body>' [--result inline|handle]              Post body-only with inline @mentions/@task(...)
   send <target|@all> <message...> [--kind K] [--delivery D] [--thread T] [--human]
   inbox [--pane N] [--all]                         Show inbox messages
   ack <msg_id...>                                  Acknowledge messages
@@ -156,12 +157,21 @@ async function main(): Promise<void> {
 			break;
 		}
 		case "send": {
-			const target = positionals[1];
-			const body = positionals.slice(2).join(" ");
-			if (!target || !body) throw new Error("Usage: send <target|@all> <message...>");
+			if (flags.result !== undefined && flags.result !== "inline" && flags.result !== "handle") {
+				throw new Error("--result must be inline or handle");
+			}
+			// A single quoted body uses body-only mode (inline mentions parsed by the service);
+			// two or more positionals keep the legacy explicit target form verbatim.
+			const bodyOnly = positionals.length === 2;
+			const target = bodyOnly ? undefined : positionals[1];
+			const body = bodyOnly ? positionals[1] : positionals.slice(2).join(" ");
+			if (!body || (!bodyOnly && !target)) {
+				throw new Error("Usage: send '<body with @mentions/@task(prompt)>' [--result inline|handle] or send <target|@all> <message...>");
+			}
 			const res = await apiCall("POST", "/api/messages/send", {
 				to: target,
 				body,
+				task: bodyOnly && typeof flags.result === "string" ? { result: flags.result } : undefined,
 				kind: typeof flags.kind === "string" ? flags.kind : undefined,
 				delivery: typeof flags.delivery === "string" ? flags.delivery : undefined,
 				thread_id: typeof flags.thread === "string" ? flags.thread : undefined,

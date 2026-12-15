@@ -1,4 +1,4 @@
-import type { AgentAction, IntercomService, SpawnAgentInput } from "./service.ts";
+import type { AgentAction, IntercomService, SendMessageInput, SpawnAgentInput } from "./service.ts";
 import type { DeliveryPreference, MessageKind } from "./types.ts";
 
 export interface McpToolDef {
@@ -107,15 +107,24 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_send",
-		description: "Send a message to another Tern agent (by pane id, alias, or '@all'). Messages are visible to all agents in this session via intercom_history. Actionable kinds ('request'/'handoff') auto-push when target is idle; 'fyi' goes to inbox silently.",
+		description: "Post one message to this Tern session. Primary form is body only: omit to/targets to post to the shared board with Chat inline mentions — @alias, @paneNumber (e.g. @42) and @all. No mentions makes it a silent board note; \\@ escapes a literal @ and emails stay literal. In a body-only post, @task(prompt) starts a new parked child pane in the sender's cwd for each task in order, and after each finishes its done result is pasted before later mentions are delivered, e.g. 首先是@task(查原因)，然后是@task(修复)，@reviewer 注意一下。 Optional task sets cwd/agent for those spawns and how results come back. Explicit to or targets keep literal mode: no inline parsing. Messages are visible to all agents in this session via intercom_history.",
 		inputSchema: {
 			type: "object",
 			required: ["body"],
 			properties: {
-				to: { type: ["number", "string"], description: "Use to (pane, alias or @all) or targets, never both." },
-				targets: { type: "array", items: { type: ["integer", "string"] }, description: "Exact aliases or numeric pane IDs for one shared message." },
+				to: { type: ["number", "string"], description: "Explicit literal target (pane id, alias or @all); never parsed for inline mentions. Use to or targets, never both." },
+				targets: { type: "array", items: { type: ["integer", "string"] }, description: "Explicit literal aliases or numeric pane IDs for one shared message. Never parsed for inline mentions." },
 				meta: { type: "object", properties: { attachments: { type: "array", maxItems: 8, items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, description: "Forward images by managed attachment id from inbox." } } },
-				body: { type: "string", description: "Message text." },
+				body: { type: "string", description: "Message text. Body-only posts may contain inline @alias/@paneNumber/@all mentions and @task(prompt) spawns." },
+				task: {
+					type: "object",
+					description: "Options for @task(...) spawns in a body-only post.",
+					properties: {
+						cwd: { type: "string", description: "Working directory for spawned panes (default: sender cwd)." },
+						agent: { type: "string", enum: ["omp", "agy", "claude", "codex", "copilot", "pi-acp"], description: "Agent preset for spawned panes." },
+						result: { type: "string", enum: ["inline", "handle"], default: "inline", description: "inline pastes each saved result into the thread; handle returns it via intercom_task_read." },
+					},
+				},
 				kind: {
 					type: "string",
 					enum: ["request", "reply", "fyi", "handoff", "board_event"],
@@ -128,6 +137,19 @@ export const MCP_TOOLS: McpToolDef[] = [
 				},
 				thread_id: { type: "string", description: "Existing thread id to continue." },
 				in_reply_to: { type: "string", description: "Message id being answered." },
+			},
+		},
+	},
+	{
+		name: "intercom_task_read",
+		description: "Read a managed @task(...) post: returns per-step statuses and pane handles for the post, and with a 1-based step its saved last_message. Use intercom_history for the thread and intercom_read_agent for a live transcript.",
+		inputSchema: {
+			type: "object",
+			additionalProperties: false,
+			required: ["message_id"],
+			properties: {
+				message_id: { type: "string", description: "Message id of the managed body-only post." },
+				step: { type: "integer", minimum: 1, description: "1-based task step; include its saved last_message." },
 			},
 		},
 	},
@@ -389,6 +411,7 @@ export async function dispatchMcpTool(
 					from_pane: callerPane,
 					to: args.to as number | string,
 					targets: args.targets as (number | string)[] | undefined,
+					task: args.task as SendMessageInput["task"],
 					meta: args.meta as Record<string, unknown> | undefined,
 					body: String(args.body ?? ""),
 					kind: args.kind as MessageKind | undefined,
@@ -397,6 +420,10 @@ export async function dispatchMcpTool(
 					in_reply_to: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
 				}, sessionId);
 				return toolResult(res);
+			}
+
+			case "intercom_task_read": {
+				return toolResult(service.tasks.read(sessionId, args.message_id as string, args.step as number | undefined));
 			}
 
 			case "intercom_history": {
@@ -566,7 +593,7 @@ export async function handleMcpJsonRpc(
 						version: "0.2.0",
 					},
 					instructions:
-						"Tern Intercom connects omp and ACP managed agents in Tern. Use intercom_whoami or intercom_list_agents to discover peers, intercom_history for the full shared session message board, intercom_send for messages, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
+						"Tern Intercom connects omp and ACP managed agents in Tern. Use intercom_whoami or intercom_list_agents to discover peers. intercom_send is body-first: a body-only post goes to the shared board with inline @alias/@paneNumber/@all mentions and @task(prompt) spawns, while explicit to/targets stay literal. Use intercom_history for the shared message board, intercom_task_read for managed @task results, intercom_read_agent for live transcripts, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
 				},
 			};
 		}
