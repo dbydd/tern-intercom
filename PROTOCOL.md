@@ -243,6 +243,7 @@ Failure:
   - `attempts INTEGER NOT NULL DEFAULT 0`
   - `last_error TEXT`
   - `pushed_at INTEGER`, `acked_at INTEGER`, `created_at INTEGER NOT NULL`
+- `managed_posts`: original `message_id` (cascade on history clear), unique nullable `active_pane`, `state_json` (bound stages, cursor and pane handles). `managed_results` saves the finished turn's `last_message` by post and 1-based step, independently of later pane activity.
 - `attachments`: managed image ID and owning session. History cleanup derives file names only from validated IDs and preserves copies referenced by remaining messages.
 - `settings` (keys prefixed by `session/<id>/` for named sessions, including `history_revision`):
   - `key TEXT PRIMARY KEY`, `value_json TEXT NOT NULL`
@@ -265,12 +266,21 @@ Failure:
      1. [msg_ab12 | thread: thr_xy90 | from: omp-left (pane 56938381443084) | kind: request]
      请看 PROTOCOL.md v1 并确认 Track B 分工。
      ---
-     Reply with `intercom_send(to="omp-left", thread_id="thr_xy90", in_reply_to="msg_ab12", kind="reply", body="...")` or acknowledge with `intercom_ack(message_ids=["msg_ab12"])`.
+     Reply with `intercom_send(thread_id="thr_xy90", in_reply_to="msg_ab12", body="...")` or acknowledge with `intercom_ack(message_ids=["msg_ab12"])`.
      ```
 3. **Loop Guard**:
    - Auto-pushed agent-to-agent messages increment `threads.auto_hops`.
    - Human-originated messages (from Hub UI / CLI `--human` / Carly) or explicit `reset_loop_guard` reset `auto_hops = 0, loop_guarded = 0`.
    - When `auto_hops >= max_auto_hops` (default `8`), delivery downgrades to `inbox_only`, `threads.loop_guarded = 1`, Hub marks thread with warning badge, and `ui.toast("info", ...)` notifies user.
+
+### Body-first posts and ordered tasks
+
+Omit both `to` and `targets` for Chat-style delivery: inline `@alias`, `@42` and `@all`, deduplicated within a stage. Unknown handles reject the entire post before any side effect. Bare `@`, email addresses and odd-backslash escapes are literal. Without mentions, reply to the original sender when available, otherwise write a silent `@note`. An explicit destination bypasses parsing; Chat already resolves its own drafts.
+
+- A live agent can embed up to 16 `@task(prompt)` or `@task（prompt）` markers. Prompts accept nested parentheses. Mentions inside prompts and all child outputs are data. Bind aliases and broadcast recipients at submission in the sender's session.
+- The shared root note returns `message_id`, `thread_id` and `task`. Leading mentions receive the leading text. Each task starts a new parked child; `agent_finished.result = done` releases the next stage. Idle or waiting for input never implies success. Ordinary queued pushes wait until the task releases its pane. Never retry an ambiguous start or a failed park. A park warning retains the live pane.
+- Each mention group receives the rendered prefix through the next marker or end of text, on the original thread and under the usual delivery rules. With no final mentions the result is a note. `task.result` defaults to `inline` (up to 4,096 characters per output, with a handle for longer or missing text); `handle` passes just the pane and read reference. Subsequent child prompts use the same mode. `task.cwd` defaults to the caller's directory; `task.agent` selects a preset, not a custom command.
+- Read status with `intercom_task_read`. A failed turn, closed pane or failed launch stops later tasks and mentions. A companion restart retains bound running steps, waiting for an explicit finish event; interrupted launches or deliveries are not replayed. Ending the room retires unfinished runs, while history clear removes all their state and results.
 
 ### 3.3 `HubSnapshot` Shape (pushed over SSE `event: hub` & returned by `GET /api/hub`)
 
@@ -362,7 +372,7 @@ All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent reques
 | `/api/agents/read` | `POST` | `{ target: number\|string, last?: number, lines?: number, max_chars?: number }` |
 | `/api/agents/control` | `POST` | `{ target: number\|string, action: "focus"\|"park"\|"unpark"\|"interrupt"\|"stop"\|"mute"\|"unmute" }` |
 | `/api/attachments/image` | `POST` | `{ path?: string }` imports an image from a file or, without a path, the macOS clipboard. Returns `{id, path, mime, width, height, size}`. |
-| `/api/messages/send` | `POST` | `{ from_pane?, from_label?, to?: number\|string, targets?: (number\|string)[], meta?: {attachments: {id: string}[]}, body: string, kind?, delivery?, thread_id?, in_reply_to?, human?: boolean }` |
+| `/api/messages/send` | `POST` | `{ from_pane?, from_label?, to?: number\|string, targets?: (number\|string)[], meta?: {attachments: {id: string}[]}, body: string, task?: {cwd?, agent?, result?}, kind?, delivery?, thread_id?, in_reply_to?, human?: boolean }` |
 | `/api/messages/inbox` | `GET` | Query `?pane=&alias=&thread_id=&unread_only=&limit=` |
 | `/api/messages/ack` | `POST` | `{ pane?: number, message_ids: string[] }` |
 | `/api/messages/wait` | `POST` | `{ pane?: number, thread_id: string, after_message_id?: string, timeout_ms?: number }` |
@@ -388,14 +398,14 @@ Transport:
 1. **Default stdio shim**: `bun <repo>/bin/tern-intercom.ts mcp` (configured in Tern `settings.json` → `agents.mcp`, and in `~/.omp/agent/mcp.json`). Automatically reads `process.env.TERN_PANE` as caller identity (with `intercom_register` override).
 2. **Streamable HTTP**: `http://127.0.0.1:<port>/mcp` (reads optional `X-Tern-Pane` header).
 
-19 Tools:
+20 Tools:
 1. `intercom_whoami` — returns caller's detected `pane`, `alias`, `role`, `state`, `cwd`, `unread_count`.
 2. `intercom_register` — set caller's `alias`, `role`, `tags`, `parent` (exact alias, pane id or null for root), or explicit `pane` if env was stripped.
 3. `intercom_list_agents` — lists live agents in the caller’s Tern session (`omp` + ACP) with pane, alias, role, program/command, model, cwd, state, muted, `parent_pane`, `parked`.
 4. `intercom_read_agent` — reads target agent's recent conversation (`omp` structured transcript or ACP `last_message` + screen surface text).
 5. `intercom_spawn_agent` — launches a new Tern managed agent (`omp`, `agy`, `claude`, `codex`, `copilot`, or custom command) via `cx.agents:start`, pre-assigns optional `alias`/`role`, returns `{ pane, alias, command, parent_pane, parked, park_error? }`. Omitting `parent` inherits the live `X-Tern-Pane` caller; `null` selects a root. `parked` defaults to true for children and false for roots.
 6. `intercom_control_agent` — `focus`, `park`, `unpark`, `interrupt`, `stop`, `mute`, or `unmute` a target agent.
-7. `intercom_send` — sends message to target (`pane` id, `alias`, or `@all`), with `kind` (`request | reply | fyi | handoff | board_event`), `delivery` (`auto | push_when_idle | push_now | inbox_only`), `thread_id`, `in_reply_to`. Supply either `to` or `targets` (distinct live panes or exact aliases), never both. Forward up to eight managed images by `meta.attachments[].id`; `body` can be empty with images. Hub, inbox and wait replies include canonical attachment metadata; pushes include the local paths.
+7. `intercom_send` — post `body` with inline mentions and ordered tasks (see `Body-first posts and ordered tasks`). Optional `kind` (`request | reply | fyi | handoff | board_event`), `delivery` (`auto | push_when_idle | push_now | inbox_only`), `thread_id`, `in_reply_to`. For literal posts, give `to` (pane, alias, `@all` or `@note`) or `targets` (live panes or exact aliases), never both. Forward up to eight managed images by `meta.attachments[].id`; `body` can be empty with images.
 8. `intercom_inbox` — fetches caller's unread or recent messages (filterable by `thread_id`, `unread_only`, `limit`).
 9. `intercom_ack` — marks `message_ids` as acknowledged/read.
 10. `intercom_wait_reply` — long-polls Companion for a new reply in `thread_id` (default `timeout_ms = 60000`, max `300000`) — ideal for synchronous multi-agent back-and-forth without polling!
@@ -408,6 +418,7 @@ Transport:
 17. `intercom_whiteboard` — `open`, `read`, or `edit` Tern's native drawing Canvas block (`cx.whiteboard`).
 18. `intercom_dashboard_open` — opens or focuses Chat on demand, or the Control Room with `how="tab"`.
 19. `intercom_history` — read-only shared room history, not delivery rows. All messages in the caller’s session are visible, including directed messages and `@note`. Optional `thread_id`, `limit` (1–200, default 50), `before_message_id` (exclusive). Returns `{ session_id, messages, next_before_message_id }` newest first, with full bodies and attachments. Null cursor means end. `from_alive` is the original sender pane’s current liveness in this room, or null without a pane. Does not acknowledge or wake recipients.
+20. `intercom_task_read` — `{ message_id, step? }` in the caller's room. Returns status and launch handles for all steps, or the requested 1-based step with its saved `last_message`. No acknowledgement or push.
 
 ---
 

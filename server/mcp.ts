@@ -1,5 +1,6 @@
 import type { AgentAction, IntercomService, SendMessageInput, SpawnAgentInput } from "./service.ts";
 import type { DeliveryPreference, MessageKind } from "./types.ts";
+import { TASK_AGENTS } from "./managed-tasks.ts";
 
 export interface McpToolDef {
 	name: string;
@@ -107,7 +108,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_send",
-		description: "Post one message to this Tern session. Primary form is body only: omit to/targets to post to the shared board with Chat inline mentions — @alias, @paneNumber (e.g. @42) and @all. No mentions makes it a silent board note; \\@ escapes a literal @ and emails stay literal. In a body-only post, @task(prompt) starts a new parked child pane in the sender's cwd for each task in order, and after each finishes its done result is pasted before later mentions are delivered, e.g. 首先是@task(查原因)，然后是@task(修复)，@reviewer 注意一下。 Optional task sets cwd/agent for those spawns and how results come back. Explicit to or targets keep literal mode: no inline parsing. Messages are visible to all agents in this session via intercom_history.",
+		description: "Write to the session's shared message board. Usually supply only body: @alias, @42 or @all notify peers. No mention means a silent note, or a reply to the original sender with in_reply_to. Escape with \\@; email stays literal. @task(prompt) starts a parked child; only success advances to later tasks and mentions. Example: 首先是@task(查原因)，然后是@task(修复)，@reviewer 注意一下。 Explicit to or targets bypass parsing. All posts are visible in intercom_history.",
 		inputSchema: {
 			type: "object",
 			required: ["body"],
@@ -119,9 +120,10 @@ export const MCP_TOOLS: McpToolDef[] = [
 				task: {
 					type: "object",
 					description: "Options for @task(...) spawns in a body-only post.",
+					additionalProperties: false,
 					properties: {
 						cwd: { type: "string", description: "Working directory for spawned panes (default: sender cwd)." },
-						agent: { type: "string", enum: ["omp", "agy", "claude", "codex", "copilot", "pi-acp"], description: "Agent preset for spawned panes." },
+						agent: { type: "string", enum: TASK_AGENTS, description: "Agent preset for spawned panes." },
 						result: { type: "string", enum: ["inline", "handle"], default: "inline", description: "inline pastes each saved result into the thread; handle returns it via intercom_task_read." },
 					},
 				},
@@ -423,7 +425,7 @@ export async function dispatchMcpTool(
 			}
 
 			case "intercom_task_read": {
-				return toolResult(service.tasks.read(sessionId, args.message_id as string, args.step as number | undefined));
+				return toolResult(service.tasks.read(sessionId, args.message_id, args.step));
 			}
 
 			case "intercom_history": {

@@ -99,6 +99,18 @@ export class IntercomDb {
 				FOREIGN KEY(thread_id) REFERENCES threads(id)
 			);
 
+			CREATE TABLE IF NOT EXISTS managed_posts (
+				message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+				active_pane INTEGER UNIQUE,
+				state_json TEXT NOT NULL
+			);
+			CREATE TABLE IF NOT EXISTS managed_results (
+				message_id TEXT REFERENCES managed_posts(message_id) ON DELETE CASCADE,
+				step INTEGER NOT NULL,
+				last_message TEXT NOT NULL,
+				PRIMARY KEY (message_id, step)
+			);
+
 			CREATE TABLE IF NOT EXISTS deliveries (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				message_id TEXT NOT NULL,
@@ -150,6 +162,10 @@ export class IntercomDb {
 				FROM messages m JOIN threads t ON t.id = m.thread_id, json_each(m.meta_json, '$.attachments') j
 				WHERE j.type = 'object' AND json_extract(j.value, '$.id') IS NOT NULL GROUP BY 1;`);
 		}
+		// An interrupted start may already have created a pane. Never replay it blindly.
+		this.sqlite.exec(`UPDATE managed_posts SET state_json = json_set(state_json,
+			'$.status', 'failed', '$.error', 'Companion restarted during launch or delivery; check panes before retrying')
+			WHERE active_pane IS NULL AND json_extract(state_json, '$.status') IN ('starting', 'delivering')`);
 		// Liveness must be re-established by Tern after a restart. Keep placement and lineage.
 		this.sqlite.exec("UPDATE agents SET alive = 0, state = 'exited' WHERE alive = 1");
 	}
@@ -265,6 +281,16 @@ export class IntercomDb {
 			.query<Record<string, unknown>, [number]>("SELECT * FROM agents WHERE pane = ?")
 			.get(pane);
 		return row ? this.mapAgent(row) : null;
+	}
+
+	isTaskPane(pane: number): boolean {
+		return this.sqlite.query("SELECT 1 FROM managed_posts WHERE active_pane = ?").get(pane) !== null;
+	}
+
+	liveHandles(sessionId: SessionId) {
+		return this.sqlite.query<Pick<AgentRecord, "pane" | "alias">, [SessionId]>(
+			"SELECT pane, alias FROM agents WHERE session_id IS ? AND alive = 1 AND state <> 'exited' ORDER BY pane",
+		).all(sessionId);
 	}
 
 	getAgentByAlias(alias: string, sessionId: SessionId = null): AgentRecord | null {
@@ -774,6 +800,12 @@ export class IntercomDb {
 			)
 			.all(...params);
 		return rows.map((r) => this.mapInbox(r));
+	}
+
+	messageSender(messageId: string, sessionId: SessionId): number | null {
+		return this.sqlite.query<{ from_pane: number | null }, [string, SessionId]>(
+			"SELECT m.from_pane FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND t.session_id IS ?",
+		).get(messageId, sessionId)?.from_pane ?? null;
 	}
 
 	messageThread(messageId: string, sessionId: SessionId): string | undefined {

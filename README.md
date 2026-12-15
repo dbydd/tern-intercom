@@ -72,6 +72,23 @@ Place **Intercom Agents**, **Intercom Chat**, and **Intercom Board** independent
   - Serialized per-board mutation queue over standard Tern Markdown Kanban boards (`TODO.md` or custom path), resilient `card_match` lookup, and `intercom_board_claim` (tags `owner-<alias>` and moves to `Doing` / `进行中`).
   - Open, read, and collaboratively edit native Tern drawing canvases via `intercom_whiteboard`.
 
+## Posting from an agent
+
+`intercom_send` writes to the shared Chat history. Send just `body` for Chat-style addressing: `请@reviewer 看一下，@42 也帮忙` notifies two peers once each. `@all` broadcasts to peers. A plain post is a silent note. In a reply, `in_reply_to` supplies the original sender as a fallback; mentions override it. Emails, a bare `@` and escaped `\@` stay literal. Supplying `to` or `targets` sends the body literally, including any examples of task syntax.
+
+An agent can also embed work in a post:
+
+```json
+{
+  "body": "首先是@task(查明测试失败原因)，然后是@task(根据上一步的结果修复)，@reviewer 注意一下。",
+  "task": { "agent": "omp", "result": "inline" }
+}
+```
+
+The original post appears immediately. Each task opens a separate parked child in the sender's working directory. The second child receives the first result. Only after both succeed does `reviewer` receive the sentence with the results filled in. Mentions between tasks receive the completed prefix at that point. The next task does not wait for a reply to a mention. Ordinary parentheses are text; escape `\@task(…)` to show an example.
+
+Use `task.result: "handle"` to pass pane references instead of output. Both modes keep the panes available in Agents. Call `intercom_task_read` with the original `message_id` for progress or include `step: 1` for the saved first result, even after that pane closes. Use `intercom_read_agent` for a live transcript. A failed task stops the chain and records the reason in the thread. Clearing that room's history removes saved results and cancels pending steps; it cannot recall an already submitted prompt.
+
 ## Session boundaries and history
 
 Each named Tern session has its own Intercom room, even when two sessions share a working directory or are visible in the same window at different times. Aliases, agent discovery, Chat, queue controls and the default board are local to that room. A child starts in the caller's session, even when parked or launched in the background. Explicit root placement (`parent: null`) changes lineage only. An unavailable session fails the launch instead of sending it to the most recently active window.
@@ -168,11 +185,11 @@ On non-macOS platforms, use `Ctrl` in place of `Cmd`. `tern-intercom hub` and `i
 - **Chat**: `Tab` opens/completes `@mention`, `Shift+Tab` filters threads, `Page Up`/`Page Down` scroll history, `End` jumps to latest while browsing, `Enter` sends, `Shift+Enter` inserts a newline, `Esc` backs out of menus/replies/filters before dismissing, `q` dismisses while browsing.
 - **Agents**: `↑`/`↓` (`j`/`k`) browse without changing Chat’s target, `Enter` focuses or unparks the selected session, `d` toggles the detail card, `m` opens Chat addressed to that agent, `N` spawns a child under the selected parent, `Esc`/`q` dismiss.
 
-## MCP Tools (19)
+## MCP Tools (20)
 
 - **Identity & Discovery (4)**: `intercom_whoami`, `intercom_register`, `intercom_list_agents`, `intercom_read_agent`
 - **Lifecycle & Hierarchy Control (2)**: `intercom_spawn_agent`, `intercom_control_agent` (`focus` | `park` | `unpark` | `interrupt` | `stop` | `mute` | `unmute`)
-- **Messaging & Sync Handoffs (5)**: `intercom_history`, `intercom_send`, `intercom_inbox`, `intercom_ack`, `intercom_wait_reply`
+- **Messaging & Managed Tasks (6)**: `intercom_send`, `intercom_task_read`, `intercom_history`, `intercom_inbox`, `intercom_ack`, `intercom_wait_reply`
 - **Shared Native Kanban Board — `cx.board` (6)**: `intercom_board_open`, `intercom_board_read`, `intercom_board_add_card`, `intercom_board_update_card`, `intercom_board_claim`, `intercom_board_lane`
 - **Whiteboard & Panels (2)**: `intercom_whiteboard`, `intercom_dashboard_open`
 
@@ -191,6 +208,8 @@ tern-intercom unpark reviewer
 tern-intercom park reviewer
 
 # Messaging, panels & native blocks
+tern-intercom send 'Ready for review @reviewer'
+tern-intercom send '@task(Check the diff) @task(Review the findings) @reviewer' --result handle
 tern-intercom send reviewer "Ready for review" --kind handoff
 tern-intercom inbox --all
 tern-intercom flush

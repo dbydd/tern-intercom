@@ -30,7 +30,7 @@ export function formatInboxDigest(pane: number, items: InboxItem[]): string {
 	});
 	const latest = items[items.length - 1]!;
 	const idsList = items.map((i) => `"${i.message_id}"`).join(", ");
-	const footer = `Reply with intercom_send(to="${latest.from_label}", thread_id="${latest.thread_id}", in_reply_to="${latest.message_id}", kind="reply", body="...") or acknowledge with intercom_ack(message_ids=[${idsList}]).`;
+	const footer = `Reply with intercom_send(thread_id="${latest.thread_id}", in_reply_to="${latest.message_id}", body="...") or acknowledge with intercom_ack(message_ids=[${idsList}]).`;
 	return `${header}\n---\n${sections.join("\n---\n")}\n---\n${footer}`;
 }
 
@@ -224,6 +224,8 @@ export class DeliveryScheduler {
 					: [];
 
 		if (eligible.length === 0) return 0;
+		// Tern suppresses agent_finished when a second prompt is already queued.
+		if (this.db.isTaskPane(pane)) return 0;
 
 		const deliveryIds = eligible.map((e) => e.delivery_id);
 		const digest = formatInboxDigest(pane, eligible);

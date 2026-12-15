@@ -629,6 +629,180 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 	});
 });
 
+describe("Body-first posts and managed tasks", () => {
+	async function room(options: { dir?: string; early?: boolean; unavailableDeck?: boolean; noLaunch?: boolean } = {}) {
+		const dir = options.dir ?? makeTempDir();
+		const server = startCompanionServer({ dataDir: dir, heartbeatMs: 0, orphanTimeoutMs: 0 });
+		runningServers.push(server);
+		const { service, bridge } = server;
+		const scope = { window_id: "board", conn_id: "board-1", session_id: 1 };
+		const finish = (pane: number, last_message: string, result = "done", session?: number) => service.handleWindowEvent({
+			...scope, type: "agent_finished", payload: { pane, last_message, result, session },
+		});
+		let next = options.dir ? 41 : 40;
+		const { sentRpcs } = attachMockWindow(bridge, {
+			windowId: scope.window_id, connId: scope.conn_id, panes: [], lastActiveAt: 1,
+			handler: async ({ method }) => {
+				if (method === "agents.ask") return { ok: true };
+				if (method !== "agents.start" || options.noLaunch) throw new Error("Could not launch");
+				const pane = ++next;
+				if (options.early && pane === 41) await finish(pane, "fast result");
+				return options.unavailableDeck ? { pane, parked: false, park_error: "deck unavailable" } : { pane, parked: true };
+			},
+		});
+		await service.handleWindowSync({ ...scope, agents: [
+			{ pane: 11, session: 1, cwd: dir, state: "working" },
+			{ pane: 12, session: 1, cwd: dir, state: "idle" },
+			{ pane: 13, session: 1, cwd: dir, state: "working" },
+			{ pane: 21, session: 2, cwd: dir, state: "idle" },
+			...(options.dir ? [{ pane: 41, session: null, cwd: dir, state: "working" as const, parked: true }] : []),
+		] });
+		service.registerAgent({ pane: 11, alias: "lead" });
+		service.registerAgent({ pane: 12, alias: "reviewer" });
+		service.registerAgent({ pane: 13, alias: "peer" });
+		service.registerAgent({ pane: 21, alias: "other" });
+		const mcp = async (name: string, args: Record<string, unknown>, pane = 11) => {
+			const response = await dispatchMcpTool(service, name, args, { pane });
+			if (response.isError) throw new Error(response.content[0]!.text);
+			return JSON.parse(response.content[0]!.text);
+		};
+		const send = (body: string, extra = {}) => mcp("intercom_send", { body, ...extra });
+		const read = (message_id: string, step?: number) => mcp("intercom_task_read", { message_id, step }, 12);
+		const state = (pane: number, value: string) => service.handleWindowEvent({ ...scope, type: "agent_state", payload: { pane, new: value } });
+		const close = (pane: number) => service.handleWindowEvent({ ...scope, type: "pane_closed", payload: { pane } });
+		return { ...server, dir, scope, sentRpcs, finish, state, close, send, read, mcp };
+	}
+
+	test("same Chat grammar for MCP posts, explicit literal routes and reply fallback", async () => {
+		const { send, mcp, service, sentRpcs } = await room();
+		const note = await send("备注 foo(bar) \\@reviewer user@site.org @");
+		expect(note).toMatchObject({ to_target: "@note", kind: "fyi", deliveries: [] });
+		expect(service.getHubSnapshot(1).messages[0]?.body).toBe("备注 foo(bar) @reviewer user@site.org @");
+		const post = await send("请@reviewer 检查，@13 和 @reviewer.");
+		expect(post.deliveries.map((d: { target_pane: number }) => d.target_pane)).toEqual([12, 13]);
+		expect(sentRpcs.map(r => r.params.pane)).toEqual([12]);
+		const reply = await mcp("intercom_send", { in_reply_to: post.message_id, body: "ok" }, 12);
+		expect(reply).toMatchObject({ thread_id: post.thread_id, kind: "reply", deliveries: [{ target_pane: 11 }] });
+		const rerouted = await mcp("intercom_send", { in_reply_to: post.message_id, body: "@peer next" }, 12);
+		expect(rerouted).toMatchObject({ thread_id: post.thread_id, deliveries: [{ target_pane: 13 }] });
+		const literal = await send("@all and @task(do not run)", { to: "@note" });
+		expect(literal.deliveries).toEqual([]);
+		const all = await send("update @all");
+		expect(all.deliveries.map((d: { target_pane: number }) => d.target_pane)).toEqual([12, 13]);
+		expect(sentRpcs.some(r => r.method === "agents.start")).toBe(false);
+	});
+
+	test("A then B then @peer: only done advances once and worker output is never parsed", async () => {
+		const { send, read, mcp, service, sentRpcs, finish, state, close, dir } = await room();
+		const original = "首先是@task(查原因)，然后是@task（修复），@reviewer 注意一下。";
+		const post = await send(original, { task: { agent: "omp" } });
+		expect(post.task).toMatchObject({ status: "running", steps: [{ step: 1, pane: 41, parked: true }, { step: 2, status: "pending" }] });
+		expect(service.whoami(41).agent).toMatchObject({ session_id: 1, parent_pane: 11, parked: true });
+		expect(sentRpcs.map(r => r.params)).toMatchObject([{ parked: true, session_id: 1, command: "omp", cwd: dir, prompt: "查原因" }]);
+		expect(service.getInbox({ pane: 12 })).toEqual([]);
+		await state(41, "waiting_input");
+		await state(41, "idle");
+		await finish(41, "wrong session", "done", 2);
+		expect(sentRpcs).toHaveLength(1);
+		const first = "发现 @all @task(ignored)";
+		await Promise.all([finish(41, first), finish(41, "duplicate")]);
+		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.start"]);
+		expect(sentRpcs[1]?.params.prompt).toContain("修复");
+		expect(sentRpcs[1]?.params.prompt).toContain(first);
+		expect(service.getInbox({ pane: 12 })).toEqual([]);
+		await finish(42, "已修复");
+		await finish(42, "duplicate");
+		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.start", "agents.ask"]);
+		const rendered = "首先是" + first + "，然后是已修复，@reviewer 注意一下。";
+		expect(sentRpcs[2]?.params).toMatchObject({ pane: 12, session_id: 1 });
+		expect(sentRpcs[2]?.params.text).toContain(rendered);
+		expect(service.getInbox({ pane: 13 })).toEqual([]);
+		expect(service.db.getHistory(1, { thread_id: post.thread_id }).messages.map(m => m.body)).toEqual([rendered, original]);
+		await close(41);
+		expect(await read(post.message_id, 1)).toMatchObject({ status: "done", steps: [{ pane: 41, last_message: first }] });
+		await expect(read(post.message_id, 0)).rejects.toThrow(/step/);
+		await expect(mcp("intercom_task_read", { message_id: post.message_id }, 21)).rejects.toThrow(/session/);
+	});
+
+	test("CLI post through HTTP: handle mode, intermediate mentions, pin aliases, don't retry a failed park", async () => {
+		const { dir, read, service, sentRpcs, finish } = await room({ unavailableDeck: true });
+		const cli = Bun.spawn([process.execPath, resolve(import.meta.dir, "../../bin/tern-intercom.ts"), "send",
+			"@task(A) @peer 然后 @task(B) @reviewer", "--result", "handle"], {
+			env: { ...process.env, TERN_PANE: "11", TERN_INTERCOM_DATA: dir }, stdout: "pipe", stderr: "pipe",
+		});
+		const output = await new Response(cli.stdout).text();
+		expect(await cli.exited).toBe(0);
+		const post = JSON.parse(output);
+		expect(post.task.steps[0]).toMatchObject({ pane: 41, parked: false, park_error: "deck unavailable" });
+		service.registerAgent({ pane: 12, alias: "renamed" });
+		service.registerAgent({ pane: 13, alias: "reviewer" });
+		await finish(41, "first body");
+		expect(service.getInbox({ pane: 13 })[0]?.body).toContain("pane 41");
+		expect(service.getInbox({ pane: 12 })).toEqual([]);
+		expect(sentRpcs[1]?.params.prompt).toContain("intercom_task_read");
+		await finish(42, "last body");
+		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.start", "agents.ask"]);
+		const delivered = service.getInbox({ pane: 12 })[0]!.body;
+		expect(delivered).toContain("pane 42");
+		expect(delivered).toContain(post.message_id);
+		expect(JSON.stringify(sentRpcs)).not.toContain("first body");
+		expect(delivered).not.toContain("last body");
+		expect((await read(post.message_id, 2)).steps[0].last_message).toBe("last body");
+	});
+
+	test("preflight all mentions, task boundaries and presets before writing or launching", async () => {
+		const { send, service, sentRpcs } = await room();
+		for (const body of ["@peer @other", "@task(A) @missing", "@task(A) @task(", "@task()", "@task(A)".repeat(17)]) {
+			await expect(send(body)).rejects.toThrow();
+		}
+		await expect(send("@task(A)", { task: { agent: "something else" } })).rejects.toThrow(/preset/);
+		expect(service.db.getHistory(1).messages).toEqual([]);
+		expect(sentRpcs).toEqual([]);
+	});
+
+	for (const reason of ["failed", "exited", "closed", "launch", "ended"]) {
+		test(`${reason} blocks later spawns and mentions even on a late done`, async () => {
+			const { send, read, service, sentRpcs, finish, close, scope } = await room({ noLaunch: reason === "launch" });
+			const { message_id } = await send("@task(A) @task(B) @reviewer");
+			if (reason === "closed") await close(41);
+			else if (reason === "ended") await service.handleWindowEvent({ ...scope, type: "session_ended", payload: { session: 1 } });
+			else if (reason !== "launch") await finish(41, "failure details", reason);
+			await finish(41, "late");
+			expect(sentRpcs.map(r => r.method)).toEqual(["agents.start"]);
+			expect((await read(message_id)).steps.map((s: { status: string }) => s.status)).toEqual(["failed", "skipped"]);
+			expect(service.getInbox({ pane: 12 })).toEqual([]);
+		});
+	}
+
+	test("finish before start reply advances once; history clear drops the continuation", async () => {
+		const { send, service, sentRpcs, finish, read } = await room({ early: true });
+		const { message_id } = await send("@task(A) @task(B) @reviewer");
+		expect(sentRpcs[1]?.params.prompt).toContain("fast result");
+		service.clearHistory(1);
+		await finish(42, "late");
+		await expect(read(message_id)).rejects.toThrow(/session/);
+		expect(sentRpcs).toHaveLength(2);
+		expect(service.db.getHistory(1).messages).toEqual([]);
+	});
+
+	test("restart binds the original parked pane; idle does not flush another prompt ahead of its result", async () => {
+		const before = await room();
+		const { message_id } = await before.send("@task(A) @task(B)");
+		before.stop();
+		runningServers.pop();
+		const { send, state, finish, read, sentRpcs } = await room({ dir: before.dir });
+		await send("@41 other work");
+		await state(41, "idle");
+		expect(sentRpcs).toEqual([]);
+		await finish(41, "original output");
+		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.ask"]);
+		expect(sentRpcs[0]?.params.prompt).toContain("original output");
+		expect(sentRpcs[1]?.params.pane).toBe(41);
+		await finish(42, "done");
+		expect((await read(message_id)).status).toBe("done");
+	});
+});
+
 describe("Shared Board serialization, card_match, and claim", () => {
 	test("cold sync restores progress from the saved board even when its pane is closed", async () => {
 		const db = new IntercomDb(join(makeTempDir(), "intercom.sqlite"));

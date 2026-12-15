@@ -5,6 +5,8 @@ import { BoardQueue, resolveCardInSnapshot } from "./board-queue.ts";
 import { type WindowBridge, WindowBridgeError } from "./bridge.ts";
 import { IntercomDb, makeId } from "./db.ts";
 import { DeliveryScheduler } from "./scheduler.ts";
+import { parsePost } from "./post.ts";
+import { ManagedTasks, type ManagedPlan, type TaskOptions, type TaskView } from "./managed-tasks.ts";
 import type {
 	AgentRecord,
 	AgentState,
@@ -44,6 +46,7 @@ export function resolveAgentPresetCommand(agent?: string, command?: string): str
 }
 
 export interface SendMessageInput {
+	task?: TaskOptions;
 	from_pane?: number | null;
 	from_label?: string;
 	to?: number | string;
@@ -58,6 +61,7 @@ export interface SendMessageInput {
 }
 
 export interface SendMessageResult {
+	task?: TaskView;
 	message_id: string;
 	thread_id: string;
 	kind: MessageKind;
@@ -92,6 +96,7 @@ export class IntercomService {
 	readonly db: IntercomDb;
 	readonly bridge: WindowBridge;
 	readonly scheduler: DeliveryScheduler;
+	readonly tasks: ManagedTasks;
 	readonly boardQueue: BoardQueue;
 	private readonly loadingBoards = new Set<SessionId>();
 
@@ -102,10 +107,12 @@ export class IntercomService {
 		this.db = db;
 		this.bridge = bridge;
 		this.boardQueue = new BoardQueue();
+		this.tasks = new ManagedTasks(this);
 		this.scheduler = new DeliveryScheduler(db, bridge, () => this.notifyHubChanged(), opts);
 	}
 
 	destroy(): void {
+		this.tasks.destroy();
 		this.scheduler.destroy();
 		this.bridge.destroy();
 		this.db.close();
@@ -132,7 +139,13 @@ export class IntercomService {
 	}
 
 	private syncAgents(windowId: string, rows: AgentSyncRow[]): void {
-		for (const pane of this.db.syncWindowAgents(windowId, rows)) this.scheduler.cancel({ pane });
+		for (const pane of this.db.syncWindowAgents(windowId, rows)) {
+			this.scheduler.cancel({ pane });
+			this.tasks.stop(pane, "Pane moved to another session");
+		}
+		for (const row of rows) {
+			if (row.delivery_error || row.state === "exited") this.tasks.stop(row.pane, row.delivery_error || "exited");
+		}
 	}
 
 	// ---- Window Sync & Events ----
@@ -191,12 +204,17 @@ export class IntercomService {
 		if (pane !== undefined && (ev.type === "agent_state" || ev.type === "agent_finished")) {
 			const agent = this.db.getAgent(pane);
 			if (agent?.session_id != null && session !== undefined && agent.session_id !== session) return;
-			if (!agent && session === undefined && current !== undefined) return;
+			if (!agent && session === undefined && current !== undefined) {
+				// A tabless pane can finish before the agents.start reply binds its session.
+				if (ev.type === "agent_finished") this.tasks.recordEarlyFinish(pane, p);
+				return;
+			}
 		}
 
 		switch (ev.type) {
 			case "session_ended": {
 				if (session === undefined) throw new Error("Missing ended session id");
+				this.tasks.endSession(session);
 				this.db.endSession(session);
 				this.scheduler.cancel({ sessionId: session });
 				this.bridge.endSession(session);
@@ -217,6 +235,7 @@ export class IntercomService {
 				if (pane !== undefined) {
 					this.bridge.noteWindowActivity(ev.conn_id, { removedPane: pane });
 					this.db.markPaneClosed(pane);
+					this.tasks.stop(pane, "closed");
 					await this.scheduler.onAgentStateChanged(pane, "exited");
 					this.notifyHubChanged();
 				}
@@ -240,6 +259,8 @@ export class IntercomService {
 						command: typeof p.command === "string" ? p.command : undefined,
 						model: typeof p.model === "string" ? p.model : undefined,
 					});
+					if (newState === "exited") this.tasks.stop(pane, "exited");
+					else if (typeof p.delivery_error === "string" && p.delivery_error) this.tasks.stop(pane, p.delivery_error);
 					await this.scheduler.onAgentStateChanged(pane, newState);
 					this.notifyHubChanged();
 				}
@@ -247,14 +268,17 @@ export class IntercomService {
 			}
 			case "agent_finished": {
 				if (pane !== undefined) {
-					const result = typeof p.result === "string" ? p.result : "done";
+					const result = typeof p.result === "string" ? p.result : "failed";
 					const nextState: AgentState = result === "exited" || result === "closed" ? "exited" : "idle";
-					this.db.updateAgentState(pane, nextState, {
+					const finished = this.db.updateAgentState(pane, nextState, {
 						window_id: windowId, session_id: session,
 						last_message: typeof p.last_message === "string" ? p.last_message : undefined,
 						alive: nextState !== "exited",
 					});
-					await this.scheduler.onAgentStateChanged(pane, nextState);
+					await Promise.all([
+						this.tasks.finish(pane, finished.session_id, result, finished.last_message),
+						this.scheduler.onAgentStateChanged(pane, nextState),
+					]);
 					this.notifyHubChanged();
 				}
 				break;
@@ -411,6 +435,7 @@ export class IntercomService {
 		}
 		if (action !== "interrupt" && action !== "stop") throw new Error("Unknown agent action");
 		await this.bridge.callRpc("agents." + action, { pane }, { pane, sessionId, timeoutMs: 10_000 });
+		this.tasks.stop(pane, action);
 		if (action === "stop") {
 			this.db.markPaneClosed(pane);
 			this.notifyHubChanged();
@@ -422,7 +447,28 @@ export class IntercomService {
 
 	async sendMessage(input: SendMessageInput, requested?: SessionId): Promise<SendMessageResult> {
 		const sessionId = this.resolveSession(input.from_pane, requested);
-		const body = input.body?.trim() ?? "";
+		let body = input.body?.trim() ?? "";
+		let plan: ManagedPlan | undefined;
+		// Chat already supplies resolved addresses and unescapes its drafts. Only parse
+		// unaddressed posts, never explicit sends, forwarded results or generated replies.
+		if (input.to === undefined && input.targets === undefined) {
+			const handles = body.includes("@") ? this.db.liveHandles(sessionId) : [];
+			const post = parsePost(body, handles);
+			body = post.body;
+			const first = post.stages[0]!;
+			if (post.stages.length > 1) {
+				plan = this.tasks.prepare(input, sessionId, post.stages, handles);
+				input = { ...input, to: "@note", kind: "fyi" };
+			} else if (first.targets === "@all") {
+				input = { ...input, to: "@all" };
+			} else if (first.targets.length) {
+				input = { ...input, targets: first.targets };
+			} else {
+				const replyTo = input.in_reply_to && this.db.messageSender(input.in_reply_to, sessionId);
+				input = { ...input, to: replyTo || "@note" };
+			}
+		}
+		if (input.task !== undefined && !plan) throw new Error("task options require an unaddressed post with @task(prompt)");
 		const refs = input.meta?.attachments;
 		let attachments: Attachment[] | undefined;
 		if (refs !== undefined) {
@@ -505,7 +551,8 @@ export class IntercomService {
 			to_target: toRaw,
 			kind,
 			body,
-			meta: attachments ? { ...input.meta, attachments } : input.meta,
+			meta: plan ? { ...input.meta, attachments, managed_task: { count: plan.stages.length - 1, result: plan.result } }
+				: attachments ? { ...input.meta, attachments } : input.meta,
 		});
 
 		const deliveriesOut: SendMessageResult["deliveries"] = [];
@@ -595,6 +642,7 @@ export class IntercomService {
 			to_target: toRaw,
 			loop_guarded: loopGuarded,
 			deliveries: deliveriesOut,
+			...(plan ? { task: await this.tasks.start(plan, msg) } : {}),
 		};
 	}
 
