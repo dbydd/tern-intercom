@@ -2,6 +2,30 @@
 import { resolve } from "node:path";
 import { runMcpStdioShim } from "../server/mcp-stdio.ts";
 import { readServerJson, resolveDataDir } from "../server/paths.ts";
+import { formatSetupReport, runSetup } from "../server/setup.ts";
+
+const BOOLEAN_FLAGS = new Set([
+	"visible",
+	"parked",
+	"help",
+	"h",
+	"refresh",
+	"all",
+	"yes",
+	"human",
+	"link",
+	"no-plugin",
+	"no-bin",
+	"no-tern-mcp",
+	"omp",
+	"no-omp",
+	"force",
+	"dry-run",
+	"check",
+	"uninstall",
+	"json",
+	"only-unnoticed",
+]);
 
 function parseFlags(argv: string[]): { positionals: string[]; flags: Record<string, string | boolean> } {
 	const positionals: string[] = [];
@@ -15,7 +39,7 @@ function parseFlags(argv: string[]): { positionals: string[]; flags: Record<stri
 			} else {
 				const key = arg.slice(2);
 				const next = argv[i + 1];
-				if (key !== "visible" && key !== "parked" && next !== undefined && !next.startsWith("--")) {
+				if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
 					flags[key] = next;
 					i++;
 				} else {
@@ -75,6 +99,7 @@ Commands:
   send '<body>' [--result inline|handle]              Post body-only with inline @mentions/@task(...)
   send <target|@all> <message...> [--kind K] [--delivery D] [--thread T] [--human]
   inbox [--pane N] [--all]                         Show inbox messages
+  activity [--pane N] [--only-unnoticed]           Show unread shared blackboard threads
   ack <msg_id...>                                  Acknowledge messages
   history clear --yes                              Delete this Tern session's chat and pending messages
   spawn <cwd> <prompt...> [--agent omp|agy|...] [--alias A] [--how split|tab] [--parent <alias|id|none>] [--visible|--parked]
@@ -83,6 +108,8 @@ Commands:
   hub                                              Peek at Intercom Chat or focus it if open
   board open <path> | read [board] | add <lane> <text> | claim <match>
   whiteboard open | read
+  setup [--link] [--check] [--uninstall] [--dry-run] [--force] [--no-plugin] [--no-bin] [--bin-dir DIR] [--omp|--no-omp] [--json]
+                                                   One-command install, verify, or uninstall plugin, CLI launcher & MCP config
   config-snippets                                  Print Tern agents.mcp & omp mcp.json snippets`);
 }
 
@@ -98,6 +125,28 @@ async function main(): Promise<void> {
 	if (cmd === "mcp") {
 		const pane = typeof flags.pane === "string" ? Number(flags.pane) : undefined;
 		await runMcpStdioShim({ pane });
+		return;
+	}
+
+	if (cmd === "setup") {
+		if (flags.check && flags.uninstall) throw new Error("Choose either --check or --uninstall");
+		if (flags.omp && flags["no-omp"]) throw new Error("Choose either --omp or --no-omp");
+		const pluginDir = resolve(positionals[1] ?? resolve(import.meta.dir, ".."));
+		const mode = flags.check ? "check" : flags.uninstall ? "uninstall" : "install";
+		const report = await runSetup({
+			mode,
+			pluginDir,
+			link: flags.link === true,
+			noPlugin: flags["no-plugin"] === true,
+			noBin: flags["no-bin"] === true,
+			binDir: typeof flags["bin-dir"] === "string" ? flags["bin-dir"] : undefined,
+			noTernMcp: flags["no-tern-mcp"] === true,
+			omp: flags.omp === true ? "enable" : flags["no-omp"] === true ? "disable" : "auto",
+			force: flags.force === true,
+			dryRun: flags["dry-run"] === true,
+		});
+		console.log(flags.json === true ? JSON.stringify(report, null, 2) : formatSetupReport(report));
+		if (!report.ok) process.exit(1);
 		return;
 	}
 
@@ -186,6 +235,15 @@ async function main(): Promise<void> {
 			if (typeof flags.pane === "string") params.set("pane", flags.pane);
 			if (flags.all === true) params.set("unread_only", "0");
 			console.log(JSON.stringify(await apiCall("GET", `/api/messages/inbox?${params}`), null, 2));
+			break;
+		}
+		case "activity": {
+			const params = new URLSearchParams();
+			if (typeof flags.pane === "string") params.set("pane", flags.pane);
+			if (flags["only-unnoticed"] === true) params.set("only_unnoticed", "1");
+			if (typeof flags.limit === "string") params.set("limit", flags.limit);
+			const qs = params.toString();
+			console.log(JSON.stringify(await apiCall("GET", `/api/messages/activity${qs ? `?${qs}` : ""}`), null, 2));
 			break;
 		}
 		case "history": {

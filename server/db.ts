@@ -15,9 +15,32 @@ import type {
 	IntercomSettings,
 	MessageKind,
 	MessageRecord,
+	RoomActivitySummary,
 	SessionId,
 	ThreadRecord,
+	UnreadThreadSummary,
 } from "./types.ts";
+
+function truncatePreview(text: string, maxChars: number): string {
+	const clean = text.replace(/\s+/g, " ").trim();
+	const chars = Array.from(clean);
+	if (chars.length <= maxChars) return clean;
+	return chars.slice(0, maxChars).join("") + "…";
+}
+
+function previewMessageBody(body: string, metaJson: string, maxChars = 72): string {
+	const clean = truncatePreview(body, maxChars);
+	if (clean) return clean;
+	try {
+		const meta = JSON.parse(metaJson) as { attachments?: unknown[] };
+		const count = Array.isArray(meta.attachments) ? meta.attachments.length : 0;
+		if (count === 1) return "[1 image]";
+		if (count > 1) return `[${count} images]`;
+	} catch {
+		// Ignore malformed metadata.
+	}
+	return "(empty)";
+}
 
 export function makeId(prefix: string): string {
 	return `${prefix}_${randomBytes(4).toString("hex")}`;
@@ -136,6 +159,23 @@ export class IntercomDb {
 			CREATE TABLE IF NOT EXISTS settings (
 				key TEXT PRIMARY KEY,
 				value_json TEXT NOT NULL
+			);
+
+			CREATE TABLE IF NOT EXISTS agent_room_reads (
+				pane INTEGER PRIMARY KEY,
+				session_id INTEGER,
+				read_rowid INTEGER NOT NULL DEFAULT 0,
+				noticed_rowid INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_agent_room_reads_session ON agent_room_reads(session_id);
+
+			CREATE TABLE IF NOT EXISTS agent_thread_reads (
+				pane INTEGER NOT NULL,
+				thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+				read_rowid INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				PRIMARY KEY (pane, thread_id)
 			);
 		`);
 		if (upgrade) {
@@ -364,6 +404,8 @@ export class IntercomDb {
 					// A moved pane must not carry its old role, alias, transcript or parent into a new room.
 					this.sqlite.query("UPDATE agents SET parent_pane = NULL WHERE parent_pane = ?").run(r.pane);
 					this.sqlite.query("DELETE FROM agents WHERE pane = ?").run(r.pane);
+					this.sqlite.query("DELETE FROM agent_room_reads WHERE pane = ?").run(r.pane);
+					this.sqlite.query("DELETE FROM agent_thread_reads WHERE pane = ?").run(r.pane);
 					moved.push(r.pane);
 				}
 				upsert.run(
@@ -894,6 +936,9 @@ export class IntercomDb {
 			const messages = this.sqlite.query("DELETE FROM messages WHERE thread_id IN (SELECT id FROM threads WHERE session_id IS ?)")
 				.run(sessionId).changes;
 			const threads = this.sqlite.query("DELETE FROM threads WHERE session_id IS ?").run(sessionId).changes;
+			// Reset per-agent room read/notice cursors so rowid reuse after clearing never hides new messages.
+			this.sqlite.query(`DELETE FROM agent_room_reads WHERE session_id IS ?
+				OR pane IN (SELECT pane FROM agents WHERE session_id IS ?)`).run(sessionId, sessionId);
 			this.sqlite.query(`INSERT INTO settings(key, value_json) VALUES (?, '1')
 				ON CONFLICT(key) DO UPDATE SET value_json = value_json + 1`).run(this.settingsPrefix(sessionId) + "history_revision");
 			return { session_id: sessionId, deliveries, messages, threads, images };
@@ -938,6 +983,273 @@ export class IntercomDb {
 		const more = messages.length > limit;
 		if (more) messages.pop();
 		return { session_id: sessionId, messages, next_before_message_id: more ? messages[limit - 1]!.id : null };
+	}
+
+	// ---- Unread Thread Activity & Read Cursors ----
+
+	private getAgentRoomRead(pane: number, sessionId: SessionId): { read_rowid: number; noticed_rowid: number } {
+		const row = this.sqlite
+			.query<{ read_rowid: number; noticed_rowid: number }, [number, SessionId]>(
+				"SELECT read_rowid, noticed_rowid FROM agent_room_reads WHERE pane = ? AND session_id IS ?",
+			)
+			.get(pane, sessionId);
+		return {
+			read_rowid: Number(row?.read_rowid ?? 0),
+			noticed_rowid: Number(row?.noticed_rowid ?? 0),
+		};
+	}
+
+	private upsertAgentRoomRead(
+		pane: number,
+		sessionId: SessionId,
+		cursor: { readRowid?: number; noticedRowid?: number },
+		now = Date.now(),
+	): void {
+		const readRowid = Math.max(0, Math.floor(cursor.readRowid ?? 0));
+		const noticedRowid = Math.max(0, Math.floor(cursor.noticedRowid ?? 0));
+		this.sqlite
+			.query(
+				`INSERT INTO agent_room_reads (pane, session_id, read_rowid, noticed_rowid, updated_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(pane) DO UPDATE SET
+				   session_id = excluded.session_id,
+				   read_rowid = CASE WHEN agent_room_reads.session_id IS excluded.session_id
+				     THEN MAX(agent_room_reads.read_rowid, excluded.read_rowid)
+				     ELSE excluded.read_rowid END,
+				   noticed_rowid = CASE WHEN agent_room_reads.session_id IS excluded.session_id
+				     THEN MAX(agent_room_reads.noticed_rowid, excluded.noticed_rowid)
+				     ELSE excluded.noticed_rowid END,
+				   updated_at = excluded.updated_at`,
+			)
+			.run(pane, sessionId, readRowid, noticedRowid, now);
+	}
+
+	maxSessionMessageRowid(sessionId: SessionId): number {
+		const row = this.sqlite
+			.query<{ max_seq: number | null }, [SessionId]>(
+				"SELECT MAX(m.rowid) AS max_seq FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.session_id IS ?",
+			)
+			.get(sessionId);
+		return Number(row?.max_seq ?? 0);
+	}
+
+	initAgentActivityBaseline(pane: number, sessionId: SessionId, now = Date.now()): void {
+		const maxSeq = this.maxSessionMessageRowid(sessionId);
+		if (maxSeq > 0) {
+			this.upsertAgentRoomRead(pane, sessionId, { noticedRowid: maxSeq }, now);
+		}
+	}
+
+	markActivityNoticed(pane: number, sessionId: SessionId, upToRowid: number, now = Date.now()): void {
+		if (!Number.isSafeInteger(upToRowid) || upToRowid <= 0) return;
+		this.upsertAgentRoomRead(pane, sessionId, { noticedRowid: upToRowid }, now);
+	}
+
+	markHistoryRead(
+		pane: number,
+		sessionId: SessionId,
+		opts: { thread_id?: string; before_message_id?: string },
+		result: { messages: HubMessageSummary[]; next_before_message_id: string | null },
+		now = Date.now(),
+	): void {
+		if (result.messages.length === 0) return;
+		const lookup = this.sqlite.query<{ seq: number; thread_id: string }, [string, SessionId]>(
+			"SELECT m.rowid AS seq, m.thread_id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND t.session_id IS ?",
+		);
+		const upsertThread = this.sqlite.query(
+			`INSERT INTO agent_thread_reads (pane, thread_id, read_rowid, updated_at)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(pane, thread_id) DO UPDATE SET
+			   read_rowid = MAX(agent_thread_reads.read_rowid, excluded.read_rowid),
+			   updated_at = excluded.updated_at`,
+		);
+		this.sqlite.transaction(() => {
+			const perThreadMax = new Map<string, number>();
+			let pageMax = 0;
+			let pageMin = Number.POSITIVE_INFINITY;
+			for (const msg of result.messages) {
+				const row = lookup.get(msg.id, sessionId);
+				if (!row) continue;
+				const seq = Number(row.seq);
+				if (seq > pageMax) pageMax = seq;
+				if (seq < pageMin) pageMin = seq;
+				const prev = perThreadMax.get(row.thread_id) ?? 0;
+				if (seq > prev) perThreadMax.set(row.thread_id, seq);
+			}
+			for (const [threadId, maxSeq] of perThreadMax) {
+				upsertThread.run(pane, threadId, maxSeq, now);
+			}
+			if (!opts.thread_id && !opts.before_message_id && pageMax > 0) {
+				const prior = this.getAgentRoomRead(pane, sessionId);
+				const hasGap =
+					result.next_before_message_id !== null &&
+					this.sqlite
+						.query(
+							"SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.session_id IS ? AND m.rowid > ? AND m.rowid < ? LIMIT 1",
+						)
+						.get(sessionId, prior.read_rowid, pageMin) !== null;
+				this.upsertAgentRoomRead(
+					pane,
+					sessionId,
+					!hasGap ? { readRowid: pageMax, noticedRowid: pageMax } : { noticedRowid: pageMax },
+					now,
+				);
+			}
+		})();
+	}
+
+	getUnreadActivity(
+		pane: number,
+		sessionId: SessionId,
+		opts: {
+			excludeMessageIds?: string[];
+			currentThreadIds?: string[];
+			onlyUnnoticed?: boolean;
+			maxThreads?: number;
+		} = {},
+	): RoomActivitySummary {
+		const roomRead = this.getAgentRoomRead(pane, sessionId);
+		const excludeSet = new Set(opts.excludeMessageIds ?? []);
+		const currentSet = new Set(opts.currentThreadIds ?? []);
+
+		type UnreadRow = {
+			seq: number;
+			id: string;
+			thread_id: string;
+			subject: string | null;
+			from_label: string;
+			to_target: string;
+			kind: MessageKind;
+			body: string;
+			meta_json: string;
+			created_at: number;
+			is_mentioned: number;
+		};
+
+		const rows = this.sqlite
+			.query<UnreadRow, [number, number, SessionId, number, number, number, number]>(
+				`SELECT
+					m.rowid AS seq,
+					m.id,
+					m.thread_id,
+					t.subject,
+					m.from_label,
+					m.to_target,
+					m.kind,
+					m.body,
+					m.meta_json,
+					m.created_at,
+					EXISTS (
+						SELECT 1 FROM deliveries d
+						WHERE d.message_id = m.id
+						  AND d.target_pane = ?
+						  AND d.status NOT IN ('pushing', 'delivered', 'acked')
+					) AS is_mentioned
+				 FROM messages m
+				 JOIN threads t ON t.id = m.thread_id
+				 LEFT JOIN agent_thread_reads atr ON atr.pane = ? AND atr.thread_id = m.thread_id
+				 WHERE t.session_id IS ?
+				   AND m.rowid > MAX(?, COALESCE(atr.read_rowid, 0))
+				   AND (
+				     m.from_pane IS NULL
+				     OR m.from_pane != ?
+				     OR json_extract(m.meta_json, '$.managed_post') IS NOT NULL
+				   )
+				   AND NOT EXISTS (
+				     SELECT 1 FROM deliveries d
+				     WHERE d.message_id = m.id
+				       AND d.target_pane = ?
+				       AND d.status IN ('pushing', 'delivered', 'acked')
+				   )
+				   AND NOT EXISTS (
+				     SELECT 1 FROM messages child
+				     JOIN deliveries cd ON cd.message_id = child.id
+				     WHERE child.thread_id = m.thread_id
+				       AND json_extract(child.meta_json, '$.managed_post') = m.id
+				       AND cd.target_pane = ?
+				       AND cd.status IN ('pushing', 'delivered', 'acked')
+				   )
+				 ORDER BY m.rowid ASC`,
+			)
+			.all(pane, pane, sessionId, roomRead.read_rowid, pane, pane, pane);
+
+		interface Agg {
+			summary: UnreadThreadSummary;
+			senderSet: Set<string>;
+			latestSeq: number;
+		}
+		const byThread = new Map<string, Agg>();
+		let maxRowid = 0;
+
+		for (const row of rows) {
+			if (excludeSet.has(row.id)) continue;
+			const seq = Number(row.seq);
+			if (seq > maxRowid) maxRowid = seq;
+			let agg = byThread.get(row.thread_id);
+			if (!agg) {
+				agg = {
+					summary: {
+						thread_id: row.thread_id,
+						subject: row.subject ? truncatePreview(row.subject, 48) : null,
+						unread_count: 0,
+						new_since_notice: 0,
+						mentioned_count: 0,
+						senders: [],
+						latest_message_id: row.id,
+						latest_from: row.from_label,
+						latest_to: row.to_target,
+						latest_kind: row.kind,
+						latest_preview: previewMessageBody(row.body, row.meta_json),
+						latest_at: Number(row.created_at),
+						...(currentSet.has(row.thread_id) ? { in_current_batch: true } : {}),
+					},
+					senderSet: new Set<string>(),
+					latestSeq: seq,
+				};
+				byThread.set(row.thread_id, agg);
+			}
+			agg.summary.unread_count++;
+			if (seq > roomRead.noticed_rowid) agg.summary.new_since_notice++;
+			if (row.is_mentioned) agg.summary.mentioned_count++;
+			if (!agg.senderSet.has(row.from_label)) {
+				agg.senderSet.add(row.from_label);
+				if (agg.summary.senders.length < 4) agg.summary.senders.push(row.from_label);
+			}
+			agg.latestSeq = seq;
+			agg.summary.latest_message_id = row.id;
+			agg.summary.latest_from = row.from_label;
+			agg.summary.latest_to = row.to_target;
+			agg.summary.latest_kind = row.kind;
+			agg.summary.latest_preview = previewMessageBody(row.body, row.meta_json);
+			agg.summary.latest_at = Number(row.created_at);
+		}
+
+		const all = [...byThread.values()].sort((a, b) => {
+			const aCurr = a.summary.in_current_batch ? 1 : 0;
+			const bCurr = b.summary.in_current_batch ? 1 : 0;
+			if (aCurr !== bCurr) return bCurr - aCurr;
+			return b.latestSeq - a.latestSeq;
+		});
+
+		const totalUnreadThreads = all.length;
+		let totalUnreadMessages = 0;
+		let newlyActiveThreads = 0;
+		for (const item of all) {
+			totalUnreadMessages += item.summary.unread_count;
+			if (item.summary.new_since_notice > 0) newlyActiveThreads++;
+		}
+		const olderUnreadThreads = totalUnreadThreads - newlyActiveThreads;
+		const filtered = opts.onlyUnnoticed ? all.filter((item) => item.summary.new_since_notice > 0) : all;
+		const maxThreads = Math.max(1, Math.min(50, opts.maxThreads ?? 20));
+
+		return {
+			total_unread_threads: totalUnreadThreads,
+			total_unread_messages: totalUnreadMessages,
+			newly_active_threads: newlyActiveThreads,
+			older_unread_threads: olderUnreadThreads,
+			max_rowid: maxRowid,
+			threads: filtered.slice(0, maxThreads).map((item) => item.summary),
+		};
 	}
 
 	// ---- Hub Snapshot ----

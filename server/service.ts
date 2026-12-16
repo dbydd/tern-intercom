@@ -19,6 +19,8 @@ import type {
 	InboxItem,
 	IntercomSettings,
 	MessageKind,
+	RoomActivitySummary,
+	UnreadThreadSummary,
 	WindowEventPayload,
 	WindowSyncPayload,
 } from "./types.ts";
@@ -304,24 +306,77 @@ export class IntercomService {
 		return this.db.listAgents({ aliveOnly: opts.aliveOnly ?? true, sessionId });
 	}
 
-	whoami(callerPane?: number | null): {
+	whoami(
+		callerPane?: number | null,
+		opts: { markNoticed?: boolean } = {},
+	): {
 		pane: number | null;
 		agent: AgentRecord | null;
 		unread_count: number;
 		queued_count: number;
+		unread_thread_count: number;
+		unread_threads: UnreadThreadSummary[];
 	} {
 		if (!callerPane || !Number.isFinite(callerPane)) {
-			return { pane: null, agent: null, unread_count: 0, queued_count: 0 };
+			return {
+				pane: null,
+				agent: null,
+				unread_count: 0,
+				queued_count: 0,
+				unread_thread_count: 0,
+				unread_threads: [],
+			};
 		}
 		const agent = this.db.getAgent(callerPane);
-		const unread = this.db.listInbox({ pane: callerPane, unread_only: true, limit: 200, sessionId: agent?.session_id });
-		const queued = this.db.listQueuedPushDeliveries(callerPane);
+		const bound = this.bridge.sessionForPane(callerPane) ?? agent?.session_id;
+		const canReadRoom = bound != null || !this.bridge.hasNamedSessions();
+		const sessionId: SessionId = bound ?? null;
+		const unread = canReadRoom
+			? this.db.listInbox({ pane: callerPane, unread_only: true, limit: 200, sessionId })
+			: [];
+		const queued = canReadRoom ? this.db.listQueuedPushDeliveries(callerPane) : [];
+		const activity = canReadRoom ? this.db.getUnreadActivity(callerPane, sessionId, { maxThreads: 20 }) : null;
+		if (opts.markNoticed && activity && activity.max_rowid > 0) {
+			this.db.markActivityNoticed(callerPane, sessionId, activity.max_rowid);
+		}
 		return {
 			pane: callerPane,
 			agent,
 			unread_count: unread.length,
 			queued_count: queued.length,
+			unread_thread_count: activity?.total_unread_threads ?? 0,
+			unread_threads: activity?.threads ?? [],
 		};
+	}
+
+	readHistory(
+		pane: number | null,
+		sessionId: SessionId,
+		opts: { thread_id?: string; before_message_id?: string; limit?: number } = {},
+	) {
+		const result = this.db.getHistory(sessionId, opts);
+		if (pane !== null && Number.isSafeInteger(pane) && pane > 0) {
+			this.db.markHistoryRead(pane, sessionId, opts, result);
+		}
+		return result;
+	}
+
+	getUnreadActivity(
+		pane: number,
+		requested?: SessionId,
+		opts: {
+			excludeMessageIds?: string[];
+			currentThreadIds?: string[];
+			onlyUnnoticed?: boolean;
+			maxThreads?: number;
+		} = {},
+	): RoomActivitySummary {
+		const sessionId = this.resolveSession(pane, requested);
+		return this.db.getUnreadActivity(pane, sessionId, opts);
+	}
+
+	markActivityNoticed(pane: number, sessionId: SessionId, upToRowid: number): void {
+		this.db.markActivityNoticed(pane, sessionId, upToRowid);
 	}
 
 	private resolveParent(parent: string | number | null, sessionId: SessionId) {
@@ -383,6 +438,7 @@ export class IntercomService {
 		});
 		this.db.setPlacement(pane, parked);
 		this.db.registerAgent(pane, { parent_pane, alias: alias ?? undefined, role: input.role });
+		this.db.initAgentActivityBaseline(pane, sessionId);
 		this.notifyHubChanged();
 		const park_error = wantPark && !parked ? res.park_error ?? "Window did not confirm parking" : undefined;
 		return { pane, session_id: sessionId, parent_pane, parked, park_error, restore_error: res.restore_error, alias, command: command ?? null };

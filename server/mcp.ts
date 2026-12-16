@@ -1,5 +1,6 @@
 import type { AgentAction, IntercomService, SendMessageInput, SpawnAgentInput } from "./service.ts";
-import type { DeliveryPreference, MessageKind } from "./types.ts";
+import { formatRoomActivity } from "./scheduler.ts";
+import type { DeliveryPreference, MessageKind, SessionId } from "./types.ts";
 import { TASK_AGENTS } from "./managed-tasks.ts";
 
 export interface McpToolDef {
@@ -29,7 +30,7 @@ export interface McpCallerContext {
 export const MCP_TOOLS: McpToolDef[] = [
 	{
 		name: "intercom_whoami",
-		description: "Return your detected Tern pane id, registered alias/role, state, cwd, and unread/queued counts.",
+		description: "Return your detected Tern pane id, registered alias/role, state, cwd, unread/queued counts, and unread shared blackboard threads since your last read.",
 		inputSchema: { type: "object", properties: {} },
 	},
 	{
@@ -135,7 +136,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 				delivery: {
 					type: "string",
 					enum: ["auto", "push_when_idle", "push_now", "inbox_only"],
-					description: "Auto submits requests, handoffs and unmatched replies to ACP even while working; other agents wait for idle. Use push_when_idle to defer, or inbox_only to stay silent.",
+					description: "Auto submits actionable @mentions (requests, handoffs, unmatched replies) immediately via push_now to all agents (omp and ACP) even while working. Use push_when_idle to defer, or inbox_only to stay silent.",
 				},
 				thread_id: { type: "string", description: "Existing thread id to continue." },
 				in_reply_to: { type: "string", description: "Message id being answered." },
@@ -157,7 +158,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_history",
-		description: "Read the shared message board in your Tern session, newest first. Includes full messages between peers, broadcasts, room notes and attachments, once per message. from_alive tells whether the original sender pane is still live here (null for non-agent posts). Does not acknowledge deliveries. Pass next_before_message_id as before_message_id until null.",
+		description: "Read the shared blackboard in your Tern session, newest first. Includes full messages between peers, broadcasts, room notes and attachments, once per message. from_alive tells whether the original sender pane is still live here (null for non-agent posts). Marks returned threads read for your unread blackboard activity awareness without acknowledging deliveries. Pass next_before_message_id as before_message_id until null.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -334,6 +335,34 @@ function toolResult(data: unknown, isError = false): { content: Array<{ type: "t
 	};
 }
 
+function withRoomActivity(
+	service: IntercomService,
+	pane: number,
+	sessionId: SessionId,
+	result: { content: Array<{ type: "text"; text: string }>; isError?: boolean },
+	opts: { currentThreadIds?: string[]; excludeMessageIds?: string[] } = {},
+): { content: Array<{ type: "text"; text: string }>; isError?: boolean } {
+	if (result.isError) return result;
+	const activity = service.db.getUnreadActivity(pane, sessionId, {
+		currentThreadIds: opts.currentThreadIds,
+		excludeMessageIds: opts.excludeMessageIds,
+		onlyUnnoticed: true,
+		maxThreads: 5,
+	});
+	const notice = formatRoomActivity(activity, {
+		hasCurrentThread: (opts.currentThreadIds?.length ?? 0) > 0,
+		maxThreads: 5,
+	});
+	if (!notice) return result;
+	if (activity.max_rowid > 0) {
+		service.markActivityNoticed(pane, sessionId, activity.max_rowid);
+	}
+	return {
+		...result,
+		content: [...result.content, { type: "text", text: notice }],
+	};
+}
+
 export async function dispatchMcpTool(
 	service: IntercomService,
 	name: string,
@@ -342,7 +371,7 @@ export async function dispatchMcpTool(
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
 	const callerPane = ctx.pane ?? null;
 	try {
-		if (name === "intercom_whoami") return toolResult(service.whoami(callerPane));
+		if (name === "intercom_whoami") return toolResult(service.whoami(callerPane, { markNoticed: true }));
 		const identity = callerPane ?? (name === "intercom_register" && typeof args.pane === "number" ? args.pane : null);
 		if (identity === null) return toolResult("No Tern pane detected. Register your pane first.", true);
 		const sessionId = service.resolveSession(identity);
@@ -358,7 +387,7 @@ export async function dispatchMcpTool(
 					muted: typeof args.muted === "boolean" ? args.muted : undefined,
 				}, sessionId);
 				ctx.pane = identity;
-				return toolResult(rec);
+				return withRoomActivity(service, identity, sessionId, toolResult(rec));
 			}
 
 			case "intercom_list_agents": {
@@ -366,11 +395,16 @@ export async function dispatchMcpTool(
 					refresh: args.refresh !== false,
 					aliveOnly: args.include_exited !== true,
 				}, sessionId);
-				return toolResult({
-					caller_pane: callerPane,
-					count: agents.length,
-					agents,
-				});
+				return withRoomActivity(
+					service,
+					identity,
+					sessionId,
+					toolResult({
+						caller_pane: callerPane,
+						count: agents.length,
+						agents,
+					}),
+				);
 			}
 
 			case "intercom_read_agent": {
@@ -381,7 +415,7 @@ export async function dispatchMcpTool(
 					lines: typeof args.lines === "number" ? args.lines : undefined,
 					max_chars: typeof args.max_chars === "number" ? args.max_chars : undefined,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_spawn_agent": {
@@ -397,7 +431,7 @@ export async function dispatchMcpTool(
 					parked: args.parked as boolean | undefined,
 					how: args.how as SpawnAgentInput["how"],
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_control_agent": {
@@ -405,7 +439,7 @@ export async function dispatchMcpTool(
 					target: args.target as number | string,
 					action: args.action as AgentAction,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_send": {
@@ -421,37 +455,58 @@ export async function dispatchMcpTool(
 					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
 					in_reply_to: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res), {
+					currentThreadIds: [res.thread_id],
+				});
 			}
 
 			case "intercom_task_read": {
-				return toolResult(service.tasks.read(sessionId, args.message_id, args.step));
+				const res = service.tasks.read(sessionId, args.message_id, args.step);
+				return withRoomActivity(service, identity, sessionId, toolResult(res), {
+					currentThreadIds: [res.thread_id],
+				});
 			}
 
 			case "intercom_history": {
 				if (args.limit !== undefined && typeof args.limit !== "number") throw new Error("Invalid history limit");
 				if (args.thread_id !== undefined && typeof args.thread_id !== "string") throw new Error("Invalid thread id");
 				if (args.before_message_id !== undefined && typeof args.before_message_id !== "string") throw new Error("Invalid history cursor");
-				return toolResult(service.db.getHistory(sessionId, {
+				const res = service.readHistory(identity, sessionId, {
 					limit: args.limit, thread_id: args.thread_id, before_message_id: args.before_message_id,
-				}));
+				});
+				if (args.thread_id) {
+					return withRoomActivity(service, identity, sessionId, toolResult(res), {
+						currentThreadIds: [args.thread_id],
+					});
+				}
+				return toolResult(res);
 			}
 
 			case "intercom_inbox": {
 				const targetPane = typeof args.pane === "number" ? args.pane : callerPane ?? undefined;
+				const threadId = typeof args.thread_id === "string" ? args.thread_id : undefined;
 				const items = service.getInbox({
 					pane: targetPane,
-					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
+					thread_id: threadId,
 					unread_only: args.unread_only !== false,
 					limit: typeof args.limit === "number" ? args.limit : 30,
 				}, sessionId);
-				return toolResult({ pane: targetPane ?? null, count: items.length, messages: items });
+				return withRoomActivity(
+					service,
+					identity,
+					sessionId,
+					toolResult({ pane: targetPane ?? null, count: items.length, messages: items }),
+					{
+						currentThreadIds: threadId ? [threadId] : undefined,
+						excludeMessageIds: targetPane === identity ? items.map((i) => i.message_id) : undefined,
+					},
+				);
 			}
 
 			case "intercom_ack": {
 				const ids = Array.isArray(args.message_ids) ? args.message_ids.map(String) : [];
 				const res = service.ackMessages(ids, callerPane ?? undefined, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_wait_reply": {
@@ -463,7 +518,16 @@ export async function dispatchMcpTool(
 					after_message_id: typeof args.after_message_id === "string" ? args.after_message_id : undefined,
 					timeout_ms: typeof args.timeout_ms === "number" ? args.timeout_ms : 60_000,
 				}, sessionId);
-				return toolResult(item ? { received: true, message: item } : { received: false, timed_out: true });
+				return withRoomActivity(
+					service,
+					identity,
+					sessionId,
+					toolResult(item ? { received: true, message: item } : { received: false, timed_out: true }),
+					{
+						currentThreadIds: [threadId],
+						excludeMessageIds: item ? [item.message_id] : undefined,
+					},
+				);
 			}
 
 			case "intercom_board_open": {
@@ -472,7 +536,7 @@ export async function dispatchMcpTool(
 					how: args.how as "default" | "beside" | "below" | "tab" | "pip" | "preview" | undefined,
 					set_default: args.set_default !== false,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_board_read": {
@@ -482,7 +546,7 @@ export async function dispatchMcpTool(
 					rows: typeof args.rows === "number" ? args.rows : undefined,
 					from: typeof args.from === "number" ? args.from : undefined,
 				}, sessionId);
-				return toolResult(snap);
+				return withRoomActivity(service, identity, sessionId, toolResult(snap));
 			}
 
 			case "intercom_board_add_card": {
@@ -496,7 +560,7 @@ export async function dispatchMcpTool(
 					subtasks: Array.isArray(args.subtasks) ? (args.subtasks as string[]) : undefined,
 					notify: args.notify === true,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_board_update_card": {
@@ -514,7 +578,7 @@ export async function dispatchMcpTool(
 					due: typeof args.due === "string" || args.due === false ? args.due : undefined,
 					notify: args.notify === true,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_board_claim": {
@@ -527,7 +591,7 @@ export async function dispatchMcpTool(
 					lane: typeof args.lane === "string" ? args.lane : undefined,
 					notify_to: typeof args.notify_to === "string" ? args.notify_to : undefined,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_board_lane": {
@@ -539,7 +603,7 @@ export async function dispatchMcpTool(
 					lane: typeof args.lane === "string" ? args.lane : undefined,
 					position: typeof args.position === "number" ? args.position : undefined,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_whiteboard": {
@@ -551,7 +615,7 @@ export async function dispatchMcpTool(
 					query: (args.query as Record<string, unknown> | undefined) ?? undefined,
 					edits: Array.isArray(args.edits) ? (args.edits as Array<Record<string, unknown>>) : undefined,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			case "intercom_dashboard_open": {
@@ -559,7 +623,7 @@ export async function dispatchMcpTool(
 					how: typeof args.how === "string" ? args.how : undefined,
 					focus: typeof args.focus === "boolean" ? args.focus : undefined,
 				}, sessionId);
-				return toolResult(res);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
 			default:
@@ -595,7 +659,7 @@ export async function handleMcpJsonRpc(
 						version: "0.2.0",
 					},
 					instructions:
-						"Tern Intercom connects omp and ACP managed agents in Tern. Use intercom_whoami or intercom_list_agents to discover peers. intercom_send is body-first: a body-only post goes to the shared board with inline @alias/@paneNumber/@all mentions and @task(prompt) spawns, while explicit to/targets stay literal. Use intercom_history for the shared message board, intercom_task_read for managed @task results, intercom_read_agent for live transcripts, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
+						"Tern Intercom is a session-scoped shared blackboard connecting omp and ACP managed agents in Tern. Every message lives on the session's shared board; @alias/@paneNumber/@all mentions tap peers to wake them, while plain posts stay silent notes. Use intercom_whoami or intercom_list_agents to discover peers. Incoming digests and tool responses passively include concise [Blackboard activity] notes when other threads have new posts since your last read; use intercom_history(thread_id) to inspect any thread you choose (which marks it read without acking deliveries), intercom_whoami to list all unread threads, intercom_task_read for managed @task results, intercom_read_agent for live transcripts, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
 				},
 			};
 		}

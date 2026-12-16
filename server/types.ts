@@ -161,6 +161,31 @@ export interface InboxItem {
 	acked_at: number | null;
 }
 
+export interface UnreadThreadSummary {
+	thread_id: string;
+	subject: string | null;
+	unread_count: number;
+	new_since_notice: number;
+	mentioned_count: number;
+	senders: string[];
+	latest_message_id: string;
+	latest_from: string;
+	latest_to: string;
+	latest_kind: MessageKind;
+	latest_preview: string;
+	latest_at: number;
+	in_current_batch?: boolean;
+}
+
+export interface RoomActivitySummary {
+	total_unread_threads: number;
+	total_unread_messages: number;
+	newly_active_threads: number;
+	older_unread_threads: number;
+	max_rowid: number;
+	threads: UnreadThreadSummary[];
+}
+
 export interface IntercomSettings {
 	auto_push_paused: boolean;
 	max_auto_hops: number;

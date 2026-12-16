@@ -20,6 +20,7 @@ local CMD_PREFIX = "plugin." .. PLUGIN_ID .. "."
 local BLOCK_AGENTS = PLUGIN_ID .. ".agents"
 local BLOCK_CHAT = PLUGIN_ID .. ".chat"
 local RESTART_KEY = "intercom.restart"
+local MCP_AUTO_SETUP_KEY = "intercom.mcp_auto_setup"
 local SIDEBAR_RATIO_CHAT_KEY = "intercom.sidebar_ratio.chat"
 local SIDEBAR_RATIO_AGENTS_KEY = "intercom.sidebar_ratio.agents"
 local RECONCILE_MS = 30000
@@ -1610,6 +1611,103 @@ local function flow_restart_companion(cx: WindowCx)
 	cx:toast("info", i18n.t("toast.restarting", nil, "Restarting Intercom companion…"))
 end
 
+local function resolve_bun_bin(): string
+	for _, p in ipairs(util.bun_candidates(tern.getenv, tern.plugin.dir)) do
+		if string.sub(p, 1, 1) == "/" then
+			if tern.fs.exists(p) then
+				return p
+			end
+		else
+			return p
+		end
+	end
+	return "bun"
+end
+
+local function ensure_mcp_configured(cx: WindowCx)
+	local ok_kv, done = pcall(tern.kv.get, MCP_AUTO_SETUP_KEY)
+	if ok_kv and done ~= nil then
+		return
+	end
+	local entry_path = tern.plugin.dir .. "/bin/tern-intercom.ts"
+	if not tern.fs.exists(entry_path) then
+		return
+	end
+	local ok_get, existing = pcall(function()
+		return cx.settings:get("agents.mcp")
+	end)
+	if not ok_get then
+		return
+	end
+	local desired: util.McpServerEntry = {
+		name = PLUGIN_ID,
+		enabled = true,
+		transport = "stdio",
+		command = resolve_bun_bin(),
+		args = { entry_path, "mcp" },
+	}
+	local next_list, changed = util.ensure_mcp_entry(existing, desired)
+	if not changed then
+		pcall(tern.kv.set, MCP_AUTO_SETUP_KEY, 1)
+		return
+	end
+	local ok_set, err = pcall(function()
+		cx.settings:set("agents.mcp", next_list)
+	end)
+	if ok_set then
+		pcall(tern.kv.set, MCP_AUTO_SETUP_KEY, 1)
+		cx:toast("info", i18n.t("toast.mcp_configured", nil, "Intercom MCP configured for Tern ACP agents"))
+	else
+		tern.log.warn("tern-intercom[window]: failed to auto-configure agents.mcp:", tostring(err))
+	end
+end
+
+local function flow_setup_cli_mcp(cx: WindowCx)
+	local entry_path = tern.plugin.dir .. "/bin/tern-intercom.ts"
+	if not tern.fs.exists(entry_path) then
+		cx:toast("error", i18n.t("toast.setup_failed", nil, "Intercom setup failed"), entry_path)
+		return
+	end
+	local argv = { resolve_bun_bin(), entry_path, "setup", "--no-plugin", "--json" }
+	local ok_run, run_err = pcall(function()
+		tern.process.run(argv, { cwd = tern.plugin.dir }, function(res: ProcessResult, fresh_cx: WindowCx?)
+			if unloading or fresh_cx == nil then
+				return
+			end
+			local ok_dec, decoded = pcall(tern.json.decode, res.stdout)
+			if res.status == 0 and ok_dec and type(decoded) == "table" and decoded.ok == true then
+				pcall(tern.kv.set, MCP_AUTO_SETUP_KEY, 1)
+				local parts: { string } = {}
+				if type(decoded.steps) == "table" then
+					for _, s in ipairs(decoded.steps) do
+						if type(s) == "table" and s.step ~= "plugin" then
+							table.insert(parts, tostring(s.step) .. ": " .. tostring(s.status))
+						end
+					end
+				end
+				fresh_cx:toast(
+					"success",
+					i18n.t("toast.setup_complete", nil, "Intercom CLI & MCP setup complete"),
+					if #parts > 0 then table.concat(parts, " · ") else nil
+				)
+			else
+				local detail = util.first_line(res.stderr, 160)
+				if detail == "" then
+					detail = util.first_line(res.stdout, 160)
+				end
+				fresh_cx:toast(
+					"error",
+					i18n.t("toast.setup_failed", nil, "Intercom setup failed"),
+					if detail ~= "" then detail else nil
+				)
+			end
+		end)
+	end)
+	if not ok_run then
+		cx:toast("error", i18n.t("toast.setup_failed", nil, "Intercom setup failed"), tostring(run_err))
+	end
+end
+
 -- Cross-Block Link Router (`tern-intercom://...`) -----------------------------
 
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
@@ -1700,6 +1798,7 @@ tern.on("window_start", function(cx: WindowCx)
 	last_active_at = now_ms()
 	ensure_window_identity(cx)
 	observe_current_session(cx)
+	ensure_mcp_configured(cx)
 	connect_sse()
 	ensure_reconcile_loop()
 end)
@@ -2037,6 +2136,16 @@ tern.command({
 	group = CMD_GROUP,
 	run = function(cx: WindowCx)
 		flow_clear_history(cx)
+	end,
+})
+
+tern.command({
+	id = "setup_cli_mcp",
+	title = i18n.t("commands.setup_cli_mcp", nil, "Intercom: Setup CLI & MCP…"),
+	icon = "plug",
+	group = CMD_GROUP,
+	run = function(cx: WindowCx)
+		flow_setup_cli_mcp(cx)
 	end,
 })
 

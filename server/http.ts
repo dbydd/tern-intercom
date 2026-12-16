@@ -276,6 +276,18 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					return json({ ok: true, count: items.length, messages: items });
 				}
 
+				if (method === "GET" && path === "/api/messages/activity") {
+					const paneStr = url.searchParams.get("pane");
+					const pane = paneStr && /^\d+$/.test(paneStr) ? Number(paneStr) : headerPane ?? undefined;
+					if (pane === undefined) throw new Error("pane or X-Tern-Pane is required");
+					const limitStr = url.searchParams.get("limit");
+					const activity = service.getUnreadActivity(pane, sessionId, {
+						onlyUnnoticed: url.searchParams.get("only_unnoticed") === "1",
+						maxThreads: limitStr && /^\d+$/.test(limitStr) ? Number(limitStr) : undefined,
+					});
+					return json({ ok: true, pane, session_id: sessionId, ...activity });
+				}
+
 				if (method === "POST" && path === "/api/messages/ack") {
 					const body = await readJsonBody<{ pane?: number; message_ids: string[] }>(req);
 					const res = service.ackMessages(body.message_ids ?? [], body.pane ?? headerPane, sessionId);

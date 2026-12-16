@@ -10,6 +10,8 @@
   "scripts": {
     "companion": "bun server/main.ts",
     "mcp": "bun bin/tern-intercom.ts mcp",
+    "setup": "bun bin/tern-intercom.ts setup --link",
+    "setup:check": "bun bin/tern-intercom.ts setup --check",
     "build": "bun build server/main.ts --target=bun --outfile=dist/companion.js",
     "test:server": "bun test tests/server",
     "test:luau": "luau tests/luau/sse_spec.luau && luau tests/luau/util_spec.luau && luau tests/luau/i18n_spec.luau && luau tests/luau/agents_view_spec.luau && luau tests/luau/chat_view_spec.luau && luau tests/luau/rpc_spec.luau",

@@ -189,6 +189,35 @@ function M.companion_candidates(plugin_dir: string): { string }
 	}
 end
 
+export type McpServerEntry = {
+	name: string,
+	enabled: boolean,
+	transport: string,
+	command: string,
+	args: { string },
+}
+
+--- Return a shallow copy of `agents.mcp` with `entry` appended if no entry with the same `name` exists.
+function M.ensure_mcp_entry(existing: any, entry: McpServerEntry): ({ { [string]: any } }, boolean)
+	local out: { { [string]: any } } = {}
+	local present = false
+	if type(existing) == "table" then
+		for _, item in ipairs(existing) do
+			if type(item) == "table" then
+				table.insert(out, item)
+				if item.name == entry.name then
+					present = true
+				end
+			end
+		end
+	end
+	if present then
+		return out, false
+	end
+	table.insert(out, entry)
+	return out, true
+end
+
 --- Map agent preset name to command passed to `cx.agents:start` (PROTOCOL.md §6).
 function M.resolve_agent_command(preset: string?, explicit_command: string?): string?
 	if type(explicit_command) == "string" and M.trim(explicit_command) ~= "" then

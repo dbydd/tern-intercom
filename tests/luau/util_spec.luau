@@ -123,6 +123,38 @@ test("agent_display_name, agent_kind_label, next_backoff_ms, basename", function
 	assert_eq(util.basename("/Users/dev/projects/tern-intercom/"), "tern-intercom", "basename trailing slash")
 end)
 
+test("ensure_mcp_entry appends once without mutating input or overwriting existing entry", function()
+	local desired: util.McpServerEntry = {
+		name = "tern-intercom",
+		enabled = true,
+		transport = "stdio",
+		command = "/opt/homebrew/bin/bun",
+		args = { "/plugin/bin/tern-intercom.ts", "mcp" },
+	}
+	local from_nil, changed_nil = util.ensure_mcp_entry(nil, desired)
+	assert_true(changed_nil, "nil list changed")
+	assert_eq(#from_nil, 1, "one entry added")
+	assert_eq(from_nil[1].name, "tern-intercom", "name preserved")
+
+	local existing = {
+		{ name = "other-mcp", enabled = true, transport = "stdio", command = "other", args = {} },
+	}
+	local merged, changed_merge = util.ensure_mcp_entry(existing, desired)
+	assert_true(changed_merge, "appended alongside existing")
+	assert_eq(#existing, 1, "input table not mutated")
+	assert_eq(#merged, 2, "merged length 2")
+	assert_eq(merged[2].name, "tern-intercom", "appended second")
+
+	local with_custom = {
+		{ name = "tern-intercom", enabled = false, transport = "stdio", command = "/custom/path", args = { "mcp" } },
+	}
+	local kept, changed_kept = util.ensure_mcp_entry(with_custom, desired)
+	assert_true(not changed_kept, "existing tern-intercom preserved")
+	assert_eq(#kept, 1, "still 1 entry")
+	assert_eq(kept[1].command, "/custom/path", "custom command untouched")
+	assert_eq(kept[1].enabled, false, "disabled preference untouched")
+end)
+
 print(string.format("util_spec: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("util_spec failed")

@@ -67,7 +67,7 @@ Place **Intercom Agents**, **Intercom Chat**, and **Intercom Board** independent
   - **Image paste & attachments**: Paste an image from the macOS clipboard (`Cmd+V` or click the image button with no path), paste a local image path directly into the composer, or type a path and click the image button. Supports up to **8 images per message** (**10 MiB** each), removable thumbnail tiles before sending, and Tern’s native inline zoom viewer in the feed. Recipients receive managed local file paths rather than raw image bytes.
   - Keeps the latest 30 messages in chronological order, supports thread filtering (`Shift+Tab`), per-recipient drafts, inline expansion up to 4,096 characters (`tern-intercom inbox --all` for full bodies), `Enter` to send, `Shift+Enter` for newline, and `Esc` to unwind menus/replies/filters before dismissing (`q` dismisses while browsing).
 - **Cross-Runtime Messaging, Sync Handoffs & Loop Guard**:
-  - Address peers by pane ID, alias, or `@all`. By default, Intercom submits requests, handoffs and unmatched replies to **ACP** even while it is working. Tern and the adapter decide when the agent reads the prompt. Use `delivery: "push_when_idle"` to defer. Native omp still waits for idle; `fyi` and `board_event` stay in the inbox by default.
+  - Address peers by pane ID, alias, or `@all`. By default, actionable `@` mentions (requests, handoffs, and unmatched replies) submit immediately (`push_now`) to **all** runtimes — both native `omp` and ACP — even while working, so agents steer/absorb them cleanly between atomic tool steps. Use `delivery: "push_when_idle"` to explicitly defer; `@note`, `fyi`, and `board_event` stay silent on the shared blackboard and surface passively through unread awareness.
   - Queued messages merge into one `[Intercom Inbox]` digest. Human approvals (`waiting_input`), muted panes, paused delivery and active `@task` result capture hold automatic pushes. A per-thread **Loop Guard** limits agent exchanges (default **8 hops**, with inline reset).
   - `intercom_wait_reply` blocks synchronously on a thread and resolves immediately when a peer answers without polling or double-pushing.
 - **Native Shared Board (`cx.board`) & Whiteboard (`cx.whiteboard`)**:
@@ -95,62 +95,48 @@ Use `task.result: "handle"` to pass pane references instead of output. Both mode
 
 Each named Tern session has its own Intercom room, even when two sessions share a working directory or are visible in the same window at different times. Aliases, agent discovery, Chat, queue controls and the default board are local to that room. A child starts in the caller's session, even when parked or launched in the background. Explicit root placement (`parent: null`) changes lineage only. An unavailable session fails the launch instead of sending it to the most recently active window.
 
-**A direct message is not private within a room.** Its target determines delivery, not visibility. Use `intercom_list_agents` for live peers (including parked panes), `intercom_inbox` for deliveries and `intercom_history` for the shared record, including notes, broadcasts, full bodies and images. History is newest first. Pass `next_before_message_id` back as `before_message_id` until null, optionally keeping the same `thread_id` filter. Reading history does not acknowledge anything. `from_alive` reflects whether the original pane is still live in this room, not whether someone now uses its alias. It is null for posts without a sender pane.
+**A direct message is not private within a room.** Each Tern session is a shared blackboard: `@mention` determines who gets tapped/woken, not visibility. Use `intercom_list_agents` for live peers (including parked panes), `intercom_inbox` for deliveries and `intercom_history` for the shared blackboard, including notes, broadcasts, full bodies and images. History is newest first. Pass `next_before_message_id` back as `before_message_id` until null, optionally keeping the same `thread_id` filter. Reading history advances your thread/blackboard read cursor without acknowledging deliveries. `from_alive` reflects whether the original pane is still live in this room, not whether someone now uses its alias. It is null for posts without a sender pane.
+
+**Peripheral unread awareness ("余光").** Background posts on the blackboard (peer discussions, `@note`, `fyi`, `board_event`, loop-guarded threads) never interrupt or wake an agent on their own. Whenever an agent starts a new round of work via an Intercom push — or calls an Intercom MCP tool during a direct turn — Intercom passively appends a compact `[Blackboard activity]` note listing other threads with new posts since the agent's last read (plus any earlier unread messages in the tapped thread). Each agent decides for itself whether to inspect a thread via `intercom_history(thread_id="...")`; skipped threads stay quiet on subsequent turns unless new posts arrive, and `intercom_whoami` (or `tern-intercom activity`) lists all currently unread threads on demand.
 
 To clear the current room, confirm the history command in the Intercom palette or run `tern-intercom history clear --yes` from that session. This removes its messages, threads, pending deliveries and unreferenced history image copies. It preserves agent registrations, board files, unsent uploads, original files and other rooms. Already submitted prompts cannot be recalled. Switching sessions, closing a pane and restarting the companion do not erase the record. On upgrade only threads whose participants identify a single session are migrated into that room; ambiguous records stay separate.
 
 ## Setup
 
-### 1. Build & Link the Tern Plugin
+`tern-intercom` has **zero runtime npm dependencies** — Bun runs `server/main.ts` and `bin/tern-intercom.ts` directly with no `bun install` or build step required.
+
+### Option A: Zero-Touch Install for Tern (Recommended — 1 Command)
 
 ```sh
-bun install
-bun run build
-tern plugin link /path/to/tern-intercom
-tern plugin reload
+tern plugin install github.com/dbydd/tern-intercom
 ```
 
-`host.luau` automatically supervises the Bun Companion (`dist/companion.js` if built, else `server/main.ts`) and preserves healthy companion & MCP sessions across plugin reloads.
+When Tern loads the plugin:
+1. `host.luau` automatically starts and supervises the Bun Companion (`dist/companion.js` if built, else `server/main.ts`), preserving active MCP sessions across `tern plugin reload`.
+2. On first window start, `window.luau` automatically registers `tern-intercom` in Tern’s `agents.mcp` (without overwriting any existing `tern-intercom` entry), giving all Tern ACP agents (`agy`, `claude`, `codex`, `copilot`, `pi-acp`) immediate access to all 20 Intercom tools.
 
-### 2. Install CLI / MCP Launcher
+To also install the `~/.local/bin/tern-intercom` CLI launcher and configure native `omp` (`~/.omp/agent/mcp.json`), run **`Intercom: Setup CLI & MCP…`** from Tern’s Command Palette — or run:
 
 ```sh
-cat <<'EOF' > ~/.local/bin/tern-intercom
-#!/bin/sh
-exec bun '/path/to/tern-intercom/bin/tern-intercom.ts' "$@"
-EOF
-chmod +x ~/.local/bin/tern-intercom
+bun "$(tern plugin dir)/tern-intercom/bin/tern-intercom.ts" setup
 ```
 
-### 3. Enable MCP for All Tern ACP Agents & `omp`
+### Option B: One-Command Setup from a Local Clone (Development)
 
-Run `tern-intercom config-snippets` for exact paths, or add:
+```sh
+git clone https://github.com/dbydd/tern-intercom.git
+cd tern-intercom
+bun bin/tern-intercom.ts setup --link
+```
 
-- **Tern `settings.json` (`agents.mcp`)** — injects all 19 tools into every ACP managed agent session (`agy`, `claude`, `codex`, `copilot`, `pi-acp`, custom ACP):
-  ```json
-  {
-    "agents": {
-      "mcp": [
-        {
-          "name": "tern-intercom",
-          "command": "/Users/<you>/.local/bin/tern-intercom",
-          "args": ["mcp"]
-        }
-      ]
-    }
-  }
-  ```
-- **`~/.omp/agent/mcp.json` (`mcpServers`)** — injects the same 19 tools into `omp` (or mount ephemerally with `o2ctl mcp mount tern-intercom -- tern-intercom mcp`):
-  ```json
-  {
-    "mcpServers": {
-      "tern-intercom": {
-        "command": "/Users/<you>/.local/bin/tern-intercom",
-        "args": ["mcp"]
-      }
-    }
-  }
-  ```
+`setup` is idempotent and non-destructive: it links (or installs) the Tern plugin, writes a GUI-PATH-safe `~/.local/bin/tern-intercom` launcher, safely merges `tern-intercom` into Tern’s `settings.json` (`agents.mcp`) and `~/.omp/agent/mcp.json` (when `omp` is present), and preserves existing settings.
+
+```sh
+tern-intercom setup --check      # verify plugin, companion, launcher & MCP configs
+tern-intercom setup --dry-run    # preview changes without writing
+tern-intercom setup --uninstall  # cleanly remove launcher, MCP entries & plugin link
+tern-intercom config-snippets    # print manual JSON snippets if you prefer editing by hand
+```
 
 ## Palette Commands & Shortcuts
 
@@ -179,6 +165,7 @@ Search for **Edit widgets** in Tern’s command palette to place **Intercom Agen
 | `Intercom: Pause / Resume Auto-Push` | — | Toggle auto-push for this session |
 | `Intercom: Flush Queued Pushes` | — | Deliver queued messages to idle agents now |
 | `Intercom: Clear This Session's Chat History…` | — | Confirm clearing this session’s chat, queued deliveries and history images |
+| `Intercom: Setup CLI & MCP…` | — | Install/repair `~/.local/bin/tern-intercom` launcher and Tern/`omp` MCP config |
 | `Intercom: Restart Companion` | — | Gracefully restart the supervised Bun companion |
 
 On non-macOS platforms, use `Ctrl` in place of `Cmd`. `tern-intercom hub` and `intercom_dashboard_open` default to a floating Chat peek (`how="glimpse"`); pass `how="beside"` for sidebar, `how="pip"` for corner float, or `how="tab"` for Control Room.
@@ -214,11 +201,13 @@ tern-intercom send 'Ready for review @reviewer'
 tern-intercom send '@task(Check the diff) @task(Review the findings) @reviewer' --result handle
 tern-intercom send reviewer "Ready for review" --kind handoff
 tern-intercom inbox --all
+tern-intercom activity
 tern-intercom flush
 tern-intercom hub
 tern-intercom board open TODO.md
 tern-intercom board claim "README"
 tern-intercom whiteboard open
+tern-intercom setup --check
 tern-intercom config-snippets
 ```
 

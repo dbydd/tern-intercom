@@ -461,7 +461,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		return { service, sentRpcs, sync, state };
 	}
 
-	test("auto submits to working ACP only, without draining deferred or silent messages", async () => {
+	test("auto submits to all working agents (omp and ACP), without draining deferred or silent messages", async () => {
 		const { service, sentRpcs, state } = await workingRoom();
 		const route = { from_pane: 10, to: 20 };
 		await service.sendMessage({ ...route, body: "later", delivery: "push_when_idle" });
@@ -470,22 +470,22 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		await service.sendMessage({ ...route, body: "no push", delivery: "inbox_only" });
 		const post = await service.sendMessage({ targets: [10, 20, 30], human: true, body: "change direction" }, 1);
 		expect(post.deliveries).toMatchObject([
-			{ target_pane: 10, mode: "push_when_idle", status: "queued" },
+			{ target_pane: 10, mode: "push_now", status: "delivered" },
 			{ target_pane: 20, mode: "push_now", status: "delivered" },
 			{ target_pane: 30, mode: "push_now", status: "delivered" },
 		]);
-		expect(sentRpcs.map(r => r.params.pane)).toEqual([20, 30]);
+		expect(sentRpcs.map(r => r.params.pane)).toEqual([10, 20, 30]);
 		expect(sentRpcs[0]).toMatchObject({ method: "agents.ask", params: { session_id: 1 } });
 		expect(sentRpcs[0]!.params.text).toContain("1 message(s)");
 		expect(sentRpcs[0]!.params.text).toContain("change direction");
 		await service.sendMessage({ ...route, body: "handover", kind: "handoff" });
 		await service.sendMessage({ ...route, body: "answer", in_reply_to: post.message_id });
-		expect(sentRpcs[2]!.params.text).toContain("handover");
-		expect(sentRpcs[3]!.params.text).toContain("answer");
+		expect(sentRpcs[3]!.params.text).toContain("handover");
+		expect(sentRpcs[4]!.params.text).toContain("answer");
 		await state("idle");
-		expect(sentRpcs).toHaveLength(5);
-		expect(sentRpcs[4]!.params.text).toContain("later");
-		expect(sentRpcs[4]!.params.text).toContain("1 message(s)");
+		expect(sentRpcs).toHaveLength(6);
+		expect(sentRpcs[5]!.params.text).toContain("later");
+		expect(sentRpcs[5]!.params.text).toContain("1 message(s)");
 	});
 
 	test("busy ACP serializes concurrent sends and drains the next digest on acceptance, without an idle edge", async () => {
@@ -790,7 +790,7 @@ describe("Body-first posts and managed tasks", () => {
 		expect(service.getHubSnapshot(1).messages[0]?.body).toBe("备注 foo(bar) @reviewer user@site.org @");
 		const post = await send("请@reviewer 检查，@13 和 @reviewer.");
 		expect(post.deliveries.map((d: { target_pane: number }) => d.target_pane)).toEqual([12, 13]);
-		expect(sentRpcs.map(r => r.params.pane)).toEqual([12]);
+		expect(sentRpcs.map(r => r.params.pane)).toEqual([12, 13]);
 		const reply = await mcp("intercom_send", { in_reply_to: post.message_id, body: "ok" }, 12);
 		expect(reply).toMatchObject({ thread_id: post.thread_id, kind: "reply", deliveries: [{ target_pane: 11 }] });
 		const rerouted = await mcp("intercom_send", { in_reply_to: post.message_id, body: "@peer next" }, 12);
@@ -849,9 +849,10 @@ describe("Body-first posts and managed tasks", () => {
 		await finish(41, "first body");
 		expect(service.getInbox({ pane: 13 })[0]?.body).toContain("pane 41");
 		expect(service.getInbox({ pane: 12 })).toEqual([]);
-		expect(sentRpcs[1]?.params.prompt).toContain("intercom_task_read");
+		expect(sentRpcs[1]).toMatchObject({ method: "agents.ask", params: { pane: 13 } });
+		expect(sentRpcs[2]?.params.prompt).toContain("intercom_task_read");
 		await finish(42, "last body");
-		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.start", "agents.ask"]);
+		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.ask", "agents.start", "agents.ask"]);
 		const delivered = service.getInbox({ pane: 12 })[0]!.body;
 		expect(delivered).toContain("pane 42");
 		expect(delivered).toContain(post.message_id);
@@ -1146,5 +1147,280 @@ describe("HTTP + SSE + Streamable MCP + Stdio Shim end-to-end", () => {
 		expect(whoami.pane).toBe(777);
 		expect(whoami.agent.alias).toBe("omp-e2e");
 		expect(whoami.agent.role).toBe("tester");
+	});
+});
+
+describe("Shared blackboard unread activity awareness", () => {
+	async function blackboardRoom(askHandler?: (req: RpcRequest) => unknown) {
+		const dir = makeTempDir();
+		const running = startCompanionServer({ dataDir: dir, port: 0, heartbeatMs: 0, orphanTimeoutMs: 0, writeServerFile: false });
+		const { service, bridge, db, info } = running;
+		const asks: Array<{ pane: number; text: string }> = [];
+		let nextPane = 50;
+		attachMockWindow(bridge, {
+			windowId: "w1",
+			connId: "c1",
+			panes: [10, 20, 30, 99],
+			lastActiveAt: 100,
+			handler: (req) => {
+				if (req.method === "agents.ask") {
+					if (askHandler) {
+						const out = askHandler(req);
+						asks.push({ pane: Number(req.params.pane), text: String(req.params.text) });
+						return out;
+					}
+					asks.push({ pane: Number(req.params.pane), text: String(req.params.text) });
+					return { delivered: true };
+				}
+				if (req.method === "agents.start") {
+					const pane = nextPane++;
+					return { pane, parked: req.params.parked === true, session_id: req.params.session_id };
+				}
+				return { ok: true };
+			},
+		});
+		await service.handleWindowSync({
+			window_id: "w1",
+			conn_id: "c1",
+			session_id: 1,
+			session_ids: [1, 2],
+			pane_sessions: [
+				{ pane: 10, session: 1 },
+				{ pane: 20, session: 1 },
+				{ pane: 30, session: 1 },
+				{ pane: 99, session: 2 },
+			],
+			agents: [
+				{ pane: 10, session: 1, cwd: dir, state: "idle", command: "tern acp agy" },
+				{ pane: 20, session: 1, cwd: dir, state: "idle", command: "tern acp agy" },
+				{ pane: 30, session: 1, cwd: dir, state: "idle", command: "tern acp agy" },
+				{ pane: 99, session: 2, cwd: dir, state: "idle", command: "tern acp agy" },
+			],
+		});
+		service.registerAgent({ pane: 10, alias: "lead" }, 1);
+		service.registerAgent({ pane: 20, alias: "backend" }, 1);
+		service.registerAgent({ pane: 30, alias: "frontend" }, 1);
+		service.registerAgent({ pane: 99, alias: "other-room" }, 2);
+		const request = (path: string, headers: Record<string, string>) =>
+			fetch(`http://${info.host}:${info.port}${path}`, {
+				headers: { "x-intercom-token": info.token, ...headers },
+			});
+		return { dir, running, service, bridge, db, asks, request };
+	}
+
+	test("piggybacks unread blackboard threads on push without interrupting, respects agent choice, and resurfaces only new updates", async () => {
+		const { running, service, asks, request } = await blackboardRoom();
+		try {
+			// Background activity across 3 threads in room 1 + 1 thread in isolated room 2.
+			const apiThread = await service.sendMessage({ from_pane: 20, to: 10, body: "API v2 schema discussion" }, 1);
+			await service.sendMessage({
+				from_pane: 10,
+				to: 20,
+				thread_id: apiThread.thread_id,
+				in_reply_to: apiThread.message_id,
+				body: "Use snake_case for /v2/users",
+			}, 1);
+			const noteThread = await service.sendMessage({ to: "@note", human: true, body: "Release freeze starts at 18:00" }, 1);
+			const fyiThread = await service.sendMessage({
+				from_pane: 20,
+				to: 30,
+				kind: "fyi",
+				body: "Staging DB seeded with test fixtures",
+			}, 1);
+			await service.sendMessage({ to: "@note", human: true, body: "Secret room 2 note" }, 2);
+
+			// Frontend (pane 30) was NEVER interrupted by any of those 3 threads.
+			expect(asks.filter((a) => a.pane === 30)).toHaveLength(0);
+
+			// Now lead taps @frontend in a new work thread -> frontend receives push + peripheral vision of the 3 other threads.
+			const work = await service.sendMessage({ from_pane: 10, to: 30, body: "Start the login form" }, 1);
+			const feAsks1 = asks.filter((a) => a.pane === 30);
+			expect(feAsks1).toHaveLength(1);
+			const digest1 = feAsks1[0]!.text;
+			expect(digest1).toContain("Start the login form");
+			expect(digest1).toContain("[Blackboard activity — 3 other thread(s) with new messages since your last read]");
+			expect(digest1).toContain(apiThread.thread_id);
+			expect(digest1).toContain("2 new");
+			expect(digest1).toContain("snake_case");
+			expect(digest1).toContain(noteThread.thread_id);
+			expect(digest1).toContain("human -> @note");
+			expect(digest1).toContain(fyiThread.thread_id);
+			expect(digest1).toContain("1 @you");
+			expect(digest1).not.toContain("Secret room 2 note");
+
+			// Frontend chooses to open ONLY apiThread -> marks apiThread read without acking fyi delivery or repeating notice.
+			const opened = await dispatchMcpTool(service, "intercom_history", { thread_id: apiThread.thread_id }, { pane: 30 });
+			expect(opened.content).toHaveLength(1);
+			expect(service.whoami(30).unread_threads.map((t) => t.thread_id).sort()).toEqual(
+				[noteThread.thread_id, fyiThread.thread_id].sort(),
+			);
+
+			// Finish Turn 1 (working -> idle) so Turn 2 starts fresh.
+			await service.handleWindowEvent({ window_id: "w1", conn_id: "c1", session_id: 1, type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "working" } });
+			await service.handleWindowEvent({ window_id: "w1", conn_id: "c1", session_id: 1, type: "agent_state", payload: { pane: 30, session: 1, old: "working", new: "idle" } });
+
+			// Next round of work on work thread with NO new messages in skipped threads -> zero nagging!
+			await service.sendMessage({
+				from_pane: 10,
+				to: 30,
+				thread_id: work.thread_id,
+				body: "Also add email validation",
+			}, 1);
+			const feAsks2 = asks.filter((a) => a.pane === 30);
+			expect(feAsks2).toHaveLength(2);
+			expect(feAsks2[1]!.text).toContain("Also add email validation");
+			expect(feAsks2[1]!.text).not.toContain("[Blackboard activity");
+
+			// Finish Turn 2 -> idle, then noteThread receives a 2nd message -> Turn 3 resurfaces ONLY noteThread!
+			await service.handleWindowEvent({ window_id: "w1", conn_id: "c1", session_id: 1, type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "working" } });
+			await service.handleWindowEvent({ window_id: "w1", conn_id: "c1", session_id: 1, type: "agent_state", payload: { pane: 30, session: 1, old: "working", new: "idle" } });
+
+			await service.sendMessage({
+				from_pane: 20,
+				to: "@note",
+				thread_id: noteThread.thread_id,
+				body: "Moved freeze to 20:00",
+			}, 1);
+			await service.sendMessage({
+				from_pane: 10,
+				to: 30,
+				thread_id: work.thread_id,
+				body: "Push the PR when ready",
+			}, 1);
+			const feAsks3 = asks.filter((a) => a.pane === 30);
+			expect(feAsks3).toHaveLength(3);
+			const digest3 = feAsks3[2]!.text;
+			expect(digest3).toContain("[Blackboard activity — 1 other thread(s) with new messages since your last read (+1 earlier unread)]");
+			expect(digest3).toContain(`${noteThread.thread_id}: 2 unread (1 new)`);
+			expect(digest3).toContain("Moved freeze to 20:00");
+			expect(digest3).not.toContain(apiThread.thread_id);
+			expect(digest3).not.toContain(fyiThread.thread_id);
+
+			// HTTP /api/messages/activity returns full room-scoped unread list and rejects cross-session queries.
+			const actRes = await request("/api/messages/activity", { "x-tern-pane": "30" });
+			expect(actRes.status).toBe(200);
+			const actJson = (await actRes.json()) as { total_unread_threads: number; threads: Array<{ thread_id: string }> };
+			expect(actJson.total_unread_threads).toBe(2);
+			expect(actJson.threads.map((t) => t.thread_id)).toEqual([noteThread.thread_id, fyiThread.thread_id]);
+			expect((await request("/api/messages/activity?pane=99", { "x-tern-pane": "30" })).status).toBe(400);
+		} finally {
+			running.stop();
+		}
+	});
+
+	test("surfaces earlier unread messages in the same thread when tapped, and piggybacks once on MCP calls during direct turns", async () => {
+		const { running, service, asks } = await blackboardRoom();
+		try {
+			// Peers discuss in a thread before tapping frontend.
+			const design = await service.sendMessage({ from_pane: 10, to: 20, body: "Compare SQLite vs JSON for cache" }, 1);
+			await service.sendMessage({
+				from_pane: 20,
+				to: 10,
+				thread_id: design.thread_id,
+				body: "SQLite WAL avoids lock contention",
+			}, 1);
+			// Now lead taps frontend in that SAME thread.
+			await service.sendMessage({
+				from_pane: 10,
+				to: 30,
+				thread_id: design.thread_id,
+				body: "@frontend thoughts on this?",
+			}, 1);
+			const feAsk = asks.find((a) => a.pane === 30)!;
+			expect(feAsk.text).toContain(`2 earlier unread message(s) in ${design.thread_id}`);
+			expect(feAsk.text).toContain("SQLite WAL avoids lock contention");
+
+			// Direct turn (no push to frontend): a new room note arrives, and frontend calls an MCP tool.
+			const side = await service.sendMessage({ to: "@note", human: true, body: "CI runner upgraded to Bun 1.4" }, 1);
+			const listRes = await dispatchMcpTool(service, "intercom_list_agents", { refresh: false }, { pane: 30 });
+			expect(listRes.content).toHaveLength(2);
+			expect(listRes.content[1]!.text).toContain("[Blackboard activity");
+			expect(listRes.content[1]!.text).toContain(side.thread_id);
+			expect(listRes.content[1]!.text).toContain("CI runner upgraded");
+
+			// Immediate second MCP tool call in the same turn does not repeat the notice.
+			const listRes2 = await dispatchMcpTool(service, "intercom_list_agents", { refresh: false }, { pane: 30 });
+			expect(listRes2.content).toHaveLength(1);
+
+			// intercom_whoami still lists all unread threads (both design's earlier unread msgs and side) and does not append a duplicate content[1].
+			const who = await dispatchMcpTool(service, "intercom_whoami", {}, { pane: 30 });
+			expect(who.content).toHaveLength(1);
+			const whoData = JSON.parse(who.content[0]!.text) as { unread_thread_count: number; unread_threads: Array<{ thread_id: string }> };
+			expect(whoData.unread_thread_count).toBe(2);
+			expect(whoData.unread_threads.map((t) => t.thread_id)).toEqual([side.thread_id, design.thread_id]);
+		} finally {
+			running.stop();
+		}
+	});
+
+	test("transient ask refusal preserves unnoticed state, spawn sets baseline, history pagination is exact, and clearHistory + restart work cleanly", async () => {
+		let refuseOnce = true;
+		const { dir, running, service, asks } = await blackboardRoom((req) => {
+			if (req.params.pane === 30 && refuseOnce) {
+				refuseOnce = false;
+				throw new Error("pending prompt");
+			}
+			return { delivered: true };
+		});
+		try {
+			const note1 = await service.sendMessage({ to: "@note", human: true, body: "Pre-existing note 1" }, 1);
+			const note2 = await service.sendMessage({ to: "@note", human: true, body: "Pre-existing note 2" }, 1);
+
+			// Spawned child starts with pre-birth baseline: NOT spammed on first MCP call, still sees all via whoami, and alerted on post-spawn posts.
+			const spawned = await dispatchMcpTool(
+				service,
+				"intercom_spawn_agent",
+				{ cwd: dir, prompt: "Run tests", alias: "worker" },
+				{ pane: 10 },
+			);
+			const childPane = JSON.parse(spawned.content[0]!.text).pane as number;
+			const childFirst = await dispatchMcpTool(service, "intercom_list_agents", { refresh: false }, { pane: childPane });
+			expect(childFirst.content).toHaveLength(1);
+			expect(service.whoami(childPane).unread_thread_count).toBe(2);
+
+			const postBirth = await service.sendMessage({ to: "@note", human: true, body: "New post after spawn" }, 1);
+			const childSecond = await dispatchMcpTool(service, "intercom_list_agents", { refresh: false }, { pane: childPane });
+			expect(childSecond.content).toHaveLength(2);
+			expect(childSecond.content[1]!.text).toContain(postBirth.thread_id);
+
+			// Transient refusal on pane 30 must NOT consume noticed_rowid; flush retry still includes unread blackboard activity.
+			await service.sendMessage({ from_pane: 10, to: 30, body: "Check deployment" }, 1);
+			expect(asks.filter((a) => a.pane === 30)).toHaveLength(0);
+			await service.flushQueued(30, 1);
+			const retried = asks.filter((a) => a.pane === 30);
+			expect(retried).toHaveLength(1);
+			expect(retried[0]!.text).toContain("Check deployment");
+			expect(retried[0]!.text).toContain(postBirth.thread_id);
+			expect(retried[0]!.text).toContain(note2.thread_id);
+			expect(retried[0]!.text).toContain(note1.thread_id);
+
+			// Partial room history page (limit: 1) marks only returned thread read, preserving older unread threads; full room read clears all without acking deliveries.
+			await service.sendMessage({ from_pane: 10, to: 30, kind: "fyi", body: "Keep unacked" }, 1);
+			const beforeReadCount = service.whoami(30).unread_count;
+			await dispatchMcpTool(service, "intercom_history", { limit: 1 }, { pane: 30 });
+			expect(service.whoami(30).unread_thread_count).toBeGreaterThanOrEqual(3);
+			await dispatchMcpTool(service, "intercom_history", { limit: 50 }, { pane: 30 });
+			expect(service.whoami(30).unread_thread_count).toBe(0);
+			expect(service.whoami(30).unread_count).toBe(beforeReadCount);
+
+			// Verify persistence across companion restart.
+			const afterRead = await service.sendMessage({ to: "@note", human: true, body: "Persisted unread note" }, 1);
+			running.stop();
+			const restarted = startCompanionServer({ dataDir: dir, port: 0, heartbeatMs: 0, orphanTimeoutMs: 0, writeServerFile: false });
+			try {
+				expect(restarted.service.whoami(30).unread_threads.map((t) => t.thread_id)).toEqual([afterRead.thread_id]);
+
+				// clearHistory resets read/notice cursors even when SQLite reuses rowid = 1.
+				restarted.service.clearHistory(1);
+				const fresh = await restarted.service.sendMessage({ to: "@note", human: true, body: "Fresh after clear" }, 1);
+				const afterClear = restarted.service.whoami(30);
+				expect(afterClear.unread_thread_count).toBe(1);
+				expect(afterClear.unread_threads[0]!.thread_id).toBe(fresh.thread_id);
+			} finally {
+				restarted.stop();
+			}
+		} finally {
+			running.stop();
+		}
 	});
 });

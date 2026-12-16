@@ -6,15 +6,73 @@ import type { ServerInfo } from "./types.ts";
 export const PLUGIN_ID = "tern-intercom";
 export const PROTOCOL_VERSION = 2;
 
-export function resolveDataDir(env: Record<string, string | undefined> = process.env): string {
-	const override = env.TERN_INTERCOM_DATA?.trim();
+export function resolveTernConfigDir(
+	env: Record<string, string | undefined> = process.env,
+	plat: string = platform(),
+	home: string = homedir(),
+): string {
+	const override = env.TERN_CONFIG_DIR?.trim();
 	if (override) return override;
-	const home = homedir();
-	if (platform() === "darwin") {
-		return join(home, "Library", "Application Support", "Tern", "plugin-data", PLUGIN_ID);
+	if (plat === "darwin") return join(home, "Library", "Application Support", "Tern");
+	if (plat === "win32") return join(env.APPDATA?.trim() || join(home, "AppData", "Roaming"), "Tern");
+	return join(env.XDG_CONFIG_HOME?.trim() || join(home, ".config"), "tern");
+}
+
+export function resolveTernStateDir(
+	env: Record<string, string | undefined> = process.env,
+	plat: string = platform(),
+	home: string = homedir(),
+): string {
+	const override = env.TERN_CONFIG_DIR?.trim();
+	if (override) return override;
+	if (plat === "darwin") return join(home, "Library", "Application Support", "Tern");
+	if (plat === "win32") return join(env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local"), "Tern");
+	return join(env.XDG_STATE_HOME?.trim() || join(home, ".local", "state"), "tern");
+}
+
+export function resolveTernSettingsPath(
+	env: Record<string, string | undefined> = process.env,
+	plat: string = platform(),
+	home: string = homedir(),
+): string {
+	return join(resolveTernConfigDir(env, plat, home), "settings.json");
+}
+
+export function resolveTernPluginsDir(
+	env: Record<string, string | undefined> = process.env,
+	plat: string = platform(),
+	home: string = homedir(),
+): string {
+	return join(resolveTernConfigDir(env, plat, home), "plugins");
+}
+
+export function resolveOmpAgentDir(
+	env: Record<string, string | undefined> = process.env,
+	home: string = homedir(),
+): string {
+	return env.OMP_AGENT_DIR?.trim() || join(home, ".omp", "agent");
+}
+
+export function resolveOmpMcpPath(
+	env: Record<string, string | undefined> = process.env,
+	home: string = homedir(),
+): string {
+	return join(resolveOmpAgentDir(env, home), "mcp.json");
+}
+
+export function resolveDataDir(
+	env: Record<string, string | undefined> = process.env,
+	plat: string = platform(),
+	home: string = homedir(),
+): string {
+	const override = env.TERN_INTERCOM_DATA?.trim() || env.TERN_PLUGIN_DATA?.trim();
+	if (override) return override;
+	const stateDir = join(resolveTernStateDir(env, plat, home), "plugin-data", PLUGIN_ID);
+	if (plat !== "darwin" && plat !== "win32" && !env.TERN_CONFIG_DIR?.trim() && !existsSync(stateDir)) {
+		const legacy = join(env.XDG_DATA_HOME?.trim() || join(home, ".local", "share"), "tern", "plugin-data", PLUGIN_ID);
+		if (existsSync(legacy)) return legacy;
 	}
-	const xdg = env.XDG_DATA_HOME?.trim() || join(home, ".local", "share");
-	return join(xdg, "tern", "plugin-data", PLUGIN_ID);
+	return stateDir;
 }
 
 export function ensureDataDir(dataDir: string): string {

@@ -1,9 +1,15 @@
 import type { IntercomDb } from "./db.ts";
 import type { WindowBridge } from "./bridge.ts";
-import type { AgentRecord, AgentState, DeliveryMode, DeliveryPreference, InboxItem, MessageKind, SessionId } from "./types.ts";
-
-// Tern reports the launcher for managed blocks, or the program for shell-launched chats.
-const acpCommand = /^(?:\S*[/\\])?(?:tern\s+acp|agy|claude|codex|copilot|pi-acp|acp(?::\S+)?)(?:\s|$)/i;
+import type {
+	AgentRecord,
+	AgentState,
+	DeliveryMode,
+	DeliveryPreference,
+	InboxItem,
+	MessageKind,
+	RoomActivitySummary,
+	SessionId,
+} from "./types.ts";
 
 interface InFlightBatch {
 	sessionId: SessionId;
@@ -22,7 +28,72 @@ interface ReplyWaiter {
 	timer: Timer;
 }
 
-export function formatInboxDigest(pane: number, items: InboxItem[]): string {
+export function formatRoomActivity(
+	activity: RoomActivitySummary,
+	opts: { hasCurrentThread?: boolean; maxThreads?: number } = {},
+): string | null {
+	if (activity.newly_active_threads <= 0 || activity.threads.length === 0) return null;
+	const maxThreads = Math.max(1, opts.maxThreads ?? 5);
+	const shown = activity.threads.slice(0, maxThreads);
+	const currentThreads = shown.filter((t) => t.in_current_batch);
+	const otherThreadsCount = activity.newly_active_threads - currentThreads.length;
+
+	let headline: string;
+	if (currentThreads.length > 0 && otherThreadsCount === 0) {
+		const totalEarlier = currentThreads.reduce((sum, t) => sum + t.unread_count, 0);
+		const target = currentThreads.length === 1 ? currentThreads[0]!.thread_id : `${currentThreads.length} thread(s)`;
+		headline = `${totalEarlier} earlier unread message(s) in ${target} since your last read`;
+	} else if (currentThreads.length > 0 && otherThreadsCount > 0) {
+		headline = `earlier unread in ${currentThreads.map((t) => t.thread_id).join(", ")} + ${otherThreadsCount} other thread(s) with new messages since your last read`;
+	} else {
+		const noun = opts.hasCurrentThread ? "other thread(s)" : "thread(s)";
+		headline = `${activity.newly_active_threads} ${noun} with new messages since your last read`;
+	}
+	if (activity.older_unread_threads > 0) {
+		headline += ` (+${activity.older_unread_threads} earlier unread)`;
+	}
+
+	const lines = shown.map((t) => {
+		const primaryCount = t.in_current_batch
+			? `${t.unread_count} earlier unread`
+			: t.unread_count > t.new_since_notice
+				? `${t.unread_count} unread (${t.new_since_notice} new)`
+				: `${t.unread_count} new`;
+		const countParts = [primaryCount];
+		if (t.mentioned_count > 0) {
+			countParts.push(`${t.mentioned_count} @you`);
+		}
+		const who = t.senders.length > 0 ? t.senders.join(", ") : t.latest_from;
+		const subjectNorm = t.subject?.trim() || "";
+		const subjectStem = subjectNorm.replace(/…$/, "");
+		const previewStem = t.latest_preview.replace(/…$/, "");
+		const sameTopic =
+			!subjectNorm ||
+			t.latest_preview.startsWith(subjectStem) ||
+			subjectNorm.startsWith(previewStem);
+		const latestActor = t.latest_to === "@note" ? `${t.latest_from} -> @note` : t.latest_from;
+		const detail = sameTopic
+			? `latest by ${latestActor}: "${t.latest_preview}"`
+			: `topic: "${subjectNorm}" | latest by ${latestActor}: "${t.latest_preview}"`;
+		return `- ${t.thread_id}: ${countParts.join(", ")} (${who}) | ${detail}`;
+	});
+
+	const omitted = activity.newly_active_threads - shown.length;
+	if (omitted > 0) {
+		lines.push(`- ... and ${omitted} more thread(s) with new messages (call intercom_whoami to list all)`);
+	}
+
+	const inspectHint =
+		shown.length === 1 && omitted === 0 && activity.older_unread_threads === 0
+			? `Inspect with intercom_history(thread_id="${shown[0]!.thread_id}") if relevant.`
+			: activity.older_unread_threads > 0
+				? `Inspect any thread with intercom_history(thread_id="...") if relevant, or intercom_whoami to list all unread threads.`
+				: `Inspect any thread with intercom_history(thread_id="...") if relevant.`;
+
+	return `[Blackboard activity — ${headline}]\n${lines.join("\n")}\n${inspectHint}`;
+}
+
+export function formatInboxDigest(pane: number, items: InboxItem[], activity?: RoomActivitySummary): string {
 	const header = `[Intercom Inbox — ${items.length} message(s) for pane ${pane}]`;
 	const sections = items.map((item, idx) => {
 		const sender = item.from_pane ? `${item.from_label} (pane ${item.from_pane})` : item.from_label;
@@ -36,7 +107,10 @@ export function formatInboxDigest(pane: number, items: InboxItem[]): string {
 	const latest = items[items.length - 1]!;
 	const idsList = items.map((i) => `"${i.message_id}"`).join(", ");
 	const footer = `Reply with intercom_send(thread_id="${latest.thread_id}", in_reply_to="${latest.message_id}", body="...") or acknowledge with intercom_ack(message_ids=[${idsList}]).`;
-	return `${header}\n---\n${sections.join("\n---\n")}\n---\n${footer}`;
+	const activityBlock = activity ? formatRoomActivity(activity, { hasCurrentThread: true, maxThreads: 5 }) : null;
+	return activityBlock
+		? `${header}\n---\n${sections.join("\n---\n")}\n---\n${footer}\n---\n${activityBlock}`
+		: `${header}\n---\n${sections.join("\n---\n")}\n---\n${footer}`;
 }
 
 export class DeliveryScheduler {
@@ -152,15 +226,14 @@ export class DeliveryScheduler {
 		if (preference === "push_when_idle") {
 			return { mode: "push_when_idle", skipPushBecauseWaiter: false };
 		}
-		// Auto mode:
+		// Auto mode: actionable @mentions soft-interrupt (push_now) all runtimes uniformly.
 		if (kind === "fyi" || kind === "board_event") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
 		}
 		if (kind === "reply" && this.hasActiveWaiter(threadId, target.pane, target.session_id)) {
 			return { mode: "inbox_only", skipPushBecauseWaiter: true };
 		}
-		const acp = acpCommand.test(target.command?.trim() || target.program || "");
-		return { mode: acp ? "push_now" : "push_when_idle", skipPushBecauseWaiter: false };
+		return { mode: "push_now", skipPushBecauseWaiter: false };
 	}
 
 	private delivered(pane: number, batch: InFlightBatch): void {
@@ -220,7 +293,21 @@ export class DeliveryScheduler {
 		if (this.db.isTaskPane(pane)) return 0;
 
 		const deliveryIds = eligible.map((e) => e.delivery_id);
-		const digest = formatInboxDigest(pane, eligible);
+		const excludeMessageIds: string[] = [];
+		const currentThreadIds: string[] = [];
+		for (const item of eligible) {
+			excludeMessageIds.push(item.message_id);
+			currentThreadIds.push(item.thread_id);
+			const managedRoot = (item.meta as Record<string, unknown>).managed_post;
+			if (typeof managedRoot === "string") excludeMessageIds.push(managedRoot);
+		}
+		const activity = this.db.getUnreadActivity(pane, sessionId, {
+			excludeMessageIds,
+			currentThreadIds,
+			onlyUnnoticed: true,
+			maxThreads: 5,
+		});
+		const digest = formatInboxDigest(pane, eligible, activity);
 
 		const now = Date.now();
 		this.db.markDeliveriesStatus(deliveryIds, "pushing", { incrementAttempts: true, pushedAt: now });
@@ -242,6 +329,9 @@ export class DeliveryScheduler {
 			return 0;
 		}
 		if (this.inFlight.get(pane) !== batch) return 0;
+		if (activity.newly_active_threads > 0 && activity.max_rowid > 0) {
+			this.db.markActivityNoticed(pane, sessionId, activity.max_rowid);
+		}
 		if (batch.working) {
 			// Already working: Tern can accept the prompt without another state transition.
 			this.delivered(pane, batch);
