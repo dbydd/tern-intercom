@@ -135,7 +135,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 				delivery: {
 					type: "string",
 					enum: ["auto", "push_when_idle", "push_now", "inbox_only"],
-					description: "Delivery strategy (default 'auto').",
+					description: "Auto submits requests, handoffs and unmatched replies to ACP even while working; other agents wait for idle. Use push_when_idle to defer, or inbox_only to stay silent.",
 				},
 				thread_id: { type: "string", description: "Existing thread id to continue." },
 				in_reply_to: { type: "string", description: "Message id being answered." },

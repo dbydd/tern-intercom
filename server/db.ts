@@ -719,7 +719,7 @@ export class IntercomDb {
 				attempts = attempts + ?,
 				last_error = CASE WHEN ? THEN ? ELSE last_error END,
 				pushed_at = COALESCE(?, pushed_at)
-			 WHERE id = ?`,
+			 WHERE id = ? AND status <> 'acked'`,
 		);
 		const tx = this.sqlite.transaction(() => {
 			for (const id of ids) {
@@ -748,9 +748,9 @@ export class IntercomDb {
 		})();
 	}
 
-	listQueuedPushDeliveries(pane: number): InboxItem[] {
+	listQueuedPushDeliveries(pane: number, onlyNow = false): InboxItem[] {
 		const rows = this.sqlite
-			.query<Record<string, unknown>, [number]>(
+			.query<Record<string, unknown>, [number, number]>(
 				`SELECT
 					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
 					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
@@ -761,10 +761,10 @@ export class IntercomDb {
 				 JOIN agents a ON a.pane = d.target_pane AND a.session_id IS t.session_id
 				 WHERE d.target_pane = ?
 				   AND d.status = 'queued'
-				   AND d.mode IN ('push_when_idle', 'push_now')
+				   AND (d.mode = 'push_now' OR (? = 0 AND d.mode = 'push_when_idle'))
 				 ORDER BY d.created_at ASC, d.id ASC`,
 			)
-			.all(pane);
+			.all(pane, Number(onlyNow));
 		return rows.map((r) => this.mapInbox(r));
 	}
 

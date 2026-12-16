@@ -1,11 +1,16 @@
 import type { IntercomDb } from "./db.ts";
 import type { WindowBridge } from "./bridge.ts";
-import type { AgentState, DeliveryMode, DeliveryPreference, InboxItem, MessageKind, SessionId } from "./types.ts";
+import type { AgentRecord, AgentState, DeliveryMode, DeliveryPreference, InboxItem, MessageKind, SessionId } from "./types.ts";
+
+// Tern reports the launcher for managed blocks, or the program for shell-launched chats.
+const acpCommand = /^(?:\S*[/\\])?(?:tern\s+acp|agy|claude|codex|copilot|pi-acp|acp(?::\S+)?)(?:\s|$)/i;
 
 interface InFlightBatch {
 	sessionId: SessionId;
 	deliveryIds: number[];
-	timer: Timer;
+	working: boolean;
+	pending: boolean;
+	timer?: Timer;
 }
 
 interface ReplyWaiter {
@@ -136,7 +141,7 @@ export class DeliveryScheduler {
 	resolveDeliveryMode(
 		kind: MessageKind,
 		preference: DeliveryPreference,
-		opts: { threadId: string; targetPane: number; sessionId: SessionId },
+		{ threadId, target }: { threadId: string; target: AgentRecord },
 	): { mode: DeliveryMode; skipPushBecauseWaiter: boolean } {
 		if (preference === "inbox_only") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
@@ -151,79 +156,66 @@ export class DeliveryScheduler {
 		if (kind === "fyi" || kind === "board_event") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
 		}
-		if (kind === "reply" && this.hasActiveWaiter(opts.threadId, opts.targetPane, opts.sessionId)) {
+		if (kind === "reply" && this.hasActiveWaiter(threadId, target.pane, target.session_id)) {
 			return { mode: "inbox_only", skipPushBecauseWaiter: true };
 		}
-		return { mode: "push_when_idle", skipPushBecauseWaiter: false };
+		const acp = acpCommand.test(target.command?.trim() || target.program || "");
+		return { mode: acp ? "push_now" : "push_when_idle", skipPushBecauseWaiter: false };
+	}
+
+	private delivered(pane: number, batch: InFlightBatch): void {
+		clearTimeout(batch.timer);
+		this.inFlight.delete(pane);
+		this.db.markDeliveriesStatus(batch.deliveryIds, "delivered");
+		this.onChange();
+		if (batch.pending) void this.flushPane(pane, { sessionId: batch.sessionId });
 	}
 
 	async onAgentStateChanged(pane: number, newState: AgentState): Promise<void> {
 		const batch = this.inFlight.get(pane);
-		if (batch) {
-			if (newState === "working") {
-				// Confirmed the pushed prompt started a turn; mark delivered and clear inFlight.
-				clearTimeout(batch.timer);
-				this.inFlight.delete(pane);
-				this.db.markDeliveriesStatus(batch.deliveryIds, "delivered");
-				this.onChange();
-				return;
-			}
-			if (newState === "exited") {
-				clearTimeout(batch.timer);
-				this.inFlight.delete(pane);
-				this.db.markDeliveriesStatus(batch.deliveryIds, "failed", { error: "agent exited" });
-				this.onChange();
-				return;
-			}
+		if (batch && newState === "exited") {
+			clearTimeout(batch.timer);
+			this.inFlight.delete(pane);
+			this.db.markDeliveriesStatus(batch.deliveryIds, "failed", { error: "agent exited" });
+			this.onChange();
+			return;
 		}
-
-		if (newState === "idle") {
-			await this.flushPane(pane);
+		if (batch && newState === "working") {
+			// A state event can beat the RPC reply. Never release the pane before admission.
+			batch.working = true;
+			if (batch.timer) this.delivered(pane, batch);
+			return;
 		}
+		if (newState === "idle" || newState === "working") await this.flushPane(pane);
 	}
 
-	async flushAllIdle(sessionId: SessionId, opts: { force?: boolean } = {}): Promise<number> {
+	async flushAll(sessionId: SessionId, opts: { force?: boolean } = {}): Promise<number> {
 		const agents = this.db.listAgents({ aliveOnly: true, sessionId });
 		let pushedCount = 0;
 		for (const agent of agents) {
-			if (agent.state === "idle") {
-				const count = await this.flushPane(agent.pane, { ...opts, sessionId });
-				pushedCount += count;
+			if (agent.state === "idle" || agent.state === "working") {
+				pushedCount += await this.flushPane(agent.pane, { ...opts, sessionId });
 			}
 		}
 		return pushedCount;
 	}
 
-	async flushPane(pane: number, opts: { sessionId?: SessionId; force?: boolean; allowBusyPushNow?: boolean } = {}): Promise<number> {
+	async flushPane(pane: number, opts: { sessionId?: SessionId; force?: boolean } = {}): Promise<number> {
 		const agent = this.db.getAgent(pane);
 		if (!agent || !agent.alive || agent.state === "exited") return 0;
 		const sessionId = agent.session_id;
 		if (opts.sessionId !== undefined && opts.sessionId !== sessionId) return 0;
 
+		const current = this.inFlight.get(pane);
+		if (current) {
+			current.pending = true;
+			return 0;
+		}
 		// NEVER clobber a human approval / question prompt.
 		if (agent.state === "waiting_input") return 0;
-
-		const settings = this.db.getSettings(sessionId);
-		if (!opts.force && (settings.auto_push_paused || agent.muted)) {
-			return 0;
-		}
-
-		if (this.inFlight.has(pane)) {
-			return 0;
-		}
-
-		const queued = this.db.listQueuedPushDeliveries(pane);
-		if (queued.length === 0) return 0;
-
-		// If busy/working, only push_now items are eligible when explicitly allowed.
-		const eligible =
-			agent.state === "idle"
-				? queued
-				: opts.allowBusyPushNow
-					? queued.filter((q) => q.mode === "push_now")
-					: [];
-
+		const eligible = this.db.listQueuedPushDeliveries(pane, agent.state === "working");
 		if (eligible.length === 0) return 0;
+		if (!opts.force && (agent.muted || this.db.getSettings(sessionId).auto_push_paused)) return 0;
 		// Tern suppresses agent_finished when a second prompt is already queued.
 		if (this.db.isTaskPane(pane)) return 0;
 
@@ -233,26 +225,14 @@ export class DeliveryScheduler {
 		const now = Date.now();
 		this.db.markDeliveriesStatus(deliveryIds, "pushing", { incrementAttempts: true, pushedAt: now });
 
-		const timer = setTimeout(() => {
-			const cur = this.inFlight.get(pane);
-			if (cur && cur.deliveryIds[0] === deliveryIds[0]) {
-				this.inFlight.delete(pane);
-				// Assume delivered after safety TTL if ask succeeded (e.g. short turn missed 250ms poll).
-				this.db.markDeliveriesStatus(deliveryIds, "delivered");
-				this.onChange();
-			}
-		}, this.inFlightTtlMs);
-
-		const batch = { sessionId, deliveryIds, timer };
+		const batch: InFlightBatch = { sessionId, deliveryIds, working: agent.state === "working", pending: false };
 		this.inFlight.set(pane, batch);
 		this.onChange();
 
 		try {
 			await this.bridge.callRpc("agents.ask", { pane, text: digest }, { pane, sessionId, timeoutMs: 10_000 });
-			return eligible.length;
 		} catch (err) {
 			if (this.inFlight.get(pane) !== batch) return 0;
-			clearTimeout(timer);
 			this.inFlight.delete(pane);
 			const message = err instanceof Error ? err.message : String(err);
 			// Re-queue if transient (e.g., pending prompt race), fail only if pane vanished.
@@ -261,5 +241,14 @@ export class DeliveryScheduler {
 			this.onChange();
 			return 0;
 		}
+		if (this.inFlight.get(pane) !== batch) return 0;
+		if (batch.working) {
+			// Already working: Tern can accept the prompt without another state transition.
+			this.delivered(pane, batch);
+		} else {
+			// An idle submission holds the pane until work starts, even if the turn is too short to observe.
+			batch.timer = setTimeout(() => this.delivered(pane, batch), this.inFlightTtlMs);
+		}
+		return eligible.length;
 	}
 }

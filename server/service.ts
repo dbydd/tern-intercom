@@ -161,9 +161,9 @@ export class IntercomService {
 		if (sessionId !== null && !isSessionId(sessionId)) throw new Error("Invalid window session");
 		this.bridge.updateSync(payload, sessionId);
 		if (payload.agents) this.syncAgents(windowId, rows);
-		// Include idle background agents without making their panes part of this window's visible session.
+		// Reconcile missed starts and retry refused prompts even if the pane stays busy.
 		for (const row of rows) {
-			if (row.state === "idle" && (sessionId === null || row.session != null)) void this.scheduler.flushPane(row.pane);
+			if (sessionId === null || row.session != null) void this.scheduler.onAgentStateChanged(row.pane, row.state);
 		}
 		this.notifyHubChanged();
 		if (Array.isArray(payload.boards)) {
@@ -344,6 +344,7 @@ export class IntercomService {
 		const sessionId = this.resolveSession(input.pane, requested);
 		const parent_pane = input.parent === undefined ? undefined : this.resolveParent(input.parent, sessionId);
 		const record = this.db.registerAgent(input.pane, { ...input, session_id: sessionId, parent_pane });
+		if (input.muted === false) void this.scheduler.flushPane(input.pane, { sessionId });
 		this.notifyHubChanged();
 		return record;
 	}
@@ -556,12 +557,11 @@ export class IntercomService {
 		});
 
 		const deliveriesOut: SendMessageResult["deliveries"] = [];
-		const panesToFlush = new Set<{ pane: number; allowBusyPushNow: boolean }>();
 
 		for (const target of targets) {
 			const resolvedMode = loopGuarded
 				? { mode: "inbox_only" as const, skipPushBecauseWaiter: false }
-				: this.scheduler.resolveDeliveryMode(kind, pref, { threadId, targetPane: target.pane, sessionId });
+				: this.scheduler.resolveDeliveryMode(kind, pref, { threadId, target });
 
 			const initialStatus = resolvedMode.skipPushBecauseWaiter
 				? "delivered"
@@ -596,12 +596,6 @@ export class IntercomService {
 				this.db.markDeliveriesStatus([delivery.id], "delivered");
 			}
 
-			if (resolvedMode.mode === "push_when_idle" || resolvedMode.mode === "push_now") {
-				if (!resolvedMode.skipPushBecauseWaiter && resolvedWaiters === 0) {
-					panesToFlush.add({ pane: target.pane, allowBusyPushNow: resolvedMode.mode === "push_now" });
-				}
-			}
-
 			deliveriesOut.push({
 				delivery_id: delivery.id,
 				target_pane: target.pane,
@@ -624,10 +618,14 @@ export class IntercomService {
 
 		this.notifyHubChanged();
 
-		// Trigger non-blocking flush for eligible panes and reflect any immediate state change.
-		for (const item of panesToFlush) {
-			await this.scheduler.flushPane(item.pane, { sessionId, allowBusyPushNow: item.allowBusyPushNow });
+		// Targets are unique. A slow pane must not delay the other recipients.
+		const pushes: Promise<number>[] = [];
+		for (const d of deliveriesOut) {
+			if (d.status === "queued" && d.mode !== "inbox_only") {
+				pushes.push(this.scheduler.flushPane(d.target_pane, { sessionId }));
+			}
 		}
+		if (pushes.length) await Promise.all(pushes);
 
 		// Refresh final statuses in response.
 		for (const d of deliveriesOut) {
@@ -715,7 +713,7 @@ export class IntercomService {
 			const pushed = await this.scheduler.flushPane(pane, { sessionId, force: true });
 			return { pushed };
 		}
-		const pushed = await this.scheduler.flushAllIdle(sessionId, { force: true });
+		const pushed = await this.scheduler.flushAll(sessionId, { force: true });
 		return { pushed };
 	}
 
@@ -733,7 +731,7 @@ export class IntercomService {
 		const updated = this.db.updateSettings(patch, sessionId);
 		this.notifyHubChanged();
 		if (patch.auto_push_paused === false) {
-			void this.scheduler.flushAllIdle(sessionId);
+			void this.scheduler.flushAll(sessionId);
 		}
 		return updated;
 	}

@@ -443,7 +443,117 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 });
 
 describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait_reply", () => {
-	test("queues while working, merges into one digest on idle, and never pushes while waiting_input", async () => {
+	async function workingRoom(handler: (req: RpcRequest) => unknown = () => ({ delivered: true })) {
+		const server = startCompanionServer({ dataDir: makeTempDir(), heartbeatMs: 0, orphanTimeoutMs: 0 });
+		runningServers.push(server);
+		const { service, bridge } = server;
+		const scope = { window_id: "acp", conn_id: "acp-1", session_id: 1 };
+		const { sentRpcs } = attachMockWindow(bridge, {
+			windowId: scope.window_id, connId: scope.conn_id, panes: [10, 20, 30], lastActiveAt: 1, handler,
+		});
+		const sync = () => service.handleWindowSync({ ...scope, agents: [
+			{ pane: 10, session: 1, cwd: "/tmp", state: "working", program: "omp" },
+			{ pane: 20, session: 1, cwd: "/tmp", state: "working", command: "tern acp custom", parked: true },
+			{ pane: 30, session: 1, cwd: "/tmp", state: "working", program: "codex" },
+		] });
+		await sync();
+		const state = (value: string) => service.handleWindowEvent({ ...scope, type: "agent_state", payload: { pane: 20, new: value } });
+		return { service, sentRpcs, sync, state };
+	}
+
+	test("auto submits to working ACP only, without draining deferred or silent messages", async () => {
+		const { service, sentRpcs, state } = await workingRoom();
+		const route = { from_pane: 10, to: 20 };
+		await service.sendMessage({ ...route, body: "later", delivery: "push_when_idle" });
+		await service.sendMessage({ ...route, body: "silent", kind: "fyi" });
+		await service.sendMessage({ ...route, body: "board", kind: "board_event" });
+		await service.sendMessage({ ...route, body: "no push", delivery: "inbox_only" });
+		const post = await service.sendMessage({ targets: [10, 20, 30], human: true, body: "change direction" }, 1);
+		expect(post.deliveries).toMatchObject([
+			{ target_pane: 10, mode: "push_when_idle", status: "queued" },
+			{ target_pane: 20, mode: "push_now", status: "delivered" },
+			{ target_pane: 30, mode: "push_now", status: "delivered" },
+		]);
+		expect(sentRpcs.map(r => r.params.pane)).toEqual([20, 30]);
+		expect(sentRpcs[0]).toMatchObject({ method: "agents.ask", params: { session_id: 1 } });
+		expect(sentRpcs[0]!.params.text).toContain("1 message(s)");
+		expect(sentRpcs[0]!.params.text).toContain("change direction");
+		await service.sendMessage({ ...route, body: "handover", kind: "handoff" });
+		await service.sendMessage({ ...route, body: "answer", in_reply_to: post.message_id });
+		expect(sentRpcs[2]!.params.text).toContain("handover");
+		expect(sentRpcs[3]!.params.text).toContain("answer");
+		await state("idle");
+		expect(sentRpcs).toHaveLength(5);
+		expect(sentRpcs[4]!.params.text).toContain("later");
+		expect(sentRpcs[4]!.params.text).toContain("1 message(s)");
+	});
+
+	test("busy ACP serializes concurrent sends and drains the next digest on acceptance, without an idle edge", async () => {
+		const gate = Promise.withResolvers<void>();
+		const { service, sentRpcs, sync } = await workingRoom(async () => {
+			await gate.promise;
+			return { delivered: true };
+		});
+		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body });
+		const first = send("initial");
+		await sync(); // A repeated working snapshot must not confirm an outstanding RPC.
+		await send("second");
+		await send("third");
+		expect(sentRpcs).toHaveLength(1);
+		gate.resolve();
+		expect((await first).deliveries[0]!.status).toBe("delivered");
+		expect(sentRpcs).toHaveLength(2);
+		const text = String(sentRpcs[1]!.params.text);
+		expect(text).toContain("2 message(s)");
+		expect(text).toMatch(/second[\s\S]*third/);
+		expect(text).not.toContain("initial");
+	});
+
+	test("approval, pause and mute hold busy deliveries; resuming does not need idle", async () => {
+		const { service, sentRpcs, state } = await workingRoom();
+		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body });
+		await state("waiting_input");
+		await send("after approval");
+		expect(await service.flushQueued(20)).toEqual({ pushed: 0 });
+		expect(sentRpcs).toHaveLength(0);
+		await state("working");
+		expect(sentRpcs[0]!.params.text).toContain("after approval");
+		await service.controlAgent({ target: 20, action: "mute" }, 1);
+		await send("unmute");
+		expect(sentRpcs).toHaveLength(1);
+		await service.controlAgent({ target: 20, action: "unmute" }, 1);
+		expect(sentRpcs[1]!.params.text).toContain("unmute");
+		service.updateSettings({ auto_push_paused: true }, 1);
+		await send("resume");
+		expect(sentRpcs).toHaveLength(2);
+		service.updateSettings({ auto_push_paused: false }, 1);
+		await Promise.resolve();
+		expect(sentRpcs[2]!.params.text).toContain("resume");
+	});
+
+	test("a refused busy push retries on working sync; replies to a waiter never prompt", async () => {
+		let refused = false;
+		const { service, sentRpcs, sync } = await workingRoom(() => {
+			if (!refused) {
+				refused = true;
+				throw new Error("pending prompt");
+			}
+			return { delivered: true };
+		});
+		const route = { from_pane: 10, to: 20 };
+		const result = await service.sendMessage({ ...route, body: "retry this" });
+		expect(result.deliveries[0]!.status).toBe("queued");
+		await sync();
+		expect(sentRpcs).toHaveLength(2);
+		expect(sentRpcs[1]!.params.text).toContain("retry this");
+		const waiting = service.waitReply({ pane: 20, thread_id: result.thread_id, after_message_id: result.message_id });
+		await service.sendMessage({ ...route, body: "direct response", in_reply_to: result.message_id });
+		expect((await waiting)?.body).toBe("direct response");
+		await sync();
+		expect(sentRpcs).toHaveLength(2);
+	});
+
+	test("explicit push_when_idle merges into one digest and never pushes while waiting_input", async () => {
 		const dir = makeTempDir();
 		const db = new IntercomDb(join(dir, "intercom.sqlite"));
 		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
@@ -475,9 +585,9 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		service.registerAgent({ pane: 10, alias: "omp-left" });
 		service.registerAgent({ pane: 20, alias: "agy-right" });
 
-		// Send two actionable requests while pane 20 is working -> queued, not pushed yet.
-		await service.sendMessage({ from_pane: 10, to: "agy-right", body: "First task" });
-		await service.sendMessage({ from_pane: 10, to: "agy-right", body: "Second task" });
+		const deferred = { from_pane: 10, to: "agy-right", delivery: "push_when_idle" as const };
+		await service.sendMessage({ ...deferred, body: "First task" });
+		await service.sendMessage({ ...deferred, body: "Second task" });
 		expect(asks.length).toBe(0);
 
 		// Transition to waiting_input -> STILL must NOT push!

@@ -79,7 +79,7 @@ Commands:
   history clear --yes                              Delete this Tern session's chat and pending messages
   spawn <cwd> <prompt...> [--agent omp|agy|...] [--alias A] [--how split|tab] [--parent <alias|id|none>] [--visible|--parked]
   park <alias|id> | unpark <alias|id>              Move an agent into or out of the parked deck
-  flush [--pane N]                                 Flush queued deliveries to idle panes
+  flush [--pane N]                                 Flush eligible deliveries (busy panes: push_now only)
   hub                                              Peek at Intercom Chat or focus it if open
   board open <path> | read [board] | add <lane> <text> | claim <match>
   whiteboard open | read

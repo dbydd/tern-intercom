@@ -252,13 +252,14 @@ Failure:
 ### 3.2 Delivery & Loop-Guard Rules
 
 1. **Default Delivery Policy (`delivery = "auto"`)**:
-   - `request`, `handoff` → `push_when_idle`
-   - `reply` → if target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve that waiter immediately and mark delivery `delivered` (do NOT double-prompt); otherwise `push_when_idle`.
+   - `request`, `handoff` → `push_now` for ACP targets (including working panes), `push_when_idle` for native omp or unidentified targets. Explicit delivery overrides this choice.
+   - `reply` → if the target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve it immediately and mark delivery `delivered` without a second prompt; otherwise use the same rule as `request`.
    - `fyi`, `board_event` → `inbox_only` (stored in the inbox and shown in Chat without interrupting the recipient).
 2. **Per-Pane Serial Lock & Waiting-Input Protection**:
    - Never call `cx.agents:ask` when target `state == "waiting_input"` (user approval/question active) or `state == "exited"`.
-   - Never call `cx.agents:ask` when target `muted == true` or global `auto_push_paused == true` (items remain `queued` until unmuted or manually flushed).
-   - At most one `pushing` batch per pane (`in_flight` lock released when `agent_state` transitions to `working`, or after `12s` safety timeout; next queued batch waits until `agent_state == "idle"`).
+   - Mute and session pause hold automatic pushes until unmuted, resumed or manually flushed. Managed task panes hold all pushes until result capture finishes.
+   - One `agents.ask` at a time per pane. While `working` only `push_now` is eligible. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. This confirms submission, not when the adapter reads it. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
+   - A transient refusal leaves the batch queued for the next state change or window sync, including while working. Resuming delivery and unmuting also flush eligible messages.
    - Multiple `queued` deliveries for the same pane collapse into ONE structured prompt:
      ```text
      [Intercom Inbox — 2 message(s) for pane 56938381443096]
@@ -377,7 +378,7 @@ All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent reques
 | `/api/messages/ack` | `POST` | `{ pane?: number, message_ids: string[] }` |
 | `/api/messages/wait` | `POST` | `{ pane?: number, thread_id: string, after_message_id?: string, timeout_ms?: number }` |
 | `/api/history/clear` | `POST` | `{ confirm: true }` for the caller’s named session only; deletes threads, messages and deliveries, cancels waiters and pending pushes, increments `history_revision`, reclaims unreferenced managed history files. Returns counts and `attachment_errors`. |
-| `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt queued deliveries for idle pane(s) |
+| `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt eligible deliveries (only `push_now` while working) |
 | `/api/settings` | `POST` | `{ auto_push_paused?, max_auto_hops?, default_board_path?, reset_thread_id? }` |
 | `/api/board/list` | `GET` | List open/discovered Tern boards |
 | `/api/board/open` | `POST` | `{ path: string, how?, set_default?: boolean }` |
