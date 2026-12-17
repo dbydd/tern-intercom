@@ -461,40 +461,51 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		return { service, sentRpcs, sync, state };
 	}
 
-	test("auto submits to all working agents (omp and ACP), without draining deferred or silent messages", async () => {
+	test("auto queues actionable messages until idle across all runtimes (omp and ACP), while explicit push_now submits immediately", async () => {
 		const { service, sentRpcs, state } = await workingRoom();
 		const route = { from_pane: 10, to: 20 };
-		await service.sendMessage({ ...route, body: "later", delivery: "push_when_idle" });
+		await service.sendMessage({ ...route, body: "later" });
 		await service.sendMessage({ ...route, body: "silent", kind: "fyi" });
 		await service.sendMessage({ ...route, body: "board", kind: "board_event" });
 		await service.sendMessage({ ...route, body: "no push", delivery: "inbox_only" });
 		const post = await service.sendMessage({ targets: [10, 20, 30], human: true, body: "change direction" }, 1);
 		expect(post.deliveries).toMatchObject([
-			{ target_pane: 10, mode: "push_now", status: "delivered" },
-			{ target_pane: 20, mode: "push_now", status: "delivered" },
-			{ target_pane: 30, mode: "push_now", status: "delivered" },
+			{ target_pane: 10, mode: "push_when_idle", status: "queued" },
+			{ target_pane: 20, mode: "push_when_idle", status: "queued" },
+			{ target_pane: 30, mode: "push_when_idle", status: "queued" },
 		]);
-		expect(sentRpcs.map(r => r.params.pane)).toEqual([10, 20, 30]);
-		expect(sentRpcs[0]).toMatchObject({ method: "agents.ask", params: { session_id: 1 } });
+		expect(sentRpcs).toHaveLength(0);
+
+		// Explicit push_now submits immediately while working without draining queued push_when_idle or silent messages.
+		const urgent = await service.sendMessage({ ...route, body: "urgent now", delivery: "push_now" });
+		expect(urgent.deliveries[0]).toMatchObject({ mode: "push_now", status: "delivered" });
+		expect(sentRpcs).toHaveLength(1);
+		expect(sentRpcs[0]).toMatchObject({ method: "agents.ask", params: { pane: 20, session_id: 1 } });
 		expect(sentRpcs[0]!.params.text).toContain("1 message(s)");
-		expect(sentRpcs[0]!.params.text).toContain("change direction");
+		expect(sentRpcs[0]!.params.text).toContain("urgent now");
+
 		await service.sendMessage({ ...route, body: "handover", kind: "handoff" });
 		await service.sendMessage({ ...route, body: "answer", in_reply_to: post.message_id });
-		expect(sentRpcs[3]!.params.text).toContain("handover");
-		expect(sentRpcs[4]!.params.text).toContain("answer");
+		expect(sentRpcs).toHaveLength(1);
+
+		// On idle, all queued push_when_idle messages merge into ONE digest; silent messages stay in inbox.
 		await state("idle");
-		expect(sentRpcs).toHaveLength(6);
-		expect(sentRpcs[5]!.params.text).toContain("later");
-		expect(sentRpcs[5]!.params.text).toContain("1 message(s)");
+		expect(sentRpcs).toHaveLength(2);
+		const merged = String(sentRpcs[1]!.params.text);
+		expect(merged).toContain("4 message(s)");
+		expect(merged).toContain("later");
+		expect(merged).toContain("change direction");
+		expect(merged).toContain("handover");
+		expect(merged).toContain("answer");
 	});
 
-	test("busy ACP serializes concurrent sends and drains the next digest on acceptance, without an idle edge", async () => {
+	test("explicit push_now while busy serializes concurrent sends and drains the next digest on acceptance, without an idle edge", async () => {
 		const gate = Promise.withResolvers<void>();
 		const { service, sentRpcs, sync } = await workingRoom(async () => {
 			await gate.promise;
 			return { delivered: true };
 		});
-		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body });
+		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body, delivery: "push_now" });
 		const first = send("initial");
 		await sync(); // A repeated working snapshot must not confirm an outstanding RPC.
 		await send("second");
@@ -509,9 +520,9 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		expect(text).not.toContain("initial");
 	});
 
-	test("approval, pause and mute hold busy deliveries; resuming does not need idle", async () => {
+	test("approval, pause and mute hold explicit busy push_now deliveries; resuming does not need idle", async () => {
 		const { service, sentRpcs, state } = await workingRoom();
-		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body });
+		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body, delivery: "push_now" });
 		await state("waiting_input");
 		await send("after approval");
 		expect(await service.flushQueued(20)).toEqual({ pushed: 0 });
@@ -531,7 +542,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		expect(sentRpcs[2]!.params.text).toContain("resume");
 	});
 
-	test("a refused busy push retries on working sync; replies to a waiter never prompt", async () => {
+	test("a refused explicit busy push_now retries on working sync; replies to a waiter never prompt", async () => {
 		let refused = false;
 		const { service, sentRpcs, sync } = await workingRoom(() => {
 			if (!refused) {
@@ -541,7 +552,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 			return { delivered: true };
 		});
 		const route = { from_pane: 10, to: 20 };
-		const result = await service.sendMessage({ ...route, body: "retry this" });
+		const result = await service.sendMessage({ ...route, body: "retry this", delivery: "push_now" });
 		expect(result.deliveries[0]!.status).toBe("queued");
 		await sync();
 		expect(sentRpcs).toHaveLength(2);
@@ -790,7 +801,7 @@ describe("Body-first posts and managed tasks", () => {
 		expect(service.getHubSnapshot(1).messages[0]?.body).toBe("备注 foo(bar) @reviewer user@site.org @");
 		const post = await send("请@reviewer 检查，@13 和 @reviewer.");
 		expect(post.deliveries.map((d: { target_pane: number }) => d.target_pane)).toEqual([12, 13]);
-		expect(sentRpcs.map(r => r.params.pane)).toEqual([12, 13]);
+		expect(sentRpcs.map(r => r.params.pane)).toEqual([12]);
 		const reply = await mcp("intercom_send", { in_reply_to: post.message_id, body: "ok" }, 12);
 		expect(reply).toMatchObject({ thread_id: post.thread_id, kind: "reply", deliveries: [{ target_pane: 11 }] });
 		const rerouted = await mcp("intercom_send", { in_reply_to: post.message_id, body: "@peer next" }, 12);
@@ -849,10 +860,9 @@ describe("Body-first posts and managed tasks", () => {
 		await finish(41, "first body");
 		expect(service.getInbox({ pane: 13 })[0]?.body).toContain("pane 41");
 		expect(service.getInbox({ pane: 12 })).toEqual([]);
-		expect(sentRpcs[1]).toMatchObject({ method: "agents.ask", params: { pane: 13 } });
-		expect(sentRpcs[2]?.params.prompt).toContain("intercom_task_read");
+		expect(sentRpcs[1]?.params.prompt).toContain("intercom_task_read");
 		await finish(42, "last body");
-		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.ask", "agents.start", "agents.ask"]);
+		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.start", "agents.ask"]);
 		const delivered = service.getInbox({ pane: 12 })[0]!.body;
 		expect(delivered).toContain("pane 42");
 		expect(delivered).toContain(post.message_id);

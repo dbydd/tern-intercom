@@ -254,8 +254,8 @@ Failure:
 ### 3.2 Delivery & Loop-Guard Rules
 
 1. **Default Delivery Policy (`delivery = "auto"`)**:
-   - `request`, `handoff` → `push_now` uniformly for all targets (both native `omp` and ACP, including working panes), letting agents absorb incoming `@` mentions between atomic tool steps. Explicit `delivery` overrides this choice.
-   - `reply` → if the target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve it immediately and mark delivery `delivered` without a second prompt; otherwise `push_now`.
+   - `request`, `handoff` → `push_when_idle` uniformly for all targets (both native `omp` and ACP), merging concurrent messages into one digest once the target is idle and avoiding Tern's single-slot pending-prompt contention while working. Explicit `delivery` (`push_now`, `inbox_only`) overrides this choice.
+   - `reply` → if the target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve it immediately and mark delivery `delivered` without a second prompt; otherwise `push_when_idle`.
    - `fyi`, `board_event` → `inbox_only` (recorded on the shared blackboard without waking the recipient; surfaced passively via blackboard unread awareness).
 2. **Per-Pane Serial Lock & Waiting-Input Protection**:
    - Never call `cx.agents:ask` when target `state == "waiting_input"` (user approval/question active) or `state == "exited"`.

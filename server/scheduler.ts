@@ -226,14 +226,15 @@ export class DeliveryScheduler {
 		if (preference === "push_when_idle") {
 			return { mode: "push_when_idle", skipPushBecauseWaiter: false };
 		}
-		// Auto mode: actionable @mentions soft-interrupt (push_now) all runtimes uniformly.
+		// Auto mode: queue actionable @mentions until idle (push_when_idle) across all runtimes.
+		// Tern's cx.agents:ask uses a single-slot pending prompt queue that can wedge if called while working.
 		if (kind === "fyi" || kind === "board_event") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
 		}
 		if (kind === "reply" && this.hasActiveWaiter(threadId, target.pane, target.session_id)) {
 			return { mode: "inbox_only", skipPushBecauseWaiter: true };
 		}
-		return { mode: "push_now", skipPushBecauseWaiter: false };
+		return { mode: "push_when_idle", skipPushBecauseWaiter: false };
 	}
 
 	private delivered(pane: number, batch: InFlightBatch): void {
