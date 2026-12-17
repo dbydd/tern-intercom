@@ -68,7 +68,6 @@ export interface SendMessageResult {
 	thread_id: string;
 	kind: MessageKind;
 	to_target: string;
-	loop_guarded: boolean;
 	deliveries: Array<{
 		delivery_id: number;
 		target_pane: number;
@@ -572,7 +571,6 @@ export class IntercomService {
 		if (!body && !attachments?.length) throw new Error("body or attachment is required");
 
 		const pref: DeliveryPreference = input.delivery ?? "auto";
-		const settings = this.db.getSettings(sessionId);
 
 		// Determine sender label.
 		const senderAgent = input.from_pane ? this.db.getAgent(input.from_pane) : null;
@@ -614,23 +612,13 @@ export class IntercomService {
 			}
 		}
 		const kind: MessageKind = input.kind ?? (toRaw === "@note" ? "fyi" : input.in_reply_to ? "reply" : "request");
-		// Resolve or create thread + apply Loop Guard.
+		// Resolve or create thread.
 		const replyThread = input.in_reply_to ? this.db.messageThread(input.in_reply_to, sessionId) : undefined;
 		if (input.in_reply_to && (!replyThread || (input.thread_id && input.thread_id.trim() !== replyThread))) {
 			throw new Error("Reply must refer to a message in the same session and thread");
 		}
 		const threadId = input.thread_id?.trim() || replyThread || makeId("thr");
-		const thread = this.db.ensureThread(threadId, body.slice(0, 80), Date.now(), sessionId);
-
-		let loopGuarded = false;
-		if (input.human) {
-			this.db.resetThreadLoopGuard(threadId, sessionId);
-		} else if (kind !== "fyi" && kind !== "board_event" && pref !== "inbox_only") {
-			const updatedThread = this.db.incrementThreadHops(thread, settings.max_auto_hops);
-			if (updatedThread.loop_guarded) {
-				loopGuarded = true;
-			}
-		}
+		this.db.ensureThread(threadId, body.slice(0, 80), Date.now(), sessionId);
 
 		const msg = this.db.createMessage({
 			thread_id: threadId,
@@ -650,19 +638,11 @@ export class IntercomService {
 		const deliveriesOut: SendMessageResult["deliveries"] = [];
 
 		for (const target of targets) {
-			const resolvedMode = loopGuarded
-				? { mode: "inbox_only" as const, skipPushBecauseWaiter: false }
-				: this.scheduler.resolveDeliveryMode(kind, pref, { threadId, target });
-
-			const initialStatus = resolvedMode.skipPushBecauseWaiter
-				? "delivered"
-				: loopGuarded
-					? "suppressed"
-					: "queued";
+			const resolvedMode = this.scheduler.resolveDeliveryMode(kind, pref, { threadId, target });
+			const initialStatus = resolvedMode.skipPushBecauseWaiter ? "delivered" : "queued";
 
 			if (resolvedMode.mode !== "inbox_only") this.tasks.adopt(target.pane);
 			const delivery = this.db.createDelivery(msg.id, target.pane, resolvedMode.mode, initialStatus);
-
 
 			const inboxItem: InboxItem = {
 				message_id: msg.id,
@@ -678,7 +658,6 @@ export class IntercomService {
 				meta: msg.meta,
 				mode: delivery.mode,
 				status: delivery.status,
-				loop_guarded: loopGuarded,
 				created_at: msg.created_at,
 				pushed_at: delivery.pushed_at,
 				acked_at: delivery.acked_at,
@@ -697,16 +676,6 @@ export class IntercomService {
 				status: resolvedWaiters > 0 ? "delivered" : delivery.status,
 				resolved_waiters: resolvedWaiters,
 			});
-		}
-
-		if (loopGuarded && this.bridge.connectionCount() > 0) {
-			void this.bridge
-				.callRpc("ui.toast", {
-					level: "info",
-					text: `Intercom loop guard triggered on ${threadId}`,
-					sub: `Auto-push downgraded to inbox_only after ${settings.max_auto_hops} hops.`,
-				}, { sessionId })
-				.catch(() => {});
 		}
 
 		this.notifyHubChanged();
@@ -734,7 +703,6 @@ export class IntercomService {
 			thread_id: threadId,
 			kind,
 			to_target: toRaw,
-			loop_guarded: loopGuarded,
 			deliveries: deliveriesOut,
 			...(plan ? { task: await this.tasks.start(plan, msg) } : {}),
 		};
@@ -850,13 +818,8 @@ export class IntercomService {
 
 	updateSettings(patch: {
 		auto_push_paused?: boolean;
-		max_auto_hops?: number;
 		default_board_path?: string | null;
-		reset_thread_id?: string;
 	}, sessionId: SessionId = null): IntercomSettings {
-		if (patch.reset_thread_id && !this.db.resetThreadLoopGuard(patch.reset_thread_id, sessionId)) {
-			throw new Error("Unknown thread in this session");
-		}
 		const updated = this.db.updateSettings(patch, sessionId);
 		this.notifyHubChanged();
 		if (patch.auto_push_paused === false) {

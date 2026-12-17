@@ -100,13 +100,11 @@ export class IntercomDb {
 				id TEXT PRIMARY KEY,
 				session_id INTEGER,
 				subject TEXT,
-				auto_hops INTEGER NOT NULL DEFAULT 0,
-				loop_guarded INTEGER NOT NULL DEFAULT 0,
 				created_at INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL
 			);
 
-			CREATE INDEX IF NOT EXISTS idx_threads_session ON threads(session_id, loop_guarded);
+			CREATE INDEX IF NOT EXISTS idx_threads_session ON threads(session_id);
 			CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, session_id INTEGER);
 			CREATE TABLE IF NOT EXISTS messages (
 				id TEXT PRIMARY KEY,
@@ -226,9 +224,9 @@ export class IntercomDb {
 
 	getSettings(sessionId: SessionId = null): IntercomSettings {
 		const prefix = this.settingsPrefix(sessionId);
-		const rows = this.sqlite.query<{ key: string; value_json: string }, [string, string, string]>(
-			"SELECT key, value_json FROM settings WHERE key IN (?, ?, ?)",
-		).all(prefix + "auto_push_paused", prefix + "max_auto_hops", prefix + "default_board_path");
+		const rows = this.sqlite.query<{ key: string; value_json: string }, [string, string]>(
+			"SELECT key, value_json FROM settings WHERE key IN (?, ?)",
+		).all(prefix + "auto_push_paused", prefix + "default_board_path");
 		const map = new Map<string, unknown>();
 		for (const row of rows) {
 			try {
@@ -239,10 +237,6 @@ export class IntercomDb {
 		}
 		return {
 			auto_push_paused: map.get("auto_push_paused") === true,
-			max_auto_hops:
-				typeof map.get("max_auto_hops") === "number" && (map.get("max_auto_hops") as number) > 0
-					? Math.floor(map.get("max_auto_hops") as number)
-					: 8,
 			default_board_path:
 				typeof map.get("default_board_path") === "string" && (map.get("default_board_path") as string).length > 0
 					? (map.get("default_board_path") as string)
@@ -257,10 +251,6 @@ export class IntercomDb {
 		);
 		if (patch.auto_push_paused !== undefined) {
 			stmt.run(prefix + "auto_push_paused", JSON.stringify(Boolean(patch.auto_push_paused)));
-		}
-		if (patch.max_auto_hops !== undefined) {
-			const hops = Math.max(1, Math.min(100, Math.floor(patch.max_auto_hops)));
-			stmt.run(prefix + "max_auto_hops", JSON.stringify(hops));
 		}
 		if (patch.default_board_path !== undefined) {
 			stmt.run(prefix + "default_board_path", JSON.stringify(patch.default_board_path));
@@ -692,8 +682,6 @@ export class IntercomDb {
 			id: String(row.id),
 			session_id: row.session_id == null ? null : Number(row.session_id),
 			subject: (row.subject as string | null) ?? null,
-			auto_hops: Number(row.auto_hops ?? 0),
-			loop_guarded: Number(row.loop_guarded ?? 0) !== 0,
 			created_at: Number(row.created_at ?? 0),
 			updated_at: Number(row.updated_at ?? 0),
 		};
@@ -709,29 +697,10 @@ export class IntercomDb {
 		}
 		this.sqlite
 			.query(
-				"INSERT INTO threads (id, subject, auto_hops, loop_guarded, created_at, updated_at, session_id) VALUES (?, ?, 0, 0, ?, ?, ?)",
+				"INSERT INTO threads (id, subject, created_at, updated_at, session_id) VALUES (?, ?, ?, ?, ?)",
 			)
 			.run(id, subject, now, now, sessionId);
 		return this.getThread(id)!;
-	}
-
-	incrementThreadHops(thread: ThreadRecord, maxAutoHops: number, now = Date.now()): ThreadRecord {
-		const threadId = thread.id;
-		const nextHops = thread.auto_hops + 1;
-		const guarded = nextHops > maxAutoHops ? 1 : 0;
-		this.sqlite
-			.query("UPDATE threads SET auto_hops = ?, loop_guarded = ?, updated_at = ? WHERE id = ?")
-			.run(nextHops, guarded, now, threadId);
-		return this.getThread(threadId)!;
-	}
-
-	resetThreadLoopGuard(threadId: string, sessionId: SessionId, now = Date.now()): ThreadRecord | null {
-		const existing = this.getThread(threadId);
-		if (existing?.session_id !== sessionId) return null;
-		this.sqlite
-			.query("UPDATE threads SET auto_hops = 0, loop_guarded = 0, updated_at = ? WHERE id = ?")
-			.run(now, threadId);
-		return this.getThread(threadId);
 	}
 
 	createMessage(
@@ -986,7 +955,7 @@ export class IntercomDb {
 				`SELECT
 					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
 					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
-					d.mode, d.status, t.loop_guarded, m.created_at, d.pushed_at, d.acked_at
+					d.mode, d.status, m.created_at, d.pushed_at, d.acked_at
 				 FROM deliveries d
 				 JOIN messages m ON m.id = d.message_id
 				 JOIN threads t ON t.id = m.thread_id
@@ -1025,7 +994,7 @@ export class IntercomDb {
 				`SELECT
 					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
 					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
-					d.mode, d.status, t.loop_guarded, m.created_at, d.pushed_at, d.acked_at
+					d.mode, d.status, m.created_at, d.pushed_at, d.acked_at
 				 FROM deliveries d
 				 JOIN messages m ON m.id = d.message_id
 				 JOIN threads t ON t.id = m.thread_id
@@ -1067,7 +1036,7 @@ export class IntercomDb {
 				`SELECT
 					m.id AS message_id, d.id AS delivery_id, m.thread_id, m.in_reply_to,
 					m.from_pane, m.from_label, m.to_target, d.target_pane, m.kind, m.body, m.meta_json,
-					d.mode, d.status, t.loop_guarded, m.created_at, d.pushed_at, d.acked_at
+					d.mode, d.status, m.created_at, d.pushed_at, d.acked_at
 				 FROM deliveries d
 				 JOIN messages m ON m.id = d.message_id
 				 JOIN threads t ON t.id = m.thread_id
@@ -1096,7 +1065,6 @@ export class IntercomDb {
 			meta: JSON.parse(String(row.meta_json)),
 			mode: row.mode as DeliveryMode,
 			status: row.status as DeliveryStatus,
-			loop_guarded: Number(row.loop_guarded ?? 0) !== 0,
 			created_at: Number(row.created_at ?? 0),
 			pushed_at: row.pushed_at === null || row.pushed_at === undefined ? null : Number(row.pushed_at),
 			acked_at: row.acked_at === null || row.acked_at === undefined ? null : Number(row.acked_at),
@@ -1154,20 +1122,20 @@ export class IntercomDb {
 			params.push(before);
 		}
 		const body = preview ? "CASE WHEN length(m.body) > 4096 THEN substr(m.body, 1, 4096) || '…' ELSE m.body END" : "m.body";
-		type Row = Omit<HubMessageSummary, "meta" | "loop_guarded" | "from_alive"> & {
-			meta_json: string; loop_guarded: number; from_alive: number | null;
+		type Row = Omit<HubMessageSummary, "meta" | "from_alive"> & {
+			meta_json: string; from_alive: number | null;
 		};
 		const rows = this.sqlite.query<Row, typeof params>(`
 			SELECT m.id, m.thread_id, m.in_reply_to, m.from_pane, m.from_label, m.to_target, m.kind,
 				CASE WHEN m.from_pane IS NOT NULL THEN COALESCE(a.alive, 0) END AS from_alive,
-				${body} AS body, m.created_at, m.meta_json, t.loop_guarded,
+				${body} AS body, m.created_at, m.meta_json,
 				COALESCE((SELECT d.status FROM deliveries d WHERE d.message_id = m.id ORDER BY d.id DESC LIMIT 1), 'none') AS delivery_status
 			FROM messages m JOIN threads t ON t.id = m.thread_id
 			LEFT JOIN agents a ON a.pane = m.from_pane AND a.session_id IS t.session_id
 			WHERE ${where.join(" AND ")} ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`).all(...params, limit);
-		return rows.map(({ meta_json, loop_guarded, from_alive, ...message }) => ({
+		return rows.map(({ meta_json, from_alive, ...message }) => ({
 			from_alive: from_alive === null ? null : Boolean(from_alive),
-			...message, meta: JSON.parse(meta_json), loop_guarded: Boolean(loop_guarded),
+			...message, meta: JSON.parse(meta_json),
 		}));
 	}
 
@@ -1477,10 +1445,6 @@ export class IntercomDb {
 
 		const recentMsgs = this.readMessages(sessionId, 30, true);
 
-		const loopGuardedRow = this.sqlite
-			.query<{ cnt: number }, [SessionId]>("SELECT COUNT(*) AS cnt FROM threads WHERE session_id IS ? AND loop_guarded = 1")
-			.get(sessionId);
-
 		let queuedTotal = 0;
 		let unreadTotal = 0;
 		let working = 0;
@@ -1506,7 +1470,6 @@ export class IntercomDb {
 				agents_waiting: waiting,
 				queued_deliveries: queuedTotal,
 				unread_messages: unreadTotal,
-				loop_guarded_threads: loopGuardedRow?.cnt ?? 0,
 			},
 			agents: aliveAgents.map((a) => ({
 				pane: a.pane,

@@ -2215,7 +2215,6 @@ tern.chrome.status(function(pane: StatusPaneInfo): { StatusSegment }?
 	local working = if type(counts.agents_working) == "number" then counts.agents_working else 0
 	local queued = if type(counts.queued_deliveries) == "number" then counts.queued_deliveries else 0
 	local unread = if type(counts.unread_messages) == "number" then counts.unread_messages else 0
-	local guarded = if type(counts.loop_guarded_threads) == "number" then counts.loop_guarded_threads else 0
 	local paused = settings.auto_push_paused == true
 
 	local segs: { StatusSegment } = {}
@@ -2240,7 +2239,7 @@ tern.chrome.status(function(pane: StatusPaneInfo): { StatusSegment }?
 		elseif queued > 0 then i18n.t("status.chat_queued", { count = i18n.number(queued) }, "Chat · {count}q")
 		elseif unread > 0 then i18n.t("status.chat_unread", { count = i18n.number(unread) }, "Chat · {count}")
 		else i18n.t("common.chat", nil, "Chat")
-	local msg_tone: string? = if paused or guarded > 0
+	local msg_tone: string? = if paused
 		then "warn"
 		elseif queued > 0 or unread > 0 then "accent"
 		else "muted"
@@ -2387,7 +2386,6 @@ tern.chrome.widget("messages", {
 		local counts = if type(hub.counts) == "table" then hub.counts else {}
 		local queued = if type(counts.queued_deliveries) == "number" then counts.queued_deliveries else 0
 		local unread = if type(counts.unread_messages) == "number" then counts.unread_messages else 0
-		local guarded = if type(counts.loop_guarded_threads) == "number" then counts.loop_guarded_threads else 0
 
 		local rows: { WidgetCardRow } = {
 			{
@@ -2398,7 +2396,7 @@ tern.chrome.widget("messages", {
 					{ unread = unread, queued = queued },
 					"{unread, plural, one {# unread} other {# unread}} · {queued, plural, one {# queued} other {# queued}}"
 				),
-				tone = if guarded > 0 then "warn" elseif queued > 0 then "accent" else "muted",
+				tone = if queued > 0 then "accent" else "muted",
 				actions = {
 					{ id = "peek", label = i18n.t("common.peek", nil, "Peek") },
 					{ id = "sidebar", label = i18n.t("common.sidebar", nil, "Sidebar") },
@@ -2432,7 +2430,6 @@ tern.chrome.widget("messages", {
 				id = "msg:" .. msg_id,
 				label = util.truncate(row_label, 26),
 				text = if preview ~= "" then preview else i18n.t("widget.chat.row_empty", nil, "(empty)"),
-				tone = if m.loop_guarded == true then "warn" else nil,
 				actions = row_actions,
 			})
 		end
@@ -2445,7 +2442,7 @@ tern.chrome.widget("messages", {
 		return {
 			text = label,
 			icon = "message",
-			tone = if guarded > 0 then "warn" elseif queued > 0 or unread > 0 then "accent" else "muted",
+			tone = if queued > 0 or unread > 0 then "accent" else "muted",
 			command = CMD_PREFIX .. "peek_chat",
 			card = rows,
 		}

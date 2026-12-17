@@ -436,7 +436,6 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 	expect(note.to_target).toBe("@note");
 	expect(note.kind).toBe("fyi");
 	expect(note.deliveries).toEqual([]);
-	expect(note.loop_guarded).toBe(false);
 	const latestHubMsg = service.getHubSnapshot().messages[0];
 	expect(latestHubMsg?.to_target).toBe("@note");
 	expect(latestHubMsg?.delivery_status).toBe("none");
@@ -445,7 +444,7 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 	expect(service.db.listInbox({ pane: 2 })).toHaveLength(2);
 });
 
-describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait_reply", () => {
+describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () => {
 	async function workingRoom(
 		handler: (req: RpcRequest) => unknown = () => ({ delivered: true, transport: "tsp_send" }),
 		serverOpts: { retryDelayMs?: number; maxRetryDelayMs?: number } = {},
@@ -697,13 +696,12 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		service.destroy();
 	});
 
-	test("enforces Loop Guard after max_auto_hops and resets on human message", async () => {
+	test("allows unrestricted multi-hop agent-to-agent exchanges on the same thread", async () => {
 		const dir = makeTempDir();
 		const db = new IntercomDb(join(dir, "intercom.sqlite"));
 		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
 		let askCount = 0;
 		let toastCount = 0;
-		const toastSeen = Promise.withResolvers<void>();
 
 		attachMockWindow(bridge, {
 			windowId: "default",
@@ -712,46 +710,37 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 			lastActiveAt: 1000,
 			handler: (req) => {
 				if (req.method === "agents.ask") askCount++;
-				if (req.method === "ui.toast") {
-					toastCount++;
-					toastSeen.resolve();
-				}
+				if (req.method === "ui.toast") toastCount++;
 				return { ok: true };
 			},
 		});
 
 		const service = new IntercomService(db, bridge, { inFlightTtlMs: 50 });
-		service.updateSettings({ max_auto_hops: 2 });
-		await service.handleWindowSync({
-			window_id: "default",
-			conn_id: "c1",
-			agents: [
-				{ pane: 10, cwd: "/tmp", state: "idle", program: "omp" },
-				{ pane: 20, cwd: "/tmp", state: "idle", command: "tern acp agy" },
-			],
-		});
+		try {
+			await service.handleWindowSync({
+				window_id: "default",
+				conn_id: "c1",
+				agents: [
+					{ pane: 10, cwd: "/tmp", state: "idle", program: "omp" },
+					{ pane: 20, cwd: "/tmp", state: "idle", command: "tern acp agy" },
+				],
+			});
 
-		const r1 = await service.sendMessage({ from_pane: 10, to: 20, body: "hop 1" });
-		expect(r1.loop_guarded).toBe(false);
-		expect(askCount).toBe(1);
-
-		const r2 = await service.sendMessage({ from_pane: 20, to: 10, thread_id: r1.thread_id, body: "hop 2" });
-		expect(r2.loop_guarded).toBe(false);
-		expect(askCount).toBe(2);
-
-		// Hop 3 exceeds max_auto_hops=2 -> suppressed / inbox_only, toast fired, no agents.ask!
-		const r3 = await service.sendMessage({ from_pane: 10, to: 20, thread_id: r1.thread_id, body: "hop 3" });
-		expect(r3.loop_guarded).toBe(true);
-		expect(r3.deliveries[0]!.mode).toBe("inbox_only");
-		expect(askCount).toBe(2);
-		await toastSeen.promise;
-		expect(toastCount).toBe(1);
-
-		// Human intervention resets loop guard.
-		const r4 = await service.sendMessage({ to: 20, thread_id: r1.thread_id, body: "human unblock", human: true });
-		expect(r4.loop_guarded).toBe(false);
-
-		service.destroy();
+			let threadId: string | undefined;
+			for (let i = 1; i <= 12; i++) {
+				const from = i % 2 === 1 ? 10 : 20;
+				const to = i % 2 === 1 ? 20 : 10;
+				const res = await service.sendMessage({ from_pane: from, to, thread_id: threadId, body: `hop ${i}` });
+				threadId ??= res.thread_id;
+				expect(res.deliveries[0]!.mode).toBe("push_now");
+				await service.handleWindowEvent({ window_id: "default", conn_id: "c1", type: "agent_state", payload: { pane: to, new: "working" } });
+				await service.handleWindowEvent({ window_id: "default", conn_id: "c1", type: "agent_state", payload: { pane: to, new: "idle" } });
+			}
+			expect(askCount).toBe(12);
+			expect(toastCount).toBe(0);
+		} finally {
+			service.destroy();
+		}
 	});
 
 	test("wait_reply resolves immediately without double-pushing via agents.ask", async () => {

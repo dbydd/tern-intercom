@@ -221,8 +221,6 @@ Failure:
   - `session_id INTEGER`: immutable room ownership inherited by messages and deliveries. Null is isolated legacy storage, never a wildcard.
   - `id TEXT PRIMARY KEY` (e.g. `thr_<shortid>`)
   - `subject TEXT`
-  - `auto_hops INTEGER NOT NULL DEFAULT 0`
-  - `loop_guarded INTEGER NOT NULL DEFAULT 0`
   - `created_at INTEGER NOT NULL`, `updated_at INTEGER NOT NULL`
 - `messages`:
   - `id TEXT PRIMARY KEY` (e.g. `msg_<shortid>`)
@@ -240,7 +238,7 @@ Failure:
   - `message_id TEXT NOT NULL`
   - `target_pane INTEGER NOT NULL`
   - `mode TEXT NOT NULL` (`push_when_idle | push_now | inbox_only`)
-  - `status TEXT NOT NULL` (`queued | pushing | delivered | acked | suppressed | failed`)
+  - `status TEXT NOT NULL` (`queued | pushing | delivered | acked | failed`)
   - `attempts INTEGER NOT NULL DEFAULT 0`
   - `last_error TEXT`
   - `pushed_at INTEGER`, `acked_at INTEGER`, `created_at INTEGER NOT NULL`
@@ -248,10 +246,10 @@ Failure:
 - `attachments`: managed image ID and owning session. History cleanup derives file names only from validated IDs and preserves copies referenced by remaining messages.
 - `settings` (keys prefixed by `session/<id>/` for named sessions, including `history_revision`):
   - `key TEXT PRIMARY KEY`, `value_json TEXT NOT NULL`
-  - Keys: `auto_push_paused` (`boolean`, default `false`), `max_auto_hops` (`number`, default `8`), `default_board_path` (`string|null`).
+  - Keys: `auto_push_paused` (`boolean`, default `false`), `default_board_path` (`string|null`).
 - `agent_room_reads` (`pane PRIMARY KEY`, `session_id`, `read_rowid`, `noticed_rowid`, `updated_at`) and `agent_thread_reads` (`(pane, thread_id) PRIMARY KEY`, `thread_id REFERENCES threads(id) ON DELETE CASCADE`, `read_rowid`, `updated_at`): per-agent shared-blackboard read and peripheral-notice watermarks, strictly isolated per session and cleared on pane room-move or session history clear.
 
-### 3.2 Delivery & Loop-Guard Rules
+### 3.2 Delivery Rules
 
 1. **Default Delivery Policy (`delivery = "auto"`)**:
    - `request`, `handoff` → `push_now` uniformly for all targets (both native `omp` and ACP, including working panes), delivered over TSP `cx.session:event("send")` without touching Tern's 1-slot `agents:ask` pending-prompt buffer. Explicit `delivery` (`push_when_idle`, `inbox_only`) overrides this choice.
@@ -274,13 +272,9 @@ Failure:
      ---
      Reply with `intercom_send(thread_id="thr_xy90", in_reply_to="msg_ab12", body="...")` if a reply is needed.
      ```
-3. **Loop Guard**:
-   - Auto-pushed agent-to-agent messages increment `threads.auto_hops`.
-   - Human-originated messages (from Hub UI / CLI `--human` / Carly) or explicit `reset_loop_guard` reset `auto_hops = 0, loop_guarded = 0`.
-   - When `auto_hops >= max_auto_hops` (default `8`), delivery downgrades to `inbox_only`, `threads.loop_guarded = 1`, Hub marks thread with warning badge, and `ui.toast("info", ...)` notifies user.
-4. **Shared Blackboard Unread Activity Awareness**:
+3. **Shared Blackboard Unread Activity Awareness**:
    - Every Tern session is a shared blackboard; `@mention` controls who is tapped/pushed, never visibility.
-   - Background posts on the blackboard (peer exchanges, `@note`, `fyi`, `board_event`, loop-guarded threads) never wake or interrupt an agent on their own.
+   - Background posts on the blackboard (peer exchanges, `@note`, `fyi`, `board_event`) never wake or interrupt an agent on their own.
    - When an agent receives a pushed digest (`agents.ask`) or calls an Intercom MCP tool during a turn, newly active unread threads (`m.rowid > noticed_rowid` and `> MAX(room_read_rowid, thread_read_rowid)`) are passively piggybacked as a concise `[Blackboard activity — ...]` summary (up to 5 threads, showing thread id, unread/new counts, `@you` mentions, senders, topic/preview, and earlier unread posts in the tapped thread).
    - `noticed_rowid` advances only after a push is accepted (never on transient refusal) or an MCP notice is returned, so threads an agent chooses to skip do not nag on later turns unless they receive new posts.
    - Reading via `intercom_history(thread_id)` marks that thread read (and room-wide `intercom_history()` advances room read when no unread gap remains) and consumes any pending push deliveries for the caller on those messages so turning idle never double-pushes them. Messages themselves are stateless—pushed digests, `intercom_history`, own `intercom_inbox`, and replies (`in_reply_to`) all consume read state automatically without manual acknowledgement; `intercom_mark_read` is optional for catching up on messages, threads, or the room without fetching them. Freshly spawned panes initialize `noticed_rowid` to the room's current max message rowid so pre-birth chatter does not distract them while remaining discoverable via `intercom_whoami`.
@@ -307,7 +301,6 @@ The latest 30 messages are ordered newest first with insertion order breaking ti
   "generated_at": 1797226000000,
   "settings": {
     "auto_push_paused": false,
-    "max_auto_hops": 8,
     "default_board_path": "/Users/dev/projects/tern-intercom/TODO.md"
   },
   "counts": {
@@ -316,8 +309,7 @@ The latest 30 messages are ordered newest first with insertion order breaking ti
     "agents_idle": 1,
     "agents_waiting": 0,
     "queued_deliveries": 0,
-    "unread_messages": 3,
-    "loop_guarded_threads": 0
+    "unread_messages": 3
   },
   "agents": [
     {
@@ -350,7 +342,6 @@ The latest 30 messages are ordered newest first with insertion order breaking ti
       "kind": "request",
       "body": "...",
       "delivery_status": "delivered",
-      "loop_guarded": false,
       "created_at": 1797226000000
     }
   ],
@@ -393,7 +384,7 @@ All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent reques
 | `/api/messages/wait` | `POST` | `{ pane?: number, thread_id: string, after_message_id?: string, timeout_ms?: number }` |
 | `/api/history/clear` | `POST` | `{ confirm: true }` for the caller’s named session only; deletes threads, messages and deliveries, cancels waiters and pending pushes, increments `history_revision`, reclaims unreferenced managed history files. Returns counts and `attachment_errors`. |
 | `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt eligible deliveries (only `push_now` while working) |
-| `/api/settings` | `POST` | `{ auto_push_paused?, max_auto_hops?, default_board_path?, reset_thread_id? }` |
+| `/api/settings` | `POST` | `{ auto_push_paused?, default_board_path? }` |
 | `/api/board/list` | `GET` | List open/discovered Tern boards |
 | `/api/board/open` | `POST` | `{ path: string, how?, set_default?: boolean }` |
 | `/api/board/read` | `POST` | `{ board?: string\|number, rows?, from?, max_chars? }` |

@@ -11,7 +11,7 @@ export type AgentState = "idle" | "working" | "waiting_input" | "exited";
 export type MessageKind = "request" | "reply" | "fyi" | "handoff" | "board_event";
 export type DeliveryPreference = "auto" | "push_when_idle" | "push_now" | "inbox_only";
 export type DeliveryMode = "push_when_idle" | "push_now" | "inbox_only";
-export type DeliveryStatus = "queued" | "pushing" | "delivered" | "acked" | "suppressed" | "failed";
+export type DeliveryStatus = "queued" | "pushing" | "delivered" | "acked" | "failed";
 
 export interface ServerInfo {
 	version: number;
@@ -109,8 +109,6 @@ export interface ThreadRecord {
 	session_id: SessionId;
 	id: string;
 	subject: string | null;
-	auto_hops: number;
-	loop_guarded: boolean;
 	created_at: number;
 	updated_at: number;
 }
@@ -155,7 +153,6 @@ export interface InboxItem {
 	meta: { attachments?: Attachment[] };
 	mode: DeliveryMode;
 	status: DeliveryStatus;
-	loop_guarded: boolean;
 	created_at: number;
 	pushed_at: number | null;
 	acked_at: number | null;
@@ -188,7 +185,6 @@ export interface RoomActivitySummary {
 
 export interface IntercomSettings {
 	auto_push_paused: boolean;
-	max_auto_hops: number;
 	default_board_path: string | null;
 }
 
@@ -249,7 +245,6 @@ export interface HubMessageSummary {
 	body: string;
 	meta: { attachments?: Attachment[] };
 	delivery_status: DeliveryStatus | "none";
-	loop_guarded: boolean;
 	created_at: number;
 }
 
@@ -272,7 +267,6 @@ export interface HubSnapshot {
 		agents_waiting: number;
 		queued_deliveries: number;
 		unread_messages: number;
-		loop_guarded_threads: number;
 	};
 	agents: HubAgentSummary[];
 	messages: HubMessageSummary[];

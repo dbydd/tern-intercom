@@ -347,9 +347,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 				if (method === "POST" && path === "/api/settings") {
 					const body = await readJsonBody<{
 						auto_push_paused?: boolean;
-						max_auto_hops?: number;
 						default_board_path?: string | null;
-						reset_thread_id?: string;
 					}>(req);
 					const settings = service.updateSettings(body, sessionId);
 					return json({ ok: true, settings });

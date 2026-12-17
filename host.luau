@@ -841,15 +841,6 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 			end
 			companion_api("POST", "/api/messages/read", { message_ids = ids }, nil, cx.pane)
 		end,
-		reset_loop = function(thread_id: string)
-			companion_api("POST", "/api/settings", { reset_thread_id = thread_id }, function(_d, err)
-				if err then
-					cx:toast("error", i18n.t("toast.loop_reset_failed", nil, "Reset loop guard failed"), err)
-				else
-					cx:toast("success", i18n.t("toast.loop_reset", nil, "Loop guard reset"))
-				end
-			end, cx.pane)
-		end,
 		flush_queue = function()
 			companion_api("POST", "/api/messages/flush", {}, function(_d, err)
 				if err then

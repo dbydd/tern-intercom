@@ -12,7 +12,6 @@ export type ChatEffects = {
 	resolve_blob: (any) -> string?,
 	send_message: (payload: Record, cb: (boolean, string?) -> ()) -> (),
 	ack_messages: ({ string }) -> (),
-	reset_loop: (string) -> (),
 	flush_queue: () -> (),
 	open_link: (string) -> (),
 	toast: (util.ToastKind, string, string?) -> (),
@@ -440,7 +439,7 @@ local function find_message(hub: Record?, id: string): Record?
 	return nil
 end
 
-local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, prev: Record?, opts: RenderOpts, show_guard: boolean, effects: ChatEffects): any
+local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, prev: Record?, opts: RenderOpts, effects: ChatEffects): any
 	local from_name, destination = sender(hub, m), display(hub, m.to_target)
 	local author = if m.from_alive == false
 		then from_name .. " · " .. i18n.t(
@@ -499,10 +498,7 @@ local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, 
 	end
 	table.insert(actions, { act = "copy" })
 	local status: string? = nil
-	if show_guard then
-		status = i18n.t("chat.auto_push_paused", nil, "Auto-push paused for this thread")
-		table.insert(actions, { act = "reset_loop=" .. m.id, icon = "repeat", title = i18n.t("chat.reset_loop", nil, "Reset loop guard") })
-	elseif m.delivery_status == "failed" then
+	if m.delivery_status == "failed" then
 		status = i18n.t("common.delivery_failed", nil, "Delivery failed")
 	elseif m.delivery_status == "queued" and m.kind ~= "fyi" and m.kind ~= "board_event" then
 		status = i18n.t("common.queued", nil, "Queued")
@@ -554,13 +550,10 @@ function M.render(ui: any, state: ChatState, hub: Record?, opts: RenderOpts, eff
 	local rows: { any } = {}
 	local list = messages(hub)
 	local prev: Record? = nil
-	local guarded: { [string]: boolean } = {}
 	for i = #list, 1, -1 do
 		local m = list[i]
 		if not state.thread or state.thread == m.thread_id then
-			local show_guard = m.loop_guarded == true and not guarded[m.thread_id]
-			if show_guard then guarded[m.thread_id] = true end
-			table.insert(rows, message_node(ui, hub, state, m, prev, opts, show_guard, effects))
+			table.insert(rows, message_node(ui, hub, state, m, prev, opts, effects))
 			prev = m
 		end
 	end
@@ -714,7 +707,6 @@ function M.on_event(state: ChatState, ev: any, hub: Record?, effects: ChatEffect
 				}
 				focus(state, effects)
 			elseif ev.act == "thread" then choose_thread(state, m.thread_id, effects)
-			elseif ev.act == "reset_loop" and m.loop_guarded then effects.reset_loop(m.thread_id)
 			elseif ev.act == "expand" then state.expanded[m.id] = not state.expanded[m.id] end
 		end
 	elseif ev.id == FIELD then
