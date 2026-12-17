@@ -130,10 +130,13 @@ local function make_mock_cx(opts: MockCxOpts?)
 				return "screen text for pane " .. tostring(pane)
 			end,
 			surface = if cfg.surfaces ~= nil or cfg.surface_api == true
-				then function(_self: any, pane: number)
+				then function(_self: any, pane: number, opts: any?)
 					local sf = if cfg.surfaces ~= nil then cfg.surfaces[pane] else nil
 					if sf == nil then
 						error("pane has no live surface")
+					end
+					if type(sf) == "function" then
+						return sf(opts)
 					end
 					return sf
 				end
@@ -902,6 +905,45 @@ test("agents.ask prefers TSP session:event(send) with sf, guards omp drafts/over
 	assert_eq(#log_ud.asked, 0, "userdata cx.session never falls back to cx.agents:ask")
 	assert_eq(#log_ud.events, 1, "userdata cx.session emitted TSP event")
 	assert_eq(log_ud.events[1].ev.sf, "acp", "userdata cx.session included sf")
+
+	-- 7. Large `main` transcript overflows default 500-node budget: rooted dock/layer reads still succeed and still guard overlays.
+	local cx_big, log_big = make_mock_cx({
+		agents = {
+			{ pane = 101, command = nil :: any, cwd = "/repo", state = "idle" },
+			{ pane = 102, command = "tern acp agy" :: any, cwd = "/repo", state = "working" },
+		},
+		surfaces = {
+			[101] = function(opts: any?): any
+				if type(opts) == "table" and opts.root == "dock" then
+					return { surface = { id = "s1", mode = "inline" }, dock = make_surface("s1", { sendable = true, text = "" }).dock }
+				elseif type(opts) == "table" and opts.root == "layer" then
+					return { surface = { id = "s1", mode = "inline" }, layer = { id = "layer", k = "col" } }
+				end
+				-- Unrooted read truncated inside `main`: both dock and layer omitted!
+				return { surface = { id = "s1", mode = "inline" }, main = { id = "main", k = "col", more = 1200 }, more = 80 }
+			end,
+			[102] = function(opts: any?): any
+				if type(opts) == "table" and opts.root == "dock" then
+					return { surface = { id = "acp", mode = "inline" }, dock = make_surface("acp", { sendable = true, text = "" }).dock }
+				elseif type(opts) == "table" and opts.root == "layer" then
+					return {
+						surface = { id = "acp", mode = "inline" },
+						layer = { id = "layer", k = "col", c = { { id = "layer.perm", k = "overlay", p = {} } } },
+					}
+				end
+				return { surface = { id = "acp", mode = "inline" }, main = { id = "main", k = "col", more = 900 }, more = 50 }
+			end,
+		},
+	})
+	rpc.dispatch(cx_big, "agents.ask", { pane = 101, text = "long chat message" }, hooks, function(ok, r)
+		assert_true(ok and r.delivered == true and r.transport == "tsp_send", "rooted dock read bypasses 500-node main truncation")
+	end)
+	assert_eq(#log_big.events, 1, "delivered via rooted dock query")
+	assert_eq(log_big.events[1].ev.id, "ed", "resolved editor id from rooted dock")
+	rpc.dispatch(cx_big, "agents.ask", { pane = 102, text = "blocked behind big main" }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "WAITING_INPUT", "rooted layer read catches modal overlay even when main overflows 500 nodes")
+	end)
+	assert_eq(#log_big.events, 1, "overlay blocked second send")
 end)
 
 print(string.format("rpc_spec: %d passed, %d failed", passed, failed))

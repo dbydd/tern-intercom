@@ -215,6 +215,132 @@ local function find_sendable_editor(node: TspNode?): TspNode?
 	return nil
 end
 
+local function extract_region_node(res: any, region: string): TspNode?
+	if type(res) ~= "table" then
+		return nil
+	end
+	local direct = res[region]
+	if type(direct) == "table" and type(direct.id) == "string" then
+		return direct
+	end
+	if type(res.root) == "table" and type(res.root.id) == "string" then
+		return res.root
+	end
+	if type(res.main) == "table" and res.main.id == region then
+		return res.main
+	end
+	if type(res.surface) ~= "table" and type(res.id) == "string" and type(res.k) == "string" then
+		return res
+	end
+	return nil
+end
+
+local function summarize_dock_editors(node: TspNode?, out: { string })
+	if type(node) ~= "table" or #out >= 4 then
+		return
+	end
+	if node.k == "editor" or node.k == "input" then
+		local props = node.p
+		local sendable = if type(props) == "table" then tostring(props.sendable) else "nil"
+		local readonly = if type(props) == "table" then tostring(props.readonly) else "nil"
+		local hidden = if type(props) == "table" then tostring(props.hidden) else "nil"
+		table.insert(
+			out,
+			string.format("%s:%s(sendable=%s,ro=%s,hid=%s)", tostring(node.k), tostring(node.id), sendable, readonly, hidden)
+		)
+	end
+	if type(node.c) == "table" then
+		for _, child in ipairs(node.c) do
+			summarize_dock_editors(child, out)
+		end
+	end
+end
+
+local function read_surface_for_send(cx: WindowCx, pane: number): (string?, TspNode?, TspNode?, number?)
+	-- Query dock and layer directly by TSP region root id so a large `main` transcript
+	-- cannot exhaust the default 500-node SurfaceOpts budget and omit dock/layer.
+	local sf_id: string? = nil
+	local dock_node: TspNode? = nil
+	local layer_node: TspNode? = nil
+	local omitted_more: number? = nil
+
+	local function capture_id(tbl: any)
+		if
+			sf_id == nil
+			and type(tbl) == "table"
+			and type(tbl.surface) == "table"
+			and type(tbl.surface.id) == "string"
+			and tbl.surface.id ~= ""
+		then
+			sf_id = tbl.surface.id
+		end
+	end
+
+	local ok_dock, dock_res = pcall(function()
+		return cx.session:surface(pane, { root = "dock", nodes = 500 })
+	end)
+	if ok_dock and type(dock_res) == "table" then
+		capture_id(dock_res)
+		dock_node = extract_region_node(dock_res, "dock")
+		if layer_node == nil then
+			local ln = dock_res.layer
+			if type(ln) == "table" and type(ln.id) == "string" then
+				layer_node = ln
+			end
+		end
+	end
+
+	local ok_layer, layer_res = pcall(function()
+		return cx.session:surface(pane, { root = "layer", nodes = 500 })
+	end)
+	if ok_layer and type(layer_res) == "table" then
+		capture_id(layer_res)
+		local ln = extract_region_node(layer_res, "layer")
+		if ln ~= nil then
+			layer_node = ln
+		end
+	end
+
+	-- Fallback when rooted queries are unavailable or a surface uses non-standard region ids.
+	if sf_id == nil or dock_node == nil then
+		local ok_full, full_res = pcall(function()
+			return cx.session:surface(pane, { nodes = 5000 })
+		end)
+		if ok_full and type(full_res) == "table" then
+			capture_id(full_res)
+			if type(full_res.more) == "number" then
+				omitted_more = full_res.more
+			end
+			if dock_node == nil then
+				dock_node = extract_region_node(full_res, "dock")
+			end
+			if layer_node == nil then
+				layer_node = extract_region_node(full_res, "layer")
+			end
+		end
+	end
+
+	if sf_id == nil then
+		local ok_bare, bare_res = pcall(function()
+			return cx.session:surface(pane)
+		end)
+		if ok_bare and type(bare_res) == "table" then
+			capture_id(bare_res)
+			if type(bare_res.more) == "number" then
+				omitted_more = bare_res.more
+			end
+			if dock_node == nil then
+				dock_node = extract_region_node(bare_res, "dock")
+			end
+			if layer_node == nil then
+				layer_node = extract_region_node(bare_res, "layer")
+			end
+		end
+	end
+
+	return sf_id, dock_node, layer_node, omitted_more
+end
+
 --- Enrich `cx.agents:list()` with pane metadata per PROTOCOL.md §2.2.
 function M.collect_agent_rows(cx: WindowCx): { { [string]: any } }
 	local rows: { { [string]: any } } = {}
@@ -563,53 +689,57 @@ function M.dispatch(
 		end)
 		local has_surface_api = ok_sf_fn and type(sf_fn) == "function"
 		if has_surface_api then
-			local ok_sf, sf_or_err = pcall(function()
-				return cx.session:surface(pane)
-			end)
-			if ok_sf and type(sf_or_err) == "table" then
-				local sf_any: any = sf_or_err
-				if type(sf_any.surface) == "table" and type(sf_any.surface.id) == "string" and sf_any.surface.id ~= "" then
-					local sf: SurfaceTree = sf_any
-					if has_blocking_overlay(sf.layer) then
-						reply(false, make_err("WAITING_INPUT", "agent has an active overlay"))
-						return
-					end
-					local ed = find_sendable_editor(sf.dock)
-					if ed == nil then
-						reply(false, make_err("NOT_READY", "agent composer is not sendable"))
-						return
-					end
-					-- tern acp preserves the composer draft on TSP send; omp clears and replaces it.
-					local ed_props = ed.p
-					local draft = if type(ed_props) == "table" and type(ed_props.text) == "string" then ed_props.text else ""
-					if sf.surface.id ~= "acp" and util.trim(draft) ~= "" then
-						reply(false, make_err("COMPOSER_DRAFT", "human has unsent draft in composer"))
-						return
-					end
-					local ok_ev_fn, ev_fn = pcall(function()
-						return session_any.event
-					end)
-					if not ok_ev_fn or type(ev_fn) ~= "function" then
-						reply(false, make_err("RPC_ERROR", "session:event is unavailable"))
-						return
-					end
-
-					local ok_ev, ev_err = pcall(function()
-						cx.session:event(pane, {
-							ev = "send",
-							sf = sf.surface.id,
-							id = ed.id,
-							text = text,
-						})
-					end)
-					if not ok_ev then
-						local msg = tostring(ev_err)
-						reply(false, make_err(map_error_code(msg), msg))
-						return
-					end
-					reply(true, { delivered = true, transport = "tsp_send" })
+			local sf_id, dock_node, layer_node, omitted_more = read_surface_for_send(cx, pane)
+			if sf_id ~= nil then
+				if has_blocking_overlay(layer_node) then
+					reply(false, make_err("WAITING_INPUT", "agent has an active overlay"))
 					return
 				end
+				local ed = find_sendable_editor(dock_node)
+				if ed == nil then
+					local detail = if dock_node == nil
+						then string.format("missing dock, more=%s", tostring(omitted_more))
+						else (function()
+							local found: { string } = {}
+							summarize_dock_editors(dock_node, found)
+							if #found == 0 then
+								return string.format("dock=%s had no editor", tostring(dock_node.id))
+							end
+							return table.concat(found, ",")
+						end)()
+					reply(false, make_err("NOT_READY", string.format("agent composer is not sendable (%s)", detail)))
+					return
+				end
+				-- tern acp preserves the composer draft on TSP send; omp clears and replaces it.
+				local ed_props = ed.p
+				local draft = if type(ed_props) == "table" and type(ed_props.text) == "string" then ed_props.text else ""
+				if sf_id ~= "acp" and util.trim(draft) ~= "" then
+					reply(false, make_err("COMPOSER_DRAFT", "human has unsent draft in composer"))
+					return
+				end
+				local ok_ev_fn, ev_fn = pcall(function()
+					return session_any.event
+				end)
+				if not ok_ev_fn or type(ev_fn) ~= "function" then
+					reply(false, make_err("RPC_ERROR", "session:event is unavailable"))
+					return
+				end
+
+				local ok_ev, ev_err = pcall(function()
+					cx.session:event(pane, {
+						ev = "send",
+						sf = sf_id,
+						id = ed.id,
+						text = text,
+					})
+				end)
+				if not ok_ev then
+					local msg = tostring(ev_err)
+					reply(false, make_err(map_error_code(msg), msg))
+					return
+				end
+				reply(true, { delivered = true, transport = "tsp_send" })
+				return
 			end
 
 			-- Avoid cx.agents:ask while working on non-TSP panes: Tern's 1-slot pending prompt wedges until a future idle->working edge.
