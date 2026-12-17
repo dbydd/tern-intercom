@@ -752,12 +752,13 @@ export class IntercomDb {
 	markDeliveriesStatus(
 		ids: number[],
 		status: DeliveryStatus,
-		extra: { error?: string | null; incrementAttempts?: boolean; pushedAt?: number | null } = {},
+		extra: { error?: string | null; incrementAttempts?: boolean; pushedAt?: number | null; mode?: DeliveryMode } = {},
 	): void {
 		if (ids.length === 0) return;
 		const stmt = this.sqlite.query(
 			`UPDATE deliveries SET
 				status = ?,
+				mode = COALESCE(?, mode),
 				attempts = attempts + ?,
 				last_error = CASE WHEN ? THEN ? ELSE last_error END,
 				pushed_at = COALESCE(?, pushed_at)
@@ -767,6 +768,7 @@ export class IntercomDb {
 			for (const id of ids) {
 				stmt.run(
 					status,
+					extra.mode ?? null,
 					extra.incrementAttempts ? 1 : 0,
 					extra.error !== undefined ? 1 : 0,
 					extra.error ?? null,

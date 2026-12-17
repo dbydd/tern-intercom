@@ -323,9 +323,13 @@ export class DeliveryScheduler {
 			if (this.inFlight.get(pane) !== batch) return 0;
 			this.inFlight.delete(pane);
 			const message = err instanceof Error ? err.message : String(err);
-			// Re-queue if transient (e.g., pending prompt race), fail only if pane vanished.
+			// Re-queue if transient, downgrade pending-prompt collisions to push_when_idle so working syncs don't hammer Tern's 1-slot buffer, fail only if pane vanished.
 			const isGone = /not found|no agent|exited|closed/i.test(message);
-			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", { error: message });
+			const isPendingPrompt = /pending prompt|待处理的提示词/i.test(message);
+			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", {
+				error: message,
+				...(isPendingPrompt ? { mode: "push_when_idle" } : {}),
+			});
 			this.onChange();
 			return 0;
 		}

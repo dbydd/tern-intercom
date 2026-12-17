@@ -542,26 +542,47 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		expect(sentRpcs[2]!.params.text).toContain("resume");
 	});
 
-	test("a refused explicit busy push_now retries on working sync; replies to a waiter never prompt", async () => {
-		let refused = false;
-		const { service, sentRpcs, sync } = await workingRoom(() => {
-			if (!refused) {
-				refused = true;
-				throw new Error("pending prompt");
+	test("busy push_now downgrades to push_when_idle on pending-prompt refusal, retries other transient errors, and replies to a waiter never prompt", async () => {
+		let refusedTransient = false;
+		let refusedPending = false;
+		const { service, sentRpcs, sync, state } = await workingRoom((req) => {
+			const text = String(req.params.text ?? "");
+			if (text.includes("retry this") && !refusedTransient) {
+				refusedTransient = true;
+				throw new Error("window busy");
+			}
+			if (text.includes("collide pending") && !refusedPending) {
+				refusedPending = true;
+				throw new Error("runtime error: 智能体已有待处理的提示词");
 			}
 			return { delivered: true };
 		});
 		const route = { from_pane: 10, to: 20 };
 		const result = await service.sendMessage({ ...route, body: "retry this", delivery: "push_now" });
 		expect(result.deliveries[0]!.status).toBe("queued");
+		expect(result.deliveries[0]!.mode).toBe("push_now");
 		await sync();
+		await new Promise((r) => setTimeout(r, 0));
 		expect(sentRpcs).toHaveLength(2);
 		expect(sentRpcs[1]!.params.text).toContain("retry this");
+		expect(service.db.getDelivery(result.deliveries[0]!.delivery_id)?.status).toBe("delivered");
+
+		// A pending-prompt refusal while working downgrades to push_when_idle so working syncs stop hammering Tern.
+		const collided = await service.sendMessage({ ...route, body: "collide pending", delivery: "push_now" });
+		expect(collided.deliveries[0]!.status).toBe("queued");
+		expect(collided.deliveries[0]!.mode).toBe("push_when_idle");
+		await sync();
+		await new Promise((r) => setTimeout(r, 0));
+		expect(sentRpcs).toHaveLength(3); // No extra working retry!
+		await state("idle");
+		expect(sentRpcs).toHaveLength(4);
+		expect(sentRpcs[3]!.params.text).toContain("collide pending");
+
 		const waiting = service.waitReply({ pane: 20, thread_id: result.thread_id, after_message_id: result.message_id });
 		await service.sendMessage({ ...route, body: "direct response", in_reply_to: result.message_id });
 		expect((await waiting)?.body).toBe("direct response");
 		await sync();
-		expect(sentRpcs).toHaveLength(2);
+		expect(sentRpcs).toHaveLength(4);
 	});
 
 	test("explicit push_when_idle merges into one digest and never pushes while waiting_input", async () => {

@@ -683,10 +683,13 @@ export class IntercomService {
 		}
 		if (pushes.length) await Promise.all(pushes);
 
-		// Refresh final statuses in response.
+		// Refresh final statuses and modes in response.
 		for (const d of deliveriesOut) {
 			const fresh = this.db.getDelivery(d.delivery_id);
-			if (fresh) d.status = fresh.status;
+			if (fresh) {
+				d.status = fresh.status;
+				d.mode = fresh.mode;
+			}
 		}
 
 		return {

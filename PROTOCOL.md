@@ -261,7 +261,7 @@ Failure:
    - Never call `cx.agents:ask` when target `state == "waiting_input"` (user approval/question active) or `state == "exited"`.
    - Mute and session pause hold automatic pushes until unmuted, resumed or manually flushed. Managed task panes hold all pushes until result capture finishes.
    - One `agents.ask` at a time per pane. While `working` only `push_now` is eligible. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. This confirms submission, not when the adapter reads it. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
-   - A transient refusal leaves the batch queued for the next state change or window sync, including while working. Resuming delivery and unmuting also flush eligible messages.
+   - A transient refusal leaves the batch queued for the next state change or window sync, including while working. If a busy `push_now` collides with Tern's single-slot pending prompt error (`pending prompt` / `待处理的提示词`), its delivery downgrades to `push_when_idle` to prevent repeated busy retries until the pane is idle. Resuming delivery and unmuting also flush eligible messages.
    - Multiple `queued` deliveries for the same pane collapse into ONE structured prompt:
      ```text
      [Intercom Inbox — 2 message(s) for pane 56938381443096]
