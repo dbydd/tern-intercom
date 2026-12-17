@@ -174,7 +174,7 @@ Failure:
 |---|---|---|---|
 | `agents.list` | `{}` | `{ agents: AgentSyncRow[] }` | Sync (`cx.agents:list` + `cx.session:pane`) |
 | `agents.start` | `{ prompt: string, cwd: string, command?: string, parked: boolean, how?: "split"\|"tab"\|"replace_if_alone" }` | `{ pane: number, parked: boolean, park_error?: string }` | Start once. When parked, launch in a temporary tab, park in the session deck and restore focus. A parking failure is partial success. |
-| `agents.ask` | `{ pane: number, text: string }` | `{ delivered: true }` | Sync `cx.agents:ask` |
+| `agents.ask` | `{ pane: number, text: string }` | `{ delivered: true, transport: "tsp_send" \| "agents_ask" }` | Checks live state & overlays; prefers TSP `cx.session:surface` + `cx.session:event("send")` (preserving human drafts in `omp` via `COMPOSER_DRAFT`), falls back to `cx.agents:ask` on non-TSP idle panes |
 | `agents.read` | `{ pane: number, last?: number, lines?: number, max_chars?: number }` | `{ pane, source: "transcript"\|"screen", messages?: AgentMessage[], last_message: string\|null, screen: string\|null }` | Uses `cx.agents:transcript` if non-empty (`omp`), else falls back to `last_message` + `cx.session:read(pane, { as="text", lines=lines or 80, scrollback=true, max_chars=max_chars or 16000 })` |
 | `agents.interrupt` | `{ pane: number }` | `{ ok: true }` | Sync `cx.agents:interrupt` |
 | `agents.stop` | `{ pane: number }` | `{ ok: true }` | Sync `cx.agents:stop` |
@@ -244,7 +244,7 @@ Failure:
   - `attempts INTEGER NOT NULL DEFAULT 0`
   - `last_error TEXT`
   - `pushed_at INTEGER`, `acked_at INTEGER`, `created_at INTEGER NOT NULL`
-- `managed_posts`: original `message_id` (cascade on history clear), unique nullable `active_pane`, `state_json` (bound stages, cursor and pane handles). `managed_results` saves the finished turn's `last_message` by post and 1-based step, independently of later pane activity.
+- `managed_posts`: original `message_id` (cascade on history clear), unique nullable `active_pane`, `state_json` (bound stages, cursor and pane handles). `managed_results` saves the finished turn's `last_message` by post and 1-based step, independently of later pane activity. `managed_task_reaps` persists finished parked task panes (`pane`, `session_id`, `retired_at`, `reap_after`) across restarts for bounded automatic cleanup.
 - `attachments`: managed image ID and owning session. History cleanup derives file names only from validated IDs and preserves copies referenced by remaining messages.
 - `settings` (keys prefixed by `session/<id>/` for named sessions, including `history_revision`):
   - `key TEXT PRIMARY KEY`, `value_json TEXT NOT NULL`
@@ -254,14 +254,17 @@ Failure:
 ### 3.2 Delivery & Loop-Guard Rules
 
 1. **Default Delivery Policy (`delivery = "auto"`)**:
-   - `request`, `handoff` → `push_when_idle` uniformly for all targets (both native `omp` and ACP), merging concurrent messages into one digest once the target is idle and avoiding Tern's single-slot pending-prompt contention while working. Explicit `delivery` (`push_now`, `inbox_only`) overrides this choice.
-   - `reply` → if the target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve it immediately and mark delivery `delivered` without a second prompt; otherwise `push_when_idle`.
+   - `request`, `handoff` → `push_now` uniformly for all targets (both native `omp` and ACP, including working panes), delivered over TSP `cx.session:event("send")` without touching Tern's 1-slot `agents:ask` pending-prompt buffer. Explicit `delivery` (`push_when_idle`, `inbox_only`) overrides this choice.
+   - `reply` → if the target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve it immediately and mark delivery `delivered` without a second prompt; otherwise `push_now`.
    - `fyi`, `board_event` → `inbox_only` (recorded on the shared blackboard without waking the recipient; surfaced passively via blackboard unread awareness).
-2. **Per-Pane Serial Lock & Waiting-Input Protection**:
-   - Never call `cx.agents:ask` when target `state == "waiting_input"` (user approval/question active) or `state == "exited"`.
+2. **Per-Pane Serial Lock, Draft Protection & Waiting-Input Guard**:
+   - Never submit when target `state == "waiting_input"`, `state == "exited"`, or a blocking overlay is present in `surface.layer`.
+   - On `omp` (non-`acp` TSP surfaces), if the composer editor holds an unsent human draft (`ed.p.text` non-blank), `agents.ask` returns `COMPOSER_DRAFT` and the scheduler defers with bounded backoff (`2s` → `5s`) until the draft clears or state changes. `tern acp` preserves drafts natively on TSP `send`.
+   - On non-TSP raw PTY panes, `agents.ask` refuses while `working` (`NON_TSP_BUSY`) so the scheduler downgrades that delivery to `push_when_idle` instead of wedging Tern's single-slot `cx.agents:ask` buffer.
    - Mute and session pause hold automatic pushes until unmuted, resumed or manually flushed. Managed task panes hold all pushes until result capture finishes.
-   - One `agents.ask` at a time per pane. While `working` only `push_now` is eligible. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. This confirms submission, not when the adapter reads it. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
-   - A transient refusal leaves the batch queued for the next state change or window sync, including while working. If a busy `push_now` collides with Tern's single-slot pending prompt error (`pending prompt` / `待处理的提示词`), its delivery downgrades to `push_when_idle` to prevent repeated busy retries until the pane is idle. Resuming delivery and unmuting also flush eligible messages.
+   - One `agents.ask` at a time per pane. While `working` only `push_now` is eligible. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
+   - A transient refusal leaves the batch queued (`COMPOSER_DRAFT` / `NOT_READY` schedule a short backoff retry; `NON_TSP_BUSY` or legacy `pending prompt` / `待处理的提示词` errors downgrade to `push_when_idle`). Resuming delivery and unmuting also flush eligible messages.
+
    - Multiple `queued` deliveries for the same pane collapse into ONE structured prompt:
      ```text
      [Intercom Inbox — 2 message(s) for pane 56938381443096]
@@ -290,6 +293,8 @@ Omit both `to` and `targets` for Chat-style delivery: inline `@alias`, `@42` and
 - The shared root note returns `message_id`, `thread_id` and `task`. Leading mentions receive the leading text. Each task starts a new parked child; `agent_finished.result = done` releases the next stage. Idle or waiting for input never implies success. Ordinary queued pushes wait until the task releases its pane. Never retry an ambiguous start or a failed park. A park warning retains the live pane.
 - Each mention group receives the rendered prefix through the next marker or end of text, on the original thread and under the usual delivery rules. With no final mentions the result is a note. `task.result` defaults to `inline` (up to 4,096 characters per output, with a handle for longer or missing text); `handle` passes just the pane and read reference. Subsequent child prompts use the same mode. `task.cwd` defaults to the caller's directory; `task.agent` selects a preset, not a custom command.
 - Read status with `intercom_task_read`. A failed turn, closed pane or failed launch stops later tasks and mentions. A companion restart retains bound running steps, waiting for an explicit finish event; interrupted launches or deliveries are not replayed. Ending the room retires unfinished runs, while history clear removes all their state and results.
+- **Automatic Task Pane Reclamation**: finished parked `@task(...)` panes (`done` or `failed`) enter `managed_task_reaps` with a 5-minute idle TTL and a per-session LRU cap of 2 retained panes (oldest untouched pane is stopped immediately via `agents.stop` when a 3rd finishes; all remaining untouched panes are stopped once TTL expires). Read-only `intercom_read_agent` refreshes the grace TTL. Any adoption signal — unparking/focusing the pane, receiving an actionable message or becoming `working`/`waiting_input`, assigning an `alias`, or spawning a live child under it — permanently disarms automatic reaping. Saved `managed_results` remain readable via `intercom_task_read` after reclamation.
+
 
 ### 3.3 `HubSnapshot` Shape (pushed over SSE `event: hub` & returned by `GET /api/hub`)
 

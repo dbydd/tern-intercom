@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { formatInboxDigest } from "../../server/scheduler.ts";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { WindowBridge, type WindowConnection } from "../../server/bridge.ts";
+import { WindowBridge, WindowBridgeError, type WindowConnection } from "../../server/bridge.ts";
 import { IntercomDb } from "../../server/db.ts";
 import { startCompanionServer, type RunningCompanion } from "../../server/http.ts";
 import { MCP_TOOLS, dispatchMcpTool, handleMcpJsonRpc } from "../../server/mcp.ts";
@@ -68,7 +68,10 @@ function attachMockWindow(
 						bridge.handleReply({
 							id: req.id,
 							ok: false,
-							error: { code: "ERR", message: err instanceof Error ? err.message : String(err) },
+							error: {
+								code: err instanceof WindowBridgeError ? err.code : "ERR",
+								message: err instanceof Error ? err.message : String(err),
+							},
 						});
 					}
 				});
@@ -208,8 +211,8 @@ describe("Tern session isolation", () => {
 		await sync(1, 1);
 		const other = await service.sendMessage({ from_pane: 21, to: 22, body: "other room" });
 		const full = "字".repeat(5000);
-		const first = await service.sendMessage({ from_pane: 11, to: 12, body: full });
-		const broadcast = await service.sendMessage({ from_pane: 11, to: "@all", body: "everyone" });
+		const first = await service.sendMessage({ from_pane: 11, to: 12, body: full, delivery: "push_when_idle" });
+		const broadcast = await service.sendMessage({ from_pane: 11, to: "@all", body: "everyone", delivery: "push_when_idle" });
 		expect(broadcast.deliveries.map(d => d.target_pane)).toEqual([12, 13]);
 		const note = await service.sendMessage({ to: "@note", human: true, body: "remember" }, 1);
 		db.sqlite.exec("UPDATE messages SET created_at = 100");
@@ -443,8 +446,11 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 });
 
 describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait_reply", () => {
-	async function workingRoom(handler: (req: RpcRequest) => unknown = () => ({ delivered: true })) {
-		const server = startCompanionServer({ dataDir: makeTempDir(), heartbeatMs: 0, orphanTimeoutMs: 0 });
+	async function workingRoom(
+		handler: (req: RpcRequest) => unknown = () => ({ delivered: true, transport: "tsp_send" }),
+		serverOpts: { retryDelayMs?: number; maxRetryDelayMs?: number } = {},
+	) {
+		const server = startCompanionServer({ dataDir: makeTempDir(), heartbeatMs: 0, orphanTimeoutMs: 0, ...serverOpts });
 		runningServers.push(server);
 		const { service, bridge } = server;
 		const scope = { window_id: "acp", conn_id: "acp-1", session_id: 1 };
@@ -461,51 +467,43 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		return { service, sentRpcs, sync, state };
 	}
 
-	test("auto queues actionable messages until idle across all runtimes (omp and ACP), while explicit push_now submits immediately", async () => {
+	test("auto submits actionable messages immediately while working across omp and ACP, without draining deferred or silent messages", async () => {
 		const { service, sentRpcs, state } = await workingRoom();
 		const route = { from_pane: 10, to: 20 };
-		await service.sendMessage({ ...route, body: "later" });
+		await service.sendMessage({ ...route, body: "later", delivery: "push_when_idle" });
 		await service.sendMessage({ ...route, body: "silent", kind: "fyi" });
 		await service.sendMessage({ ...route, body: "board", kind: "board_event" });
 		await service.sendMessage({ ...route, body: "no push", delivery: "inbox_only" });
 		const post = await service.sendMessage({ targets: [10, 20, 30], human: true, body: "change direction" }, 1);
 		expect(post.deliveries).toMatchObject([
-			{ target_pane: 10, mode: "push_when_idle", status: "queued" },
-			{ target_pane: 20, mode: "push_when_idle", status: "queued" },
-			{ target_pane: 30, mode: "push_when_idle", status: "queued" },
+			{ target_pane: 10, mode: "push_now", status: "delivered" },
+			{ target_pane: 20, mode: "push_now", status: "delivered" },
+			{ target_pane: 30, mode: "push_now", status: "delivered" },
 		]);
-		expect(sentRpcs).toHaveLength(0);
-
-		// Explicit push_now submits immediately while working without draining queued push_when_idle or silent messages.
-		const urgent = await service.sendMessage({ ...route, body: "urgent now", delivery: "push_now" });
-		expect(urgent.deliveries[0]).toMatchObject({ mode: "push_now", status: "delivered" });
-		expect(sentRpcs).toHaveLength(1);
-		expect(sentRpcs[0]).toMatchObject({ method: "agents.ask", params: { pane: 20, session_id: 1 } });
+		expect(sentRpcs.map(r => r.params.pane)).toEqual([10, 20, 30]);
+		expect(sentRpcs[0]).toMatchObject({ method: "agents.ask", params: { session_id: 1 } });
 		expect(sentRpcs[0]!.params.text).toContain("1 message(s)");
-		expect(sentRpcs[0]!.params.text).toContain("urgent now");
+		expect(sentRpcs[0]!.params.text).toContain("change direction");
 
 		await service.sendMessage({ ...route, body: "handover", kind: "handoff" });
 		await service.sendMessage({ ...route, body: "answer", in_reply_to: post.message_id });
-		expect(sentRpcs).toHaveLength(1);
+		expect(sentRpcs[3]!.params.text).toContain("handover");
+		expect(sentRpcs[4]!.params.text).toContain("answer");
 
-		// On idle, all queued push_when_idle messages merge into ONE digest; silent messages stay in inbox.
+		// On idle, deferred push_when_idle flushes cleanly; silent messages stay in inbox.
 		await state("idle");
-		expect(sentRpcs).toHaveLength(2);
-		const merged = String(sentRpcs[1]!.params.text);
-		expect(merged).toContain("4 message(s)");
-		expect(merged).toContain("later");
-		expect(merged).toContain("change direction");
-		expect(merged).toContain("handover");
-		expect(merged).toContain("answer");
+		expect(sentRpcs).toHaveLength(6);
+		expect(sentRpcs[5]!.params.text).toContain("later");
+		expect(sentRpcs[5]!.params.text).toContain("1 message(s)");
 	});
 
-	test("explicit push_now while busy serializes concurrent sends and drains the next digest on acceptance, without an idle edge", async () => {
+	test("busy auto sends serialize concurrent pushes and drain the next digest on acceptance, without an idle edge", async () => {
 		const gate = Promise.withResolvers<void>();
 		const { service, sentRpcs, sync } = await workingRoom(async () => {
 			await gate.promise;
-			return { delivered: true };
+			return { delivered: true, transport: "tsp_send" };
 		});
-		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body, delivery: "push_now" });
+		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body });
 		const first = send("initial");
 		await sync(); // A repeated working snapshot must not confirm an outstanding RPC.
 		await send("second");
@@ -520,9 +518,9 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		expect(text).not.toContain("initial");
 	});
 
-	test("approval, pause and mute hold explicit busy push_now deliveries; resuming does not need idle", async () => {
+	test("approval, pause and mute hold busy deliveries; resuming does not need idle", async () => {
 		const { service, sentRpcs, state } = await workingRoom();
-		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body, delivery: "push_now" });
+		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body });
 		await state("waiting_input");
 		await send("after approval");
 		expect(await service.flushQueued(20)).toEqual({ pushed: 0 });
@@ -542,47 +540,84 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		expect(sentRpcs[2]!.params.text).toContain("resume");
 	});
 
-	test("busy push_now downgrades to push_when_idle on pending-prompt refusal, retries other transient errors, and replies to a waiter never prompt", async () => {
-		let refusedTransient = false;
+	test("COMPOSER_DRAFT defers with automatic short retry, NON_TSP_BUSY downgrades to push_when_idle, and replies to a waiter never prompt", async () => {
+		let draftActive = true;
+		let refusedNonTsp = false;
 		let refusedPending = false;
+		const draftRetryDelivered = Promise.withResolvers<void>();
 		const { service, sentRpcs, sync, state } = await workingRoom((req) => {
 			const text = String(req.params.text ?? "");
-			if (text.includes("retry this") && !refusedTransient) {
-				refusedTransient = true;
-				throw new Error("window busy");
+			if (text.includes("respect human draft")) {
+				if (draftActive) {
+					throw new WindowBridgeError("COMPOSER_DRAFT", "human has unsent draft in composer");
+				}
+				draftRetryDelivered.resolve();
+			}
+			if (text.includes("raw pty busy") && !refusedNonTsp) {
+				refusedNonTsp = true;
+				throw new WindowBridgeError("NON_TSP_BUSY", "non-TSP agent cannot accept prompts while working");
 			}
 			if (text.includes("collide pending") && !refusedPending) {
 				refusedPending = true;
 				throw new Error("runtime error: 智能体已有待处理的提示词");
 			}
-			return { delivered: true };
-		});
-		const route = { from_pane: 10, to: 20 };
-		const result = await service.sendMessage({ ...route, body: "retry this", delivery: "push_now" });
-		expect(result.deliveries[0]!.status).toBe("queued");
-		expect(result.deliveries[0]!.mode).toBe("push_now");
-		await sync();
-		await new Promise((r) => setTimeout(r, 0));
-		expect(sentRpcs).toHaveLength(2);
-		expect(sentRpcs[1]!.params.text).toContain("retry this");
-		expect(service.db.getDelivery(result.deliveries[0]!.delivery_id)?.status).toBe("delivered");
+			return { delivered: true, transport: "tsp_send" };
+		}, { retryDelayMs: 15, maxRetryDelayMs: 30 });
 
-		// A pending-prompt refusal while working downgrades to push_when_idle so working syncs stop hammering Tern.
-		const collided = await service.sendMessage({ ...route, body: "collide pending", delivery: "push_now" });
+		const route = { from_pane: 10, to: 20 };
+		// 1. COMPOSER_DRAFT keeps push_now queued and retries automatically once human clears/sends the draft.
+		const deferred = await service.sendMessage({ ...route, body: "respect human draft" });
+		expect(deferred.deliveries[0]!.status).toBe("queued");
+		expect(deferred.deliveries[0]!.mode).toBe("push_now");
+		const firstAttemptCount = sentRpcs.length;
+		const markedDelivered = Promise.withResolvers<void>();
+		const origMark = service.db.markDeliveriesStatus.bind(service.db);
+		service.db.markDeliveriesStatus = (ids, nextStatus, extra) => {
+			origMark(ids, nextStatus, extra);
+			if (nextStatus === "delivered" && ids.includes(deferred.deliveries[0]!.delivery_id)) {
+				markedDelivered.resolve();
+			}
+		};
+		draftActive = false;
+		await Promise.all([draftRetryDelivered.promise, markedDelivered.promise]);
+		service.db.markDeliveriesStatus = origMark;
+		expect(sentRpcs.length).toBeGreaterThan(firstAttemptCount);
+		const finalDeferred = service.db.getDelivery(deferred.deliveries[0]!.delivery_id);
+		expect(finalDeferred?.status).toBe("delivered");
+		expect(finalDeferred?.last_error).toBeNull();
+
+		// 2. NON_TSP_BUSY downgrades to push_when_idle so working syncs stop retrying until idle.
+		const beforeNonTsp = sentRpcs.length;
+		const nonTsp = await service.sendMessage({ ...route, body: "raw pty busy" });
+		expect(nonTsp.deliveries[0]!.status).toBe("queued");
+		expect(nonTsp.deliveries[0]!.mode).toBe("push_when_idle");
+		await sync();
+		await Promise.resolve();
+		expect(sentRpcs).toHaveLength(beforeNonTsp + 1); // No extra working retry!
+		await state("idle");
+		expect(sentRpcs).toHaveLength(beforeNonTsp + 2);
+		expect(sentRpcs.at(-1)!.params.text).toContain("raw pty busy");
+
+		// 3. Legacy pending-prompt refusal also downgrades cleanly to push_when_idle.
+		await state("working");
+		const beforePending = sentRpcs.length;
+		const collided = await service.sendMessage({ ...route, body: "collide pending" });
 		expect(collided.deliveries[0]!.status).toBe("queued");
 		expect(collided.deliveries[0]!.mode).toBe("push_when_idle");
 		await sync();
-		await new Promise((r) => setTimeout(r, 0));
-		expect(sentRpcs).toHaveLength(3); // No extra working retry!
+		await Promise.resolve();
+		expect(sentRpcs).toHaveLength(beforePending + 1);
 		await state("idle");
-		expect(sentRpcs).toHaveLength(4);
-		expect(sentRpcs[3]!.params.text).toContain("collide pending");
+		expect(sentRpcs).toHaveLength(beforePending + 2);
+		expect(sentRpcs.at(-1)!.params.text).toContain("collide pending");
 
-		const waiting = service.waitReply({ pane: 20, thread_id: result.thread_id, after_message_id: result.message_id });
-		await service.sendMessage({ ...route, body: "direct response", in_reply_to: result.message_id });
+		// 4. Replies matching an active waiter never prompt.
+		const beforeReply = sentRpcs.length;
+		const waiting = service.waitReply({ pane: 20, thread_id: deferred.thread_id, after_message_id: deferred.message_id });
+		await service.sendMessage({ ...route, body: "direct response", in_reply_to: deferred.message_id });
 		expect((await waiting)?.body).toBe("direct response");
 		await sync();
-		expect(sentRpcs).toHaveLength(4);
+		expect(sentRpcs).toHaveLength(beforeReply);
 	});
 
 	test("explicit push_when_idle merges into one digest and never pushes while waiting_input", async () => {
@@ -777,9 +812,23 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 });
 
 describe("Body-first posts and managed tasks", () => {
-	async function room(options: { dir?: string; early?: boolean; unavailableDeck?: boolean; noLaunch?: boolean } = {}) {
+	async function room(options: {
+		dir?: string;
+		early?: boolean;
+		unavailableDeck?: boolean;
+		noLaunch?: boolean;
+		taskReapTtlMs?: number;
+		taskReapMaxRetained?: number;
+		extraSyncAgents?: Array<{ pane: number; session: number | null; cwd: string; state: "idle" | "working"; parked?: boolean }>;
+	} = {}) {
 		const dir = options.dir ?? makeTempDir();
-		const server = startCompanionServer({ dataDir: dir, heartbeatMs: 0, orphanTimeoutMs: 0 });
+		const server = startCompanionServer({
+			dataDir: dir,
+			heartbeatMs: 0,
+			orphanTimeoutMs: 0,
+			taskReapTtlMs: options.taskReapTtlMs,
+			taskReapMaxRetained: options.taskReapMaxRetained,
+		});
 		runningServers.push(server);
 		const { service, bridge } = server;
 		const scope = { window_id: "board", conn_id: "board-1", session_id: 1 };
@@ -789,20 +838,26 @@ describe("Body-first posts and managed tasks", () => {
 		let next = options.dir ? 41 : 40;
 		const { sentRpcs } = attachMockWindow(bridge, {
 			windowId: scope.window_id, connId: scope.conn_id, panes: [], lastActiveAt: 1,
-			handler: async ({ method }) => {
-				if (method === "agents.ask") return { ok: true };
+			handler: async ({ method, params }) => {
+				if (method === "agents.ask" || method === "agents.stop" || method === "layout.unpark" || method === "layout.focus") {
+					return { ok: true };
+				}
+				if (method === "agents.read") {
+					return { pane: params.pane, source: "transcript", messages: [], last_message: "saved", screen: null };
+				}
 				if (method !== "agents.start" || options.noLaunch) throw new Error("Could not launch");
 				const pane = ++next;
 				if (options.early && pane === 41) await finish(pane, "fast result");
 				return options.unavailableDeck ? { pane, parked: false, park_error: "deck unavailable" } : { pane, parked: true };
 			},
 		});
+		const extraAgents = options.extraSyncAgents ?? (options.dir ? [{ pane: 41, session: null, cwd: dir, state: "working" as const, parked: true }] : []);
 		await service.handleWindowSync({ ...scope, agents: [
 			{ pane: 11, session: 1, cwd: dir, state: "working" },
 			{ pane: 12, session: 1, cwd: dir, state: "idle" },
 			{ pane: 13, session: 1, cwd: dir, state: "working" },
 			{ pane: 21, session: 2, cwd: dir, state: "idle" },
-			...(options.dir ? [{ pane: 41, session: null, cwd: dir, state: "working" as const, parked: true }] : []),
+			...extraAgents,
 		] });
 		service.registerAgent({ pane: 11, alias: "lead" });
 		service.registerAgent({ pane: 12, alias: "reviewer" });
@@ -827,7 +882,7 @@ describe("Body-first posts and managed tasks", () => {
 		expect(service.getHubSnapshot(1).messages[0]?.body).toBe("备注 foo(bar) @reviewer user@site.org @");
 		const post = await send("请@reviewer 检查，@13 和 @reviewer.");
 		expect(post.deliveries.map((d: { target_pane: number }) => d.target_pane)).toEqual([12, 13]);
-		expect(sentRpcs.map(r => r.params.pane)).toEqual([12]);
+		expect(sentRpcs.map(r => r.params.pane)).toEqual([12, 13]);
 		const reply = await mcp("intercom_send", { in_reply_to: post.message_id, body: "ok" }, 12);
 		expect(reply).toMatchObject({ thread_id: post.thread_id, kind: "reply", deliveries: [{ target_pane: 11 }] });
 		const rerouted = await mcp("intercom_send", { in_reply_to: post.message_id, body: "@peer next" }, 12);
@@ -886,9 +941,10 @@ describe("Body-first posts and managed tasks", () => {
 		await finish(41, "first body");
 		expect(service.getInbox({ pane: 13 })[0]?.body).toContain("pane 41");
 		expect(service.getInbox({ pane: 12 })).toEqual([]);
-		expect(sentRpcs[1]?.params.prompt).toContain("intercom_task_read");
+		expect(sentRpcs[1]).toMatchObject({ method: "agents.ask", params: { pane: 13 } });
+		expect(sentRpcs[2]?.params.prompt).toContain("intercom_task_read");
 		await finish(42, "last body");
-		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.start", "agents.ask"]);
+		expect(sentRpcs.map(r => r.method)).toEqual(["agents.start", "agents.ask", "agents.start", "agents.ask"]);
 		const delivered = service.getInbox({ pane: 12 })[0]!.body;
 		expect(delivered).toContain("pane 42");
 		expect(delivered).toContain(post.message_id);
@@ -947,6 +1003,103 @@ describe("Body-first posts and managed tasks", () => {
 		expect(sentRpcs[1]?.params.pane).toBe(41);
 		await finish(42, "done");
 		expect((await read(message_id)).status).toBe("done");
+	});
+
+	test("auto-reaps finished parked task panes by per-session LRU cap and idle TTL while preserving saved results", async () => {
+		const { send, read, service, sentRpcs, finish } = await room({ taskReapTtlMs: 300_000, taskReapMaxRetained: 2 });
+		const { message_id } = await send("@task(one) @task(two) @task(three)");
+
+		await finish(41, "result-1");
+		await finish(42, "result-2");
+		// Within LRU cap (2): neither 41 nor 42 is stopped yet.
+		expect(sentRpcs.filter(r => r.method === "agents.stop")).toEqual([]);
+
+		// 3rd finished task exceeds LRU cap of 2 -> oldest untouched pane (41) is immediately stopped.
+		await finish(43, "result-3");
+		expect(sentRpcs.filter(r => r.method === "agents.stop").map(r => r.params.pane)).toEqual([41]);
+		expect(service.db.getAgent(41)?.alive).toBe(false);
+		expect(service.db.getAgent(42)?.alive).toBe(true);
+		expect(service.db.getAgent(43)?.alive).toBe(true);
+		// Saved result for reaped pane 41 remains readable via intercom_task_read.
+		expect(await read(message_id, 1)).toMatchObject({ status: "done", steps: [{ step: 1, pane: 41, last_message: "result-1" }] });
+
+		// Silent @all board_event (inbox_only) must NOT adopt finished task panes 42/43.
+		await service.sendMessage({ to: "@all", kind: "board_event", delivery: "inbox_only", body: "card moved" }, 1);
+		// Read-only intercom_read_agent refreshes 42's grace window without permanently adopting it.
+		const origDue43 = service.db.listTaskReaps().find(r => r.pane === 43)!.reap_after;
+		await service.readAgent({ target: 42 }, 1);
+		service.tasks.touch(42, origDue43 + 60_000);
+
+		// Sweeping just past 43's original TTL reaps 43 while keeping refreshed 42 alive.
+		expect(await service.tasks.reapSweep(origDue43 + 1)).toBe(1);
+		expect(sentRpcs.filter(r => r.method === "agents.stop").map(r => r.params.pane)).toEqual([41, 43]);
+		expect(service.db.getAgent(42)?.alive).toBe(true);
+
+		// Sweeping past refreshed TTL reaps 42 too -> steady-state 0 leaked task panes.
+		expect(await service.tasks.reapSweep(origDue43 + 400_000)).toBe(1);
+		expect(sentRpcs.filter(r => r.method === "agents.stop").map(r => r.params.pane)).toEqual([41, 43, 42]);
+		expect(service.db.listTaskReaps()).toEqual([]);
+	});
+
+	test("adoption guards protect unparked, aliased, messaged, parent, and manually spawned panes from task reaping", async () => {
+		const { send, service, sentRpcs, finish, dir } = await room({ taskReapTtlMs: 300_000, taskReapMaxRetained: 0 });
+		// Manually spawned parked subagent (NOT a @task) must never be tracked or reaped.
+		const manual = await service.spawnAgent({ caller_pane: 11, cwd: dir, prompt: "long-lived worker", parked: true }, 1);
+		await finish(manual.pane, "manual turn done");
+
+		// 1. Unparked task pane is adopted and survives reapSweep.
+		await send("@task(A)");
+		const pUnpark = manual.pane + 1;
+		await service.controlAgent({ target: pUnpark, action: "unpark" }, 1);
+		await finish(pUnpark, "done-a");
+
+		// 2. Aliased task pane is adopted.
+		await send("@task(B)");
+		const pAlias = pUnpark + 1;
+		service.registerAgent({ pane: pAlias, alias: "keeper" }, 1);
+		await finish(pAlias, "done-b");
+
+		// 3. Task pane with actionable follow-up message is adopted.
+		await send("@task(C)");
+		const pMsg = pAlias + 1;
+		await service.sendMessage({ from_pane: 11, to: pMsg, body: "follow up" }, 1);
+		await finish(pMsg, "done-c");
+
+		// 4. Task pane that spawns a live child is adopted.
+		await send("@task(D)");
+		const pParent = pMsg + 1;
+		await service.spawnAgent({ caller_pane: pParent, cwd: dir, prompt: "grandchild", parked: true }, 1);
+		await finish(pParent, "done-d");
+
+		// Advance well past TTL: none of the adopted or manual panes may be stopped.
+		expect(await service.tasks.reapSweep(Date.now() + 600_000)).toBe(0);
+		expect(sentRpcs.filter(r => r.method === "agents.stop")).toEqual([]);
+		for (const pane of [manual.pane, pUnpark, pAlias, pMsg, pParent]) {
+			expect(service.db.getAgent(pane)?.alive).toBe(true);
+		}
+	});
+
+	test("persisted managed_task_reaps survives Companion restart and sweeps overdue panes after window sync", async () => {
+		const before = await room({ taskReapTtlMs: 300_000, taskReapMaxRetained: 2 });
+		await before.send("@task(persist-me)");
+		await before.finish(41, "saved before restart");
+		expect(before.service.db.listTaskReaps().map(r => r.pane)).toEqual([41]);
+		// Simulate elapsed TTL while Companion was down.
+		before.service.db.sqlite.query("UPDATE managed_task_reaps SET reap_after = 1 WHERE pane = 41").run();
+		before.stop();
+		runningServers.pop();
+
+		const after = await room({
+			dir: before.dir,
+			taskReapTtlMs: 300_000,
+			taskReapMaxRetained: 2,
+			extraSyncAgents: [{ pane: 41, session: 1, cwd: before.dir, state: "idle", parked: true }],
+		});
+		// Wait for onWindowSync's async sweep (initiated during room() sync) to settle cleanly.
+		await after.service.tasks.reapSweep();
+		expect(after.sentRpcs.filter(r => r.method === "agents.stop").map(r => r.params.pane)).toEqual([41]);
+		expect(after.service.db.getAgent(41)?.alive).toBe(false);
+		expect(after.service.db.listTaskReaps()).toEqual([]);
 	});
 });
 
@@ -1475,7 +1628,7 @@ describe("Shared blackboard unread activity awareness", () => {
 			// 1. Thread with an earlier peer message + a queued @frontend message.
 			const peerLead = await service.sendMessage({ from_pane: 10, to: 20, body: "Peer context before tapping frontend" }, 1);
 			const queuedInbox = await service.sendMessage({
-				from_pane: 10, to: 30, thread_id: peerLead.thread_id, body: "Pull this via inbox while working",
+				from_pane: 10, to: 30, thread_id: peerLead.thread_id, body: "Pull this via inbox while working", delivery: "push_when_idle",
 			}, 1);
 			expect(service.whoami(30).queued_count).toBe(1);
 			expect(service.whoami(30).unread_count).toBe(1);
@@ -1495,14 +1648,14 @@ describe("Shared blackboard unread activity awareness", () => {
 			expect(service.whoami(30).unread_threads.map((t) => t.thread_id)).toEqual([peerLead.thread_id]);
 
 			// 2. Queued push read via intercom_history(thread_id) is also consumed and does NOT push on idle.
-			const queuedHist = await service.sendMessage({ from_pane: 10, to: 30, body: "Read via history while working" }, 1);
+			const queuedHist = await service.sendMessage({ from_pane: 10, to: 30, body: "Read via history while working", delivery: "push_when_idle" }, 1);
 			expect(service.whoami(30).queued_count).toBe(1);
 			await dispatchMcpTool(service, "intercom_history", { thread_id: queuedHist.thread_id }, { pane: 30 });
 			expect(service.whoami(30).queued_count).toBe(0);
 			expect(service.whoami(30).unread_count).toBe(0);
 
 			// 3. Replying with in_reply_to cancels any pending push on the replied-to message.
-			const queuedReply = await service.sendMessage({ from_pane: 10, to: 30, body: "Need quick answer" }, 1);
+			const queuedReply = await service.sendMessage({ from_pane: 10, to: 30, body: "Need quick answer", delivery: "push_when_idle" }, 1);
 			expect(service.whoami(30).queued_count).toBe(1);
 			await service.sendMessage({
 				from_pane: 30, to: 10, thread_id: queuedReply.thread_id, in_reply_to: queuedReply.message_id, body: "Got it!",
@@ -1526,8 +1679,8 @@ describe("Shared blackboard unread activity awareness", () => {
 
 			const noteA = await service.sendMessage({ to: "@note", human: true, body: "Board note A" }, 1);
 			const noteB = await service.sendMessage({ to: "@note", human: true, body: "Board note B" }, 1);
-			const queuedMark = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via mark_read" }, 1);
-			const queuedLegacy = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via legacy ack" }, 1);
+			const queuedMark = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via mark_read", delivery: "push_when_idle" }, 1);
+			const queuedLegacy = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via legacy ack", delivery: "push_when_idle" }, 1);
 			const room2Note = await service.sendMessage({ to: "@note", human: true, body: "Room 2 private" }, 2);
 
 			// Mark noteA by thread_id + queuedMark by message_ids via intercom_mark_read.

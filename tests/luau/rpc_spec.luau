@@ -57,12 +57,16 @@ type MockCxOpts = {
 	switch_err: string?,
 	start_mode: string?,
 	start_err: string?,
+	agents: { { [string]: any } }?,
+	surfaces: { [number]: any }?,
+	surface_api: boolean?,
 }
 
 local function make_mock_cx(opts: MockCxOpts?)
 	local cfg: MockCxOpts = opts or {}
 	local log: { [string]: any } = {
 		asked = {},
+		events = {},
 		toasts = {},
 		focused = {},
 		started = {},
@@ -125,6 +129,20 @@ local function make_mock_cx(opts: MockCxOpts?)
 			read = function(_self: any, pane: number, _opts: any)
 				return "screen text for pane " .. tostring(pane)
 			end,
+			surface = if cfg.surfaces ~= nil or cfg.surface_api == true
+				then function(_self: any, pane: number)
+					local sf = if cfg.surfaces ~= nil then cfg.surfaces[pane] else nil
+					if sf == nil then
+						error("pane has no live surface")
+					end
+					return sf
+				end
+				else nil,
+			event = if cfg.surfaces ~= nil or cfg.surface_api == true
+				then function(_self: any, pane: number, ev: { [string]: any })
+					table.insert(log.events, { pane = pane, ev = ev })
+				end
+				else nil,
 		},
 		sessions = {
 			current = function(): { [string]: any }
@@ -151,6 +169,9 @@ local function make_mock_cx(opts: MockCxOpts?)
 		},
 		agents = {
 			list = function(): { { [string]: any } }
+				if cfg.agents ~= nil then
+					return cfg.agents
+				end
 				local list: { { [string]: any } } = {
 					{ pane = 101, command = nil, model = "Gemini 4 Neon", cwd = "/repo", state = "idle", last_message = "Hi from omp" },
 					{ pane = 102, command = "tern acp agy", model = "Gemini 4 Neon", cwd = "/repo", state = "working", last_message = "Hi from agy" },
@@ -745,6 +766,142 @@ test("scoped boards and whiteboards hide other sessions and reject their panes",
 	rpc.dispatch(cx, "whiteboard.edit", { pane = 200, edits = { { op = "add" } }, session_id = 4 }, hooks, function(ok, r)
 		assert_true(ok and r.refs.a == "1", "whiteboard edit accepts an in-scope pane")
 	end)
+end)
+
+test("agents.ask prefers TSP session:event(send) with sf, guards omp drafts/overlays/waiting_input, and protects non-TSP working panes", function()
+	local function make_surface(sf_id: string, editor_props: { [string]: any }, layer: any?)
+		return {
+			surface = { id = sf_id, mode = "inline", role = "omp.session" },
+			dock = {
+				id = "dock",
+				k = "col",
+				c = {
+					{
+						id = "dock.composer",
+						k = "col",
+						c = {
+							{ id = if sf_id == "acp" then "dock.composer.line.input" else "ed", k = "editor", p = editor_props },
+						},
+					},
+				},
+			},
+			layer = layer or { id = "layer", k = "col" },
+		}
+	end
+
+	-- 1. Working omp with empty draft uses TSP send with mandatory sf field, never cx.agents:ask.
+	local cx1, log1 = make_mock_cx({
+		agents = {
+			{ pane = 101, command = nil :: any, cwd = "/repo", state = "working" },
+			{ pane = 102, command = "tern acp agy" :: any, cwd = "/repo", state = "working" },
+		},
+		surfaces = {
+			[101] = make_surface("s1", { sendable = true, readonly = false, text = "   " }, {
+				id = "layer",
+				k = "col",
+				c = { { id = "t1", k = "toast", p = { text = "saved" } } }, -- non-blocking toast allowed
+			}),
+			[102] = make_surface("acp", { sendable = true, readonly = false, text = "human draft kept by acp" }),
+		},
+	})
+	rpc.dispatch(cx1, "agents.ask", { pane = 101, text = "steer omp" }, hooks, function(ok, r)
+		assert_true(ok and r.delivered == true and r.transport == "tsp_send", "working omp delivers via tsp_send")
+	end)
+	assert_eq(#log1.asked, 0, "omp TSP send bypasses cx.agents:ask")
+	assert_eq(#log1.events, 1, "one TSP event emitted for omp")
+	assert_eq(log1.events[1].pane, 101, "event pane")
+	assert_eq(log1.events[1].ev.ev, "send", "event kind")
+	assert_eq(log1.events[1].ev.sf, "s1", "mandatory sf surface id included")
+	assert_eq(log1.events[1].ev.id, "ed", "editor id included")
+	assert_eq(log1.events[1].ev.text, "steer omp", "event text")
+
+	-- 2. Working tern acp delivers even when human has an unsent draft (tern acp preserves draft natively).
+	rpc.dispatch(cx1, "agents.ask", { pane = 102, text = "queue acp" }, hooks, function(ok, r)
+		assert_true(ok and r.delivered == true and r.transport == "tsp_send", "working acp delivers via tsp_send")
+	end)
+	assert_eq(#log1.events, 2, "second TSP event emitted for acp")
+	assert_eq(log1.events[2].ev.sf, "acp", "acp surface id")
+	assert_eq(log1.events[2].ev.id, "dock.composer.line.input", "acp editor id")
+
+	-- 3. omp with non-empty human draft defers cleanly with COMPOSER_DRAFT.
+	local cx_draft, log_draft = make_mock_cx({
+		agents = { { pane = 101, command = nil, cwd = "/repo", state = "working" } },
+		surfaces = { [101] = make_surface("s1", { sendable = true, text = "user still typing" }) },
+	})
+	rpc.dispatch(cx_draft, "agents.ask", { pane = 101, text = "wait for human" }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "COMPOSER_DRAFT", "omp defers when human draft is non-empty")
+	end)
+	assert_eq(#log_draft.events, 0, "no event sent when draft present")
+	assert_eq(#log_draft.asked, 0, "no fallback ask when draft present")
+
+	-- 4. waiting_input, active modal overlay, exited, and non-sendable composer are all guarded.
+	local cx_guards, log_guards = make_mock_cx({
+		agents = {
+			{ pane = 101, command = "tern acp agy" :: any, cwd = "/repo", state = "waiting_input" },
+			{ pane = 102, command = "tern acp agy" :: any, cwd = "/repo", state = "working" },
+			{ pane = 103, command = nil :: any, cwd = "/repo", state = "working" },
+			{ pane = 104, command = nil :: any, cwd = "/repo", state = "exited" },
+		},
+		surfaces = {
+			[101] = make_surface("acp", { sendable = true, text = "" }),
+			[102] = make_surface("acp", { sendable = true, text = "" }, {
+				id = "layer",
+				k = "col",
+				c = { { id = "layer.permission", k = "overlay", p = {} } },
+			}),
+			[103] = make_surface("s1", { sendable = false, text = "" }),
+		},
+	})
+	rpc.dispatch(cx_guards, "agents.ask", { pane = 101, text = "blocked perm" }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "WAITING_INPUT", "waiting_input blocks even when sendable=true")
+	end)
+	rpc.dispatch(cx_guards, "agents.ask", { pane = 102, text = "blocked overlay" }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "WAITING_INPUT", "active overlay in sf.layer blocks")
+	end)
+	rpc.dispatch(cx_guards, "agents.ask", { pane = 103, text = "booting" }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "NOT_READY", "sendable=false returns NOT_READY")
+	end)
+	rpc.dispatch(cx_guards, "agents.ask", { pane = 104, text = "dead" }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "AGENT_EXITED", "exited agent fails immediately")
+	end)
+	assert_eq(#log_guards.events, 0, "guards emitted zero events")
+	assert_eq(#log_guards.asked, 0, "guards never fell back to cx.agents:ask")
+
+	-- 5. Non-TSP raw PTY panes: refuse while working (NON_TSP_BUSY), fall back to cx.agents:ask when idle.
+	local cx_pty, log_pty = make_mock_cx({
+		surface_api = true,
+		agents = {
+			{ pane = 101, command = "codex", cwd = "/repo", state = "idle" },
+			{ pane = 102, command = "codex", cwd = "/repo", state = "working" },
+		},
+	})
+	rpc.dispatch(cx_pty, "agents.ask", { pane = 102, text = "busy pty" }, hooks, function(ok, err)
+		assert_true(not ok and err.code == "NON_TSP_BUSY", "busy non-TSP pane refuses instead of wedging agents:ask")
+	end)
+	assert_eq(#log_pty.asked, 0, "never calls cx.agents:ask on busy non-TSP pane")
+	rpc.dispatch(cx_pty, "agents.ask", { pane = 101, text = "idle pty" }, hooks, function(ok, r)
+		assert_true(ok and r.delivered == true and r.transport == "agents_ask", "idle non-TSP pane uses cx.agents:ask")
+	end)
+	assert_eq(#log_pty.asked, 1, "idle non-TSP pane called cx.agents:ask")
+	assert_eq(log_pty.asked[1].pane, 101, "idle non-TSP pane id")
+
+	-- 6. Real Tern exposes cx.session as a Luau userdata (extern type), not a plain table.
+	local cx_ud, log_ud = make_mock_cx({
+		agents = { { pane = 102, command = "tern acp agy" :: any, cwd = "/repo", state = "working" } },
+		surfaces = { [102] = make_surface("acp", { sendable = true, text = "" }) },
+	})
+	local raw_session = cx_ud.session
+	local ud_session = newproxy(true)
+	local mt = getmetatable(ud_session)
+	mt.__index = raw_session
+	cx_ud.session = ud_session
+	assert_eq(type(cx_ud.session), "userdata", "mock session is genuine userdata")
+	rpc.dispatch(cx_ud, "agents.ask", { pane = 102, text = "via userdata" }, hooks, function(ok, r)
+		assert_true(ok and r.delivered == true and r.transport == "tsp_send", "userdata cx.session uses tsp_send")
+	end)
+	assert_eq(#log_ud.asked, 0, "userdata cx.session never falls back to cx.agents:ask")
+	assert_eq(#log_ud.events, 1, "userdata cx.session emitted TSP event")
+	assert_eq(log_ud.events[1].ev.sf, "acp", "userdata cx.session included sf")
 end)
 
 print(string.format("rpc_spec: %d passed, %d failed", passed, failed))

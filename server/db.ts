@@ -133,6 +133,14 @@ export class IntercomDb {
 				last_message TEXT NOT NULL,
 				PRIMARY KEY (message_id, step)
 			);
+			CREATE TABLE IF NOT EXISTS managed_task_reaps (
+				pane INTEGER PRIMARY KEY,
+				session_id INTEGER,
+				retired_at INTEGER NOT NULL,
+				reap_after INTEGER NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_managed_task_reaps_session
+				ON managed_task_reaps(session_id, retired_at, pane);
 
 			CREATE TABLE IF NOT EXISTS deliveries (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -325,6 +333,65 @@ export class IntercomDb {
 
 	isTaskPane(pane: number): boolean {
 		return this.sqlite.query("SELECT 1 FROM managed_posts WHERE active_pane = ?").get(pane) !== null;
+	}
+
+	scheduleTaskReap(pane: number, sessionId: SessionId, retiredAt: number, reapAfter: number): void {
+		this.sqlite
+			.query(
+				`INSERT INTO managed_task_reaps (pane, session_id, retired_at, reap_after)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT(pane) DO UPDATE SET
+				   session_id = excluded.session_id,
+				   retired_at = excluded.retired_at,
+				   reap_after = excluded.reap_after`,
+			)
+			.run(pane, sessionId, retiredAt, reapAfter);
+	}
+
+	touchTaskReap(pane: number, reapAfter: number): boolean {
+		return (
+			this.sqlite
+				.query("UPDATE managed_task_reaps SET reap_after = MAX(reap_after, ?) WHERE pane = ?")
+				.run(reapAfter, pane).changes > 0
+		);
+	}
+
+	removeTaskReap(pane: number): boolean {
+		return this.sqlite.query("DELETE FROM managed_task_reaps WHERE pane = ?").run(pane).changes > 0;
+	}
+
+	clearTaskReapsForSession(sessionId: SessionId): void {
+		this.sqlite.query("DELETE FROM managed_task_reaps WHERE session_id IS ?").run(sessionId);
+	}
+
+	listTaskReaps(): Array<{ pane: number; session_id: SessionId; retired_at: number; reap_after: number }> {
+		const rows = this.sqlite
+			.query<{ pane: number; session_id: number | null; retired_at: number; reap_after: number }, []>(
+				"SELECT pane, session_id, retired_at, reap_after FROM managed_task_reaps ORDER BY session_id ASC, retired_at ASC, pane ASC",
+			)
+			.all();
+		return rows.map((r) => ({
+			pane: Number(r.pane),
+			session_id: r.session_id === null ? null : Number(r.session_id),
+			retired_at: Number(r.retired_at),
+			reap_after: Number(r.reap_after),
+		}));
+	}
+
+	hasPendingDeliveries(pane: number): boolean {
+		return (
+			this.sqlite
+				.query("SELECT 1 FROM deliveries WHERE target_pane = ? AND status IN ('queued', 'pushing') AND mode <> 'inbox_only' LIMIT 1")
+				.get(pane) !== null
+		);
+	}
+
+	hasLiveChildren(pane: number): boolean {
+		return (
+			this.sqlite
+				.query("SELECT 1 FROM agents WHERE parent_pane = ? AND alive = 1 AND state <> 'exited' LIMIT 1")
+				.get(pane) !== null
+		);
 	}
 
 	liveHandles(sessionId: SessionId) {

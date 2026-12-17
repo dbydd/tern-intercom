@@ -136,8 +136,9 @@ export const MCP_TOOLS: McpToolDef[] = [
 				delivery: {
 					type: "string",
 					enum: ["auto", "push_when_idle", "push_now", "inbox_only"],
-					description: "Auto queues actionable @mentions (requests, handoffs, unmatched replies) until the target is idle (push_when_idle), merging concurrent messages into one digest. Use push_now to force immediate submission while working, or inbox_only to stay silent.",
+					description: "Auto submits actionable @mentions (requests, handoffs, unmatched replies) immediately via push_now (TSP send to omp/ACP even while working; defers while a human draft is open in omp, or until idle on non-TSP panes). Use push_when_idle to defer until idle, or inbox_only to stay silent.",
 				},
+
 				thread_id: { type: "string", description: "Existing thread id to continue." },
 				in_reply_to: { type: "string", description: "Message id being answered." },
 			},

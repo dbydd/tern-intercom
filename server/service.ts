@@ -104,12 +104,23 @@ export class IntercomService {
 
 	private readonly dataDir?: string;
 
-	constructor(db: IntercomDb, bridge: WindowBridge, opts: { inFlightTtlMs?: number; dataDir?: string } = {}) {
+	constructor(
+		db: IntercomDb,
+		bridge: WindowBridge,
+		opts: {
+			inFlightTtlMs?: number;
+			retryDelayMs?: number;
+			maxRetryDelayMs?: number;
+			taskReapTtlMs?: number;
+			taskReapMaxRetained?: number;
+			dataDir?: string;
+		} = {},
+	) {
 		this.dataDir = opts.dataDir;
 		this.db = db;
 		this.bridge = bridge;
 		this.boardQueue = new BoardQueue();
-		this.tasks = new ManagedTasks(this);
+		this.tasks = new ManagedTasks(this, opts);
 		this.scheduler = new DeliveryScheduler(db, bridge, () => this.notifyHubChanged(), opts);
 	}
 
@@ -162,7 +173,20 @@ export class IntercomService {
 		const sessionId = payload.session_id ?? rows.find(a => a.pane === payload.focused_pane || a.focused)?.session ?? null;
 		if (sessionId !== null && !isSessionId(sessionId)) throw new Error("Invalid window session");
 		this.bridge.updateSync(payload, sessionId);
-		if (payload.agents) this.syncAgents(windowId, rows);
+		if (payload.agents) {
+			this.syncAgents(windowId, rows);
+			const syncedSessions = new Set<SessionId>();
+			syncedSessions.add(sessionId);
+			if (Array.isArray(payload.session_ids)) {
+				for (const id of payload.session_ids) {
+					if (isSessionId(id)) syncedSessions.add(id);
+				}
+			}
+			for (const row of rows) {
+				if (row.session !== undefined) syncedSessions.add(row.session);
+			}
+			void this.tasks.onWindowSync(syncedSessions, rows);
+		}
 		// Reconcile missed starts and retry refused prompts even if the pane stays busy.
 		for (const row of rows) {
 			if (sessionId === null || row.session != null) void this.scheduler.onAgentStateChanged(row.pane, row.state);
@@ -225,6 +249,7 @@ export class IntercomService {
 			}
 			case "focus": {
 				this.bridge.noteWindowActivity(ev.conn_id, { pane, current, session: session ?? current, activeAt: ev.at ?? Date.now() });
+				if (pane !== undefined) this.tasks.adopt(pane);
 				this.notifyHubChanged();
 				break;
 			}
@@ -263,6 +288,7 @@ export class IntercomService {
 					});
 					if (newState === "exited") this.tasks.stop(pane, "exited");
 					else if (typeof p.delivery_error === "string" && p.delivery_error) this.tasks.stop(pane, p.delivery_error);
+					else if (newState === "working" || newState === "waiting_input") this.tasks.adopt(pane);
 					await this.scheduler.onAgentStateChanged(pane, newState);
 					this.notifyHubChanged();
 				}
@@ -400,6 +426,8 @@ export class IntercomService {
 		const sessionId = this.resolveSession(input.pane, requested);
 		const parent_pane = input.parent === undefined ? undefined : this.resolveParent(input.parent, sessionId);
 		const record = this.db.registerAgent(input.pane, { ...input, session_id: sessionId, parent_pane });
+		if (typeof input.alias === "string" && input.alias.trim() !== "") this.tasks.adopt(input.pane);
+		if (parent_pane != null) this.tasks.adopt(parent_pane);
 		if (input.muted === false) void this.scheduler.flushPane(input.pane, { sessionId });
 		this.notifyHubChanged();
 		return record;
@@ -439,6 +467,7 @@ export class IntercomService {
 		});
 		this.db.setPlacement(pane, parked);
 		this.db.registerAgent(pane, { parent_pane, alias: alias ?? undefined, role: input.role });
+		if (parent_pane != null) this.tasks.adopt(parent_pane);
 		this.db.initAgentActivityBaseline(pane, sessionId);
 		this.notifyHubChanged();
 		const park_error = wantPark && !parked ? res.park_error ?? "Window did not confirm parking" : undefined;
@@ -454,6 +483,7 @@ export class IntercomService {
 		const agent = this.db.resolveAgent(input.target, sessionId);
 		if (!agent?.alive) throw new Error(`Could not resolve live agent "${input.target}" in this session`);
 		const pane = agent.pane;
+		this.tasks.touch(pane);
 		return this.bridge.callRpc<Record<string, unknown>>(
 			"agents.read",
 			{
@@ -488,6 +518,7 @@ export class IntercomService {
 			await this.bridge.callRpc("layout." + action, { pane }, { pane, sessionId, timeoutMs: 10_000 });
 			const parked = action === "park";
 			this.db.setPlacement(pane, parked);
+			if (!parked) this.tasks.adopt(pane);
 			this.notifyHubChanged();
 			return { ok: true, pane, action, parked };
 		}
@@ -629,7 +660,9 @@ export class IntercomService {
 					? "suppressed"
 					: "queued";
 
+			if (resolvedMode.mode !== "inbox_only") this.tasks.adopt(target.pane);
 			const delivery = this.db.createDelivery(msg.id, target.pane, resolvedMode.mode, initialStatus);
+
 
 			const inboxItem: InboxItem = {
 				message_id: msg.id,

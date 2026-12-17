@@ -1,12 +1,21 @@
+import { WindowBridgeError } from "./bridge.ts";
 import type { PostStage } from "./post.ts";
 import type { IntercomService, SendMessageInput } from "./service.ts";
-import type { AgentRecord, DeliveryPreference, MessageKind, MessageRecord, SessionId } from "./types.ts";
+import type { AgentRecord, AgentSyncRow, DeliveryPreference, MessageKind, MessageRecord, SessionId } from "./types.ts";
 
 export const TASK_AGENTS = ["omp", "agy", "claude", "codex", "copilot", "pi-acp"] as const;
+export const DEFAULT_TASK_REAP_TTL_MS = 5 * 60_000;
+export const DEFAULT_TASK_REAP_MAX_RETAINED = 2;
+
 export interface TaskOptions {
 	cwd?: string;
 	agent?: typeof TASK_AGENTS[number];
 	result?: "inline" | "handle";
+}
+
+export interface ManagedTasksOptions {
+	taskReapTtlMs?: number;
+	taskReapMaxRetained?: number;
 }
 
 type Status = "starting" | "running" | "delivering" | "done" | "failed";
@@ -57,17 +66,194 @@ type Finish = { result: string; text: string | null };
 // before the next task. Stage zero is the text before the first task.
 export class ManagedTasks {
 	private readonly db;
+	private readonly reapTtlMs: number;
+	private readonly reapMaxRetained: number;
 	private launches = 0;
 	private readonly early = new Map<number, Finish>();
+	private readonly reaping = new Set<number>();
+	private reapTimer: Timer | null = null;
 	private closed = false;
 
-	constructor(private readonly service: IntercomService) {
+	constructor(private readonly service: IntercomService, opts: ManagedTasksOptions = {}) {
 		this.db = service.db;
+		this.reapTtlMs = Math.max(10, opts.taskReapTtlMs ?? DEFAULT_TASK_REAP_TTL_MS);
+		this.reapMaxRetained = Math.max(0, opts.taskReapMaxRetained ?? DEFAULT_TASK_REAP_MAX_RETAINED);
 	}
 
 	destroy() {
 		this.closed = true;
 		this.early.clear();
+		this.clearReapTimer();
+	}
+
+	private clearReapTimer() {
+		if (this.reapTimer) {
+			clearTimeout(this.reapTimer);
+			this.reapTimer = null;
+		}
+	}
+
+	private isAdopted(agent: AgentRecord): boolean {
+		if (!agent.parked) return true;
+		if (agent.state !== "idle") return true;
+		if (agent.alias !== null && agent.alias.trim() !== "") return true;
+		if (this.db.isTaskPane(agent.pane)) return true;
+		if (this.db.hasPendingDeliveries(agent.pane)) return true;
+		if (this.db.hasLiveChildren(agent.pane)) return true;
+		return false;
+	}
+
+	/** Permanently disarm automatic reaping once a human or peer adopts a finished task pane. */
+	adopt(pane: number): void {
+		if (this.db.removeTaskReap(pane)) {
+			this.armReapTimer();
+		}
+	}
+
+	/** Refresh the grace TTL when a finished task pane is inspected read-only (e.g. intercom_read_agent). */
+	touch(pane: number, now = Date.now()): void {
+		if (this.db.touchTaskReap(pane, now + this.reapTtlMs)) {
+			this.armReapTimer(now);
+		}
+	}
+
+	private retirePane(pane: number, session: SessionId, now = Date.now()): void {
+		if (this.closed) return;
+		const agent = this.db.getAgent(pane);
+		if (!agent || !agent.alive || agent.state === "exited") {
+			this.db.removeTaskReap(pane);
+			return;
+		}
+		if (this.isAdopted(agent)) {
+			this.db.removeTaskReap(pane);
+			return;
+		}
+		this.db.scheduleTaskReap(pane, session, now, now + this.reapTtlMs);
+	}
+
+	private armReapTimer(now = Date.now()): void {
+		this.clearReapTimer();
+		if (this.closed) return;
+		const rows = this.db.listTaskReaps();
+		let earliest: number | null = null;
+		for (const row of rows) {
+			if (this.reaping.has(row.pane)) continue;
+			if (earliest === null || row.reap_after < earliest) {
+				earliest = row.reap_after;
+			}
+		}
+		if (earliest === null) return;
+		const delay = Math.max(10, Math.min(2_147_483_647, earliest - now));
+		this.reapTimer = setTimeout(() => {
+			this.reapTimer = null;
+			void this.reapSweep();
+		}, delay);
+	}
+
+	/** Reconcile persisted reap entries against a fresh window sync and sweep overdue/overflow panes. */
+	onWindowSync(syncedSessions: Set<SessionId>, rows: AgentSyncRow[], now = Date.now()): Promise<number> {
+		for (const row of rows) {
+			if (row.parked !== true || row.focused === true || row.state === "working" || row.state === "waiting_input") {
+				this.db.removeTaskReap(row.pane);
+			}
+		}
+		for (const entry of this.db.listTaskReaps()) {
+			if (!syncedSessions.has(entry.session_id)) continue;
+			const agent = this.db.getAgent(entry.pane);
+			if (!agent || !agent.alive || agent.state === "exited") {
+				this.db.removeTaskReap(entry.pane);
+			}
+		}
+		return this.reapSweep(now);
+	}
+
+	/** Reap finished parked managed-task panes exceeding per-session LRU cap or idle TTL. */
+	async reapSweep(now = Date.now()): Promise<number> {
+		if (this.closed) return 0;
+		const allRows = this.db.listTaskReaps();
+		const bySession = new Map<SessionId, typeof allRows>();
+
+		for (const row of allRows) {
+			if (this.reaping.has(row.pane)) continue;
+			const agent = this.db.getAgent(row.pane);
+			if (!agent) {
+				this.db.removeTaskReap(row.pane);
+				continue;
+			}
+			if (!agent.alive || agent.state === "exited") {
+				// Only prune dead rows once a window is attached; before first sync after restart, agents start alive=0.
+				if (this.service.bridge.connectionCount() > 0) {
+					this.db.removeTaskReap(row.pane);
+				}
+				continue;
+			}
+			if (this.isAdopted(agent)) {
+				this.db.removeTaskReap(row.pane);
+				continue;
+			}
+			const bucket = bySession.get(row.session_id);
+			if (bucket) bucket.push(row);
+			else bySession.set(row.session_id, [row]);
+		}
+
+		const due: typeof allRows = [];
+		for (const bucket of bySession.values()) {
+			const overflow = Math.max(0, bucket.length - this.reapMaxRetained);
+			for (let i = 0; i < bucket.length; i++) {
+				const entry = bucket[i]!;
+				if (i < overflow || entry.reap_after <= now) {
+					due.push(entry);
+				}
+			}
+		}
+
+		let reaped = 0;
+		await Promise.all(
+			due.map(async (entry) => {
+				if (this.closed || this.reaping.has(entry.pane)) return;
+				const conn = this.service.bridge.selectConnection(entry.pane, entry.session_id, false);
+				if (!conn) return;
+				this.reaping.add(entry.pane);
+				try {
+					// Re-check right before stopping in case an adoption raced with async setup.
+					const fresh = this.db.getAgent(entry.pane);
+					if (!fresh || !fresh.alive || fresh.state === "exited" || this.isAdopted(fresh)) {
+						this.db.removeTaskReap(entry.pane);
+						return;
+					}
+					await this.service.bridge.callRpc(
+						"agents.stop",
+						{ pane: entry.pane },
+						{ connection: conn, pane: entry.pane, sessionId: entry.session_id, timeoutMs: 10_000 },
+					);
+					this.db.removeTaskReap(entry.pane);
+					this.db.markPaneClosed(entry.pane);
+					this.service.notifyHubChanged();
+					reaped++;
+				} catch (err) {
+					const code = err instanceof WindowBridgeError ? err.code : "";
+					const message = err instanceof Error ? err.message : String(err);
+					const isGone = code === "NOT_FOUND" || /not found|no agent|exited|closed/i.test(message);
+					if (isGone || code === "SESSION_MISMATCH") {
+						this.db.removeTaskReap(entry.pane);
+						if (isGone) {
+							this.db.markPaneClosed(entry.pane);
+							this.service.notifyHubChanged();
+						}
+					} else {
+						// Transient window/bridge error: back off before retrying so we never tight-loop.
+						const retryAfter = now + Math.min(30_000, this.reapTtlMs);
+						this.db.scheduleTaskReap(entry.pane, entry.session_id, entry.retired_at, retryAfter);
+					}
+				} finally {
+					this.reaping.delete(entry.pane);
+				}
+			}),
+		);
+
+		this.armReapTimer(now);
+		return reaped;
+
 	}
 
 	prepare(input: SendMessageInput, session: SessionId, stages: PostStage[], handles: Pick<AgentRecord, "pane">[]): ManagedPlan {
@@ -160,12 +346,23 @@ export class ManagedTasks {
 			state_json = json_set(state_json, '$.status', 'failed', '$.error', 'Session ended')
 			WHERE message_id IN (SELECT m.id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.session_id = ?)
 			AND json_extract(state_json, '$.status') NOT IN ('failed', 'done')`).run(session);
+		this.db.clearTaskReapsForSession(session);
+		this.armReapTimer();
 	}
 
 	stop(pane: number, error: string) {
 		const run = this.active(pane);
-		if (run) this.fail(run, error);
-		else if (this.launches) this.early.set(pane, { result: error, text: null });
+		if (run) {
+			this.fail(run, error);
+			if (error !== "exited" && error !== "closed" && error !== "stop" && error !== "Pane moved to another session") {
+				this.retirePane(pane, run.session);
+				void this.reapSweep();
+				return;
+			}
+		} else if (this.launches) {
+			this.early.set(pane, { result: error, text: null });
+		}
+		this.adopt(pane);
 	}
 
 	recordEarlyFinish(pane: number, payload: Record<string, unknown>) {
@@ -190,8 +387,18 @@ export class ManagedTasks {
 			if (result === "done") this.save(run, "delivering");
 			else this.fail(run, result);
 		})();
+		if (result === "done" || result === "failed") {
+			this.retirePane(pane, run.session);
+		} else {
+			this.adopt(pane);
+		}
 		if (result === "done") await this.advance(run);
+		if (result === "done" || result === "failed") {
+			await this.reapSweep();
+		}
+
 	}
+
 
 	private async advance(run: Run) {
 		try {

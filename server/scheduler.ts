@@ -1,5 +1,5 @@
 import type { IntercomDb } from "./db.ts";
-import type { WindowBridge } from "./bridge.ts";
+import { WindowBridgeError, type WindowBridge } from "./bridge.ts";
 import type {
 	AgentRecord,
 	AgentState,
@@ -117,20 +117,49 @@ export class DeliveryScheduler {
 	private readonly bridge: WindowBridge;
 	private readonly onChange: () => void;
 	private readonly inFlight = new Map<number, InFlightBatch>();
+	private readonly retryTimers = new Map<number, { sessionId: SessionId; timer: Timer }>();
+	private readonly retryBackoffMs = new Map<number, number>();
 	private readonly waiters = new Map<string, ReplyWaiter>();
 	private readonly inFlightTtlMs: number;
+	private readonly retryDelayMs: number;
+	private readonly maxRetryDelayMs: number;
 	private waiterSeq = 0;
 
 	constructor(
 		db: IntercomDb,
 		bridge: WindowBridge,
 		onChange: () => void,
-		opts: { inFlightTtlMs?: number } = {},
+		opts: { inFlightTtlMs?: number; retryDelayMs?: number; maxRetryDelayMs?: number } = {},
 	) {
 		this.db = db;
 		this.bridge = bridge;
 		this.onChange = onChange;
 		this.inFlightTtlMs = opts.inFlightTtlMs ?? 12_000;
+		this.retryDelayMs = Math.max(10, opts.retryDelayMs ?? 2_000);
+		this.maxRetryDelayMs = Math.max(this.retryDelayMs, opts.maxRetryDelayMs ?? 5_000);
+	}
+
+	private clearRetry(pane: number, resetBackoff = true): void {
+		const entry = this.retryTimers.get(pane);
+		if (entry) {
+			clearTimeout(entry.timer);
+			this.retryTimers.delete(pane);
+		}
+		if (resetBackoff) this.retryBackoffMs.delete(pane);
+	}
+
+	private scheduleRetry(pane: number, sessionId: SessionId): void {
+		this.clearRetry(pane, false);
+		const prev = this.retryBackoffMs.get(pane);
+		const delay = prev === undefined
+			? this.retryDelayMs
+			: Math.min(this.maxRetryDelayMs, Math.round(prev * 1.5));
+		this.retryBackoffMs.set(pane, delay);
+		const timer = setTimeout(() => {
+			this.retryTimers.delete(pane);
+			void this.flushPane(pane, { sessionId });
+		}, delay);
+		this.retryTimers.set(pane, { sessionId, timer });
 	}
 
 	destroy(): void {
@@ -143,6 +172,18 @@ export class DeliveryScheduler {
 			if (scope.pane !== undefined && pane !== scope.pane) continue;
 			clearTimeout(batch.timer);
 			this.inFlight.delete(pane);
+		}
+		for (const [pane, retry] of this.retryTimers) {
+			if (scope.sessionId !== undefined && retry.sessionId !== scope.sessionId) continue;
+			if (scope.pane !== undefined && pane !== scope.pane) continue;
+			clearTimeout(retry.timer);
+			this.retryTimers.delete(pane);
+			this.retryBackoffMs.delete(pane);
+		}
+		if (scope.pane !== undefined) {
+			this.retryBackoffMs.delete(scope.pane);
+		} else if (scope.sessionId === undefined) {
+			this.retryBackoffMs.clear();
 		}
 		for (const [id, waiter] of this.waiters) {
 			if (scope.sessionId !== undefined && waiter.sessionId !== scope.sessionId) continue;
@@ -225,32 +266,40 @@ export class DeliveryScheduler {
 		if (preference === "push_when_idle") {
 			return { mode: "push_when_idle", skipPushBecauseWaiter: false };
 		}
-		// Auto mode: queue actionable @mentions until idle (push_when_idle) across all runtimes.
-		// Tern's cx.agents:ask uses a single-slot pending prompt queue that can wedge if called while working.
+		// Auto mode: actionable @mentions push immediately via TSP send across omp and ACP;
+		// non-TSP panes downgrade to push_when_idle if busy, and omp defers while a human draft is open.
 		if (kind === "fyi" || kind === "board_event") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
 		}
 		if (kind === "reply" && this.hasActiveWaiter(threadId, target.pane, target.session_id)) {
 			return { mode: "inbox_only", skipPushBecauseWaiter: true };
 		}
-		return { mode: "push_when_idle", skipPushBecauseWaiter: false };
+		return { mode: "push_now", skipPushBecauseWaiter: false };
 	}
 
 	private delivered(pane: number, batch: InFlightBatch): void {
 		clearTimeout(batch.timer);
 		this.inFlight.delete(pane);
-		this.db.markDeliveriesStatus(batch.deliveryIds, "delivered");
+		this.clearRetry(pane);
+		this.db.markDeliveriesStatus(batch.deliveryIds, "delivered", { error: null });
 		this.onChange();
 		if (batch.pending) void this.flushPane(pane, { sessionId: batch.sessionId });
 	}
 
 	async onAgentStateChanged(pane: number, newState: AgentState): Promise<void> {
 		const batch = this.inFlight.get(pane);
-		if (batch && newState === "exited") {
-			clearTimeout(batch.timer);
-			this.inFlight.delete(pane);
-			this.db.markDeliveriesStatus(batch.deliveryIds, "failed", { error: "agent exited" });
-			this.onChange();
+		if (newState === "exited") {
+			this.clearRetry(pane);
+			if (batch) {
+				clearTimeout(batch.timer);
+				this.inFlight.delete(pane);
+				this.db.markDeliveriesStatus(batch.deliveryIds, "failed", { error: "agent exited" });
+				this.onChange();
+			}
+			return;
+		}
+		if (newState === "waiting_input") {
+			this.clearRetry(pane);
 			return;
 		}
 		if (batch && newState === "working") {
@@ -259,7 +308,10 @@ export class DeliveryScheduler {
 			if (batch.timer) this.delivered(pane, batch);
 			return;
 		}
-		if (newState === "idle" || newState === "working") await this.flushPane(pane);
+		if (newState === "idle" || newState === "working") {
+			this.clearRetry(pane, false);
+			await this.flushPane(pane);
+		}
 	}
 
 	async flushAll(sessionId: SessionId, opts: { force?: boolean } = {}): Promise<number> {
@@ -321,17 +373,24 @@ export class DeliveryScheduler {
 		} catch (err) {
 			if (this.inFlight.get(pane) !== batch) return 0;
 			this.inFlight.delete(pane);
+			const code = err instanceof WindowBridgeError ? err.code : "";
 			const message = err instanceof Error ? err.message : String(err);
-			// Re-queue if transient, downgrade pending-prompt collisions to push_when_idle so working syncs don't hammer Tern's 1-slot buffer, fail only if pane vanished.
-			const isGone = /not found|no agent|exited|closed/i.test(message);
-			const isPendingPrompt = /pending prompt|待处理的提示词/i.test(message);
+			const isGone = code === "AGENT_EXITED" || /not found|no agent|exited|closed/i.test(message);
+			const downgradeToIdle = code === "NON_TSP_BUSY" || /pending prompt|待处理的提示词/i.test(message);
+			const shouldRetrySoon = code === "COMPOSER_DRAFT" || code === "NOT_READY";
 			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", {
 				error: message,
-				...(isPendingPrompt ? { mode: "push_when_idle" } : {}),
+				...(downgradeToIdle ? { mode: "push_when_idle" } : {}),
 			});
+			if (shouldRetrySoon) {
+				this.scheduleRetry(pane, sessionId);
+			} else {
+				this.clearRetry(pane);
+			}
 			this.onChange();
 			return 0;
 		}
+
 		if (this.inFlight.get(pane) !== batch) return 0;
 		if (activity.newly_active_threads > 0 && activity.max_rowid > 0) {
 			this.db.markActivityNoticed(pane, sessionId, activity.max_rowid);

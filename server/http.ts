@@ -20,6 +20,10 @@ export interface CompanionServerOptions {
 	token?: string;
 	heartbeatMs?: number;
 	orphanTimeoutMs?: number;
+	retryDelayMs?: number;
+	maxRetryDelayMs?: number;
+	taskReapTtlMs?: number;
+	taskReapMaxRetained?: number;
 	writeServerFile?: boolean;
 	onShutdown?: () => void;
 }
@@ -82,7 +86,15 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 	const token = opts.token ?? randomBytes(32).toString("hex");
 	const db = new IntercomDb(dbPath(dataDir));
 	const bridge = new WindowBridge({ heartbeatMs: opts.heartbeatMs ?? 15_000 });
-	const service = new IntercomService(db, bridge, { dataDir });
+	const service = new IntercomService(db, bridge, {
+		dataDir,
+		retryDelayMs: opts.retryDelayMs,
+		maxRetryDelayMs: opts.maxRetryDelayMs,
+		taskReapTtlMs: opts.taskReapTtlMs,
+		taskReapMaxRetained: opts.taskReapMaxRetained,
+	});
+
+
 
 	let lastTouchAt = Date.now();
 	let stopped = false;

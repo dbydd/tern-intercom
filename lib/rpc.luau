@@ -154,6 +154,67 @@ local function pane_session_conflict(cx: WindowCx, pane: any, target: number?): 
 	return nil
 end
 
+local function find_agent_info(cx: WindowCx, pane: number): AgentBlock?
+
+	local ok, list = pcall(function()
+		return cx.agents:list()
+	end)
+	if not ok or type(list) ~= "table" then
+		return nil
+	end
+	for _, a in ipairs(list) do
+		if a.pane == pane then
+			return a
+		end
+	end
+	return nil
+end
+
+local function has_blocking_overlay(node: TspNode?): boolean
+	if type(node) ~= "table" then
+		return false
+	end
+	local props = node.p
+	if type(props) == "table" and props.hidden == true then
+		return false
+	end
+	if node.k == "overlay" or (type(props) == "table" and props.modal == true) then
+		return true
+	end
+	if type(node.c) == "table" then
+		for _, child in ipairs(node.c) do
+			if has_blocking_overlay(child) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function find_sendable_editor(node: TspNode?): TspNode?
+	if type(node) ~= "table" then
+		return nil
+	end
+	local props = node.p
+	if type(props) == "table" and (props.hidden == true or props.disabled == true) then
+		return nil
+	end
+	if (node.k == "editor" or node.k == "input") and type(node.id) == "string" and node.id ~= "" then
+		if type(props) == "table" and props.sendable == true and props.readonly ~= true then
+			return node
+		end
+	end
+	if type(node.c) == "table" then
+		for _, child in ipairs(node.c) do
+			local found = find_sendable_editor(child)
+			if found ~= nil then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
 --- Enrich `cx.agents:list()` with pane metadata per PROTOCOL.md §2.2.
 function M.collect_agent_rows(cx: WindowCx): { { [string]: any } }
 	local rows: { { [string]: any } } = {}
@@ -483,6 +544,81 @@ function M.dispatch(
 			reply(false, make_err("INVALID_PARAMS", "agents.ask requires non-empty text"))
 			return
 		end
+
+		local agent = find_agent_info(cx, pane)
+		if agent ~= nil then
+			if agent.state == "exited" then
+				reply(false, make_err("AGENT_EXITED", "agent has exited"))
+				return
+			end
+			if agent.state == "waiting_input" then
+				reply(false, make_err("WAITING_INPUT", "agent is waiting for input"))
+				return
+			end
+		end
+
+		local session_any: any = cx.session
+		local ok_sf_fn, sf_fn = pcall(function()
+			return session_any.surface
+		end)
+		local has_surface_api = ok_sf_fn and type(sf_fn) == "function"
+		if has_surface_api then
+			local ok_sf, sf_or_err = pcall(function()
+				return cx.session:surface(pane)
+			end)
+			if ok_sf and type(sf_or_err) == "table" then
+				local sf_any: any = sf_or_err
+				if type(sf_any.surface) == "table" and type(sf_any.surface.id) == "string" and sf_any.surface.id ~= "" then
+					local sf: SurfaceTree = sf_any
+					if has_blocking_overlay(sf.layer) then
+						reply(false, make_err("WAITING_INPUT", "agent has an active overlay"))
+						return
+					end
+					local ed = find_sendable_editor(sf.dock)
+					if ed == nil then
+						reply(false, make_err("NOT_READY", "agent composer is not sendable"))
+						return
+					end
+					-- tern acp preserves the composer draft on TSP send; omp clears and replaces it.
+					local ed_props = ed.p
+					local draft = if type(ed_props) == "table" and type(ed_props.text) == "string" then ed_props.text else ""
+					if sf.surface.id ~= "acp" and util.trim(draft) ~= "" then
+						reply(false, make_err("COMPOSER_DRAFT", "human has unsent draft in composer"))
+						return
+					end
+					local ok_ev_fn, ev_fn = pcall(function()
+						return session_any.event
+					end)
+					if not ok_ev_fn or type(ev_fn) ~= "function" then
+						reply(false, make_err("RPC_ERROR", "session:event is unavailable"))
+						return
+					end
+
+					local ok_ev, ev_err = pcall(function()
+						cx.session:event(pane, {
+							ev = "send",
+							sf = sf.surface.id,
+							id = ed.id,
+							text = text,
+						})
+					end)
+					if not ok_ev then
+						local msg = tostring(ev_err)
+						reply(false, make_err(map_error_code(msg), msg))
+						return
+					end
+					reply(true, { delivered = true, transport = "tsp_send" })
+					return
+				end
+			end
+
+			-- Avoid cx.agents:ask while working on non-TSP panes: Tern's 1-slot pending prompt wedges until a future idle->working edge.
+			if agent ~= nil and agent.state == "working" then
+				reply(false, make_err("NON_TSP_BUSY", "non-TSP agent cannot accept prompts while working"))
+				return
+			end
+		end
+
 		local ok, err = pcall(function()
 			cx.agents:ask(pane, text)
 		end)
@@ -490,9 +626,10 @@ function M.dispatch(
 			reply(false, make_err(map_error_code(tostring(err)), tostring(err)))
 			return
 		end
-		reply(true, { delivered = true })
+		reply(true, { delivered = true, transport = "agents_ask" })
 		return
 	end
+
 
 	if method == "agents.read" then
 		local pane = params.pane
