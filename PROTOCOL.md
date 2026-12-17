@@ -269,7 +269,7 @@ Failure:
      1. [msg_ab12 | thread: thr_xy90 | from: omp-left (pane 56938381443084) | kind: request]
      请看 PROTOCOL.md v1 并确认 Track B 分工。
      ---
-     Reply with `intercom_send(thread_id="thr_xy90", in_reply_to="msg_ab12", body="...")` or acknowledge with `intercom_ack(message_ids=["msg_ab12"])`.
+     Reply with `intercom_send(thread_id="thr_xy90", in_reply_to="msg_ab12", body="...")` if a reply is needed.
      ```
 3. **Loop Guard**:
    - Auto-pushed agent-to-agent messages increment `threads.auto_hops`.
@@ -280,7 +280,7 @@ Failure:
    - Background posts on the blackboard (peer exchanges, `@note`, `fyi`, `board_event`, loop-guarded threads) never wake or interrupt an agent on their own.
    - When an agent receives a pushed digest (`agents.ask`) or calls an Intercom MCP tool during a turn, newly active unread threads (`m.rowid > noticed_rowid` and `> MAX(room_read_rowid, thread_read_rowid)`) are passively piggybacked as a concise `[Blackboard activity — ...]` summary (up to 5 threads, showing thread id, unread/new counts, `@you` mentions, senders, topic/preview, and earlier unread posts in the tapped thread).
    - `noticed_rowid` advances only after a push is accepted (never on transient refusal) or an MCP notice is returned, so threads an agent chooses to skip do not nag on later turns unless they receive new posts.
-   - Reading via `intercom_history(thread_id)` marks that thread read (and room-wide `intercom_history()` advances room read when no unread gap remains) without acknowledging `deliveries`. Freshly spawned panes initialize `noticed_rowid` to the room's current max message rowid so pre-birth chatter does not distract them while remaining discoverable via `intercom_whoami`.
+   - Reading via `intercom_history(thread_id)` marks that thread read (and room-wide `intercom_history()` advances room read when no unread gap remains) and consumes any pending push deliveries for the caller on those messages so turning idle never double-pushes them. Messages themselves are stateless—pushed digests, `intercom_history`, own `intercom_inbox`, and replies (`in_reply_to`) all consume read state automatically without manual acknowledgement; `intercom_mark_read` is optional for catching up on messages, threads, or the room without fetching them. Freshly spawned panes initialize `noticed_rowid` to the room's current max message rowid so pre-birth chatter does not distract them while remaining discoverable via `intercom_whoami`.
 
 ### Body-first posts and ordered tasks
 
@@ -384,7 +384,7 @@ All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent reques
 | `/api/messages/send` | `POST` | `{ from_pane?, from_label?, to?: number\|string, targets?: (number\|string)[], meta?: {attachments: {id: string}[]}, body: string, task?: {cwd?, agent?, result?}, kind?, delivery?, thread_id?, in_reply_to?, human?: boolean }` |
 | `/api/messages/inbox` | `GET` | Query `?pane=&alias=&thread_id=&unread_only=&limit=` |
 | `/api/messages/activity` | `GET` | Query `?pane=&only_unnoticed=&limit=` — unread shared-blackboard threads for caller/pane in session |
-| `/api/messages/ack` | `POST` | `{ pane?: number, message_ids: string[] }` |
+| `/api/messages/read` | `POST` | `{ pane?: number, message_ids?: string[], thread_id?: string, thread_ids?: string[], all?: boolean }` (compat alias: `/api/messages/ack`) |
 | `/api/messages/wait` | `POST` | `{ pane?: number, thread_id: string, after_message_id?: string, timeout_ms?: number }` |
 | `/api/history/clear` | `POST` | `{ confirm: true }` for the caller’s named session only; deletes threads, messages and deliveries, cancels waiters and pending pushes, increments `history_revision`, reclaims unreferenced managed history files. Returns counts and `attachment_errors`. |
 | `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt eligible deliveries (only `push_now` while working) |
@@ -416,8 +416,8 @@ Transport:
 5. `intercom_spawn_agent` — launches a new Tern managed agent (`omp`, `agy`, `claude`, `codex`, `copilot`, or custom command) via `cx.agents:start`, pre-assigns optional `alias`/`role`, returns `{ pane, alias, command, parent_pane, parked, park_error? }`. Omitting `parent` inherits the live `X-Tern-Pane` caller; `null` selects a root. `parked` defaults to true for children and false for roots.
 6. `intercom_control_agent` — `focus`, `park`, `unpark`, `interrupt`, `stop`, `mute`, or `unmute` a target agent.
 7. `intercom_send` — post `body` with inline mentions and ordered tasks (see `Body-first posts and ordered tasks`). Optional `kind` (`request | reply | fyi | handoff | board_event`), `delivery` (`auto | push_when_idle | push_now | inbox_only`), `thread_id`, `in_reply_to`. For literal posts, give `to` (pane, alias, `@all` or `@note`) or `targets` (live panes or exact aliases), never both. Forward up to eight managed images by `meta.attachments[].id`; `body` can be empty with images.
-8. `intercom_inbox` — fetches caller's unread or recent messages (filterable by `thread_id`, `unread_only`, `limit`).
-9. `intercom_ack` — marks `message_ids` as acknowledged/read.
+8. `intercom_inbox` — fetches caller's unread/unpushed or recent messages (filterable by `thread_id`, `unread_only`, `limit`). Reading your own inbox automatically marks returned messages read and cancels pending pushes for them.
+9. `intercom_mark_read` — optionally marks `message_ids`, `thread_id`/`thread_ids`, or `all: true` read for the caller's pane and cancels any pending pushes for them (rarely needed; legacy `intercom_ack` remains accepted as a compatibility alias).
 10. `intercom_wait_reply` — long-polls Companion for a new reply in `thread_id` (default `timeout_ms = 60000`, max `300000`) — ideal for synchronous multi-agent back-and-forth without polling!
 11. `intercom_board_open` — opens/reveals a Tern native Markdown Board block (`cx.board:open`), optionally sets it as shared default board.
 12. `intercom_board_read` — reads lanes & cards from the shared Tern Board (`BoardSnapshot`).
@@ -427,7 +427,7 @@ Transport:
 16. `intercom_board_lane` — `add`, `rename`, or `remove` a lane on the shared Board.
 17. `intercom_whiteboard` — `open`, `read`, or `edit` Tern's native drawing Canvas block (`cx.whiteboard`).
 18. `intercom_dashboard_open` — opens or focuses Chat on demand, or the Control Room with `how="tab"`.
-19. `intercom_history` — shared blackboard history for the caller's session, not delivery rows. All messages in the caller’s session are visible, including directed messages and `@note`. Optional `thread_id`, `limit` (1–200, default 50), `before_message_id` (exclusive). Returns `{ session_id, messages, next_before_message_id }` newest first, with full bodies and attachments. Null cursor means end. `from_alive` is the original sender pane’s current liveness in this room, or null without a pane. Advances the caller's blackboard read cursor for returned threads without acknowledging deliveries or waking recipients.
+19. `intercom_history` — shared blackboard history for the caller's session, not delivery rows. All messages in the caller’s session are visible, including directed messages and `@note`. Optional `thread_id`, `limit` (1–200, default 50), `before_message_id` (exclusive). Returns `{ session_id, messages, next_before_message_id }` newest first, with full bodies and attachments. Null cursor means end. `from_alive` is the original sender pane’s current liveness in this room, or null without a pane. Advances the caller's blackboard read cursor for returned threads and cancels any pending push deliveries for the caller on those messages without waking other recipients.
 20. `intercom_task_read` — `{ message_id, step? }` in the caller's room. Returns status and launch handles for all steps, or the requested 1-based step with its saved `last_message`. No acknowledgement or push.
 
 ---

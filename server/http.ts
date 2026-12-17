@@ -288,9 +288,24 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					return json({ ok: true, pane, session_id: sessionId, ...activity });
 				}
 
-				if (method === "POST" && path === "/api/messages/ack") {
-					const body = await readJsonBody<{ pane?: number; message_ids: string[] }>(req);
-					const res = service.ackMessages(body.message_ids ?? [], body.pane ?? headerPane, sessionId);
+				if (method === "POST" && (path === "/api/messages/read" || path === "/api/messages/ack")) {
+					const body = await readJsonBody<{
+						pane?: number;
+						message_ids?: string[];
+						thread_id?: string;
+						thread_ids?: string[];
+						all?: boolean;
+					}>(req);
+					const res = service.markRead(
+						{
+							pane: body.pane ?? headerPane ?? undefined,
+							message_ids: Array.isArray(body.message_ids) ? body.message_ids.map(String) : undefined,
+							thread_id: typeof body.thread_id === "string" ? body.thread_id : undefined,
+							thread_ids: Array.isArray(body.thread_ids) ? body.thread_ids.map(String) : undefined,
+							all: body.all === true,
+						},
+						sessionId,
+					);
 					return json({ ok: true, ...res });
 				}
 

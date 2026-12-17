@@ -356,7 +356,8 @@ export class IntercomService {
 	) {
 		const result = this.db.getHistory(sessionId, opts);
 		if (pane !== null && Number.isSafeInteger(pane) && pane > 0) {
-			this.db.markHistoryRead(pane, sessionId, opts, result);
+			const consumed = this.db.markHistoryRead(pane, sessionId, opts, result);
+			if (consumed > 0) this.notifyHubChanged();
 		}
 		return result;
 	}
@@ -611,6 +612,9 @@ export class IntercomService {
 			meta: plan ? { ...input.meta, attachments, managed_task: { count: plan.stages.length - 1, result: plan.result } }
 				: attachments ? { ...input.meta, attachments } : input.meta,
 		});
+		if (input.from_pane && input.in_reply_to) {
+			this.db.consumeQueuedDeliveries(input.from_pane, [input.in_reply_to], sessionId);
+		}
 
 		const deliveriesOut: SendMessageResult["deliveries"] = [];
 
@@ -709,6 +713,7 @@ export class IntercomService {
 		thread_id?: string;
 		unread_only?: boolean;
 		limit?: number;
+		mark_read?: boolean;
 	}, requested?: SessionId): InboxItem[] {
 		const sessionId = this.resolveSession(opts.pane, requested);
 		let pane = opts.pane;
@@ -717,19 +722,51 @@ export class IntercomService {
 			if (!found || (pane !== undefined && pane !== found.pane)) return [];
 			pane = found.pane;
 		}
-		return this.db.listInbox({
+		const items = this.db.listInbox({
 			sessionId,
 			pane,
 			thread_id: opts.thread_id,
 			unread_only: opts.unread_only,
 			limit: opts.limit,
 		});
+		if (opts.mark_read && pane !== undefined && items.length > 0) {
+			const consumed = this.db.consumeQueuedDeliveries(pane, items.map((i) => i.message_id), sessionId);
+			if (consumed > 0) this.notifyHubChanged();
+		}
+		return items;
+	}
+
+	markRead(
+		opts: {
+			pane?: number;
+			message_ids?: string[];
+			thread_id?: string;
+			thread_ids?: string[];
+			all?: boolean;
+		},
+		requested?: SessionId,
+	): { marked_deliveries: number; marked_threads: number; marked_all: boolean; acked: number } {
+		const sessionId = this.resolveSession(opts.pane, requested);
+		const threadIds = [
+			...(opts.thread_id ? [opts.thread_id] : []),
+			...(opts.thread_ids ?? []),
+		];
+		const res = this.db.markRead(
+			{
+				pane: opts.pane,
+				messageIds: opts.message_ids,
+				threadIds: threadIds.length > 0 ? threadIds : undefined,
+				all: opts.all === true,
+			},
+			sessionId,
+		);
+		this.notifyHubChanged();
+		return res;
 	}
 
 	ackMessages(messageIds: string[], pane?: number, requested?: SessionId): { acked: number } {
-		const acked = this.db.ackMessages(messageIds, pane, this.resolveSession(pane, requested));
-		this.notifyHubChanged();
-		return { acked };
+		const res = this.markRead({ pane, message_ids: messageIds }, requested);
+		return { acked: res.marked_deliveries };
 	}
 
 	waitReply(opts: {

@@ -780,16 +780,137 @@ export class IntercomDb {
 		tx();
 	}
 
-	ackMessages(messageIds: string[], pane: number | undefined, sessionId: SessionId, now = Date.now()): number {
-		const stmt = this.sqlite.query(`UPDATE deliveries SET status = 'acked', acked_at = ?
-			WHERE message_id = ? AND status != 'acked' AND (? IS NULL OR target_pane = ?)
-			AND EXISTS (SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id
-				WHERE m.id = deliveries.message_id AND t.session_id IS ?)`);
+	markRead(
+		opts: { pane?: number; messageIds?: string[]; threadIds?: string[]; all?: boolean },
+		sessionId: SessionId,
+		now = Date.now(),
+	): { marked_deliveries: number; marked_threads: number; marked_all: boolean; acked: number } {
+		const upsertThread = this.sqlite.query(
+			`INSERT INTO agent_thread_reads (pane, thread_id, read_rowid, updated_at)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(pane, thread_id) DO UPDATE SET
+			   read_rowid = MAX(agent_thread_reads.read_rowid, excluded.read_rowid),
+			   updated_at = excluded.updated_at`,
+		);
+		const msgLookup = this.sqlite.query<{ seq: number; thread_id: string }, [string, SessionId]>(
+			"SELECT m.rowid AS seq, m.thread_id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND t.session_id IS ?",
+		);
+		const threadMaxLookup = this.sqlite.query<{ seq: number }, [string, SessionId]>(
+			"SELECT COALESCE(MAX(m.rowid), 0) AS seq FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.thread_id = ? AND t.session_id IS ?",
+		);
+		const roomMaxLookup = this.sqlite.query<{ seq: number }, [SessionId]>(
+			"SELECT COALESCE(MAX(m.rowid), 0) AS seq FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.session_id IS ?",
+		);
+		const updateMsgDelivery = this.sqlite.query(
+			`UPDATE deliveries
+			 SET status = CASE WHEN status = 'queued' THEN 'delivered' ELSE 'acked' END,
+			     acked_at = COALESCE(acked_at, ?)
+			 WHERE message_id = ?
+			   AND (? IS NULL OR target_pane = ?)
+			   AND status NOT IN ('pushing', 'delivered', 'acked')`,
+		);
+		const hasDelivery = this.sqlite.query<{ hit: number }, [string, number]>(
+			"SELECT 1 AS hit FROM deliveries WHERE message_id = ? AND target_pane = ? LIMIT 1",
+		);
+		const consumeThreadQueued = this.sqlite.query(
+			`UPDATE deliveries
+			 SET status = 'delivered', acked_at = COALESCE(acked_at, ?)
+			 WHERE (? IS NULL OR target_pane = ?)
+			   AND status = 'queued'
+			   AND EXISTS (
+			     SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id
+			     WHERE m.id = deliveries.message_id AND m.thread_id = ? AND t.session_id IS ?
+			   )`,
+		);
+		const consumeRoomQueued = this.sqlite.query(
+			`UPDATE deliveries
+			 SET status = 'delivered', acked_at = COALESCE(acked_at, ?)
+			 WHERE (? IS NULL OR target_pane = ?)
+			   AND status = 'queued'
+			   AND EXISTS (
+			     SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id
+			     WHERE m.id = deliveries.message_id AND t.session_id IS ?
+			   )`,
+		);
+
+		return this.sqlite.transaction(() => {
+			let markedDeliveries = 0;
+			const markedThreadSet = new Set<string>();
+			let markedAll = false;
+			const pane = opts.pane ?? null;
+
+			if (opts.all) {
+				const maxSeq = Number(roomMaxLookup.get(sessionId)?.seq ?? 0);
+				if (maxSeq > 0) {
+					if (pane !== null) {
+						this.upsertAgentRoomRead(pane, sessionId, { readRowid: maxSeq, noticedRowid: maxSeq }, now);
+					} else {
+						for (const a of this.listAgents({ aliveOnly: true, sessionId })) {
+							this.upsertAgentRoomRead(a.pane, sessionId, { readRowid: maxSeq, noticedRowid: maxSeq }, now);
+						}
+					}
+				}
+				markedDeliveries += consumeRoomQueued.run(now, pane, pane, sessionId).changes;
+				markedAll = true;
+			}
+
+			if (opts.threadIds?.length) {
+				const uniqueThreads = [...new Set(opts.threadIds.map((t) => t.trim()).filter(Boolean))];
+				for (const threadId of uniqueThreads) {
+					const maxSeq = Number(threadMaxLookup.get(threadId, sessionId)?.seq ?? 0);
+					if (maxSeq <= 0) continue;
+					if (pane !== null) {
+						upsertThread.run(pane, threadId, maxSeq, now);
+						markedThreadSet.add(threadId);
+					}
+					markedDeliveries += consumeThreadQueued.run(now, pane, pane, threadId, sessionId).changes;
+				}
+			}
+
+			if (opts.messageIds?.length) {
+				const uniqueMsgs = [...new Set(opts.messageIds.map((id) => id.trim()).filter(Boolean))];
+				for (const msgId of uniqueMsgs) {
+					const row = msgLookup.get(msgId, sessionId);
+					if (!row) continue;
+					markedDeliveries += updateMsgDelivery.run(now, msgId, pane, pane).changes;
+					if (pane !== null && !hasDelivery.get(msgId, pane)) {
+						upsertThread.run(pane, row.thread_id, Number(row.seq), now);
+						markedThreadSet.add(row.thread_id);
+					}
+				}
+			}
+
+			return {
+				marked_deliveries: markedDeliveries,
+				marked_threads: markedThreadSet.size,
+				marked_all: markedAll,
+				acked: markedDeliveries,
+			};
+		})();
+	}
+
+	consumeQueuedDeliveries(pane: number, messageIds: string[], sessionId: SessionId, now = Date.now()): number {
+		if (messageIds.length === 0) return 0;
+		const stmt = this.sqlite.query(
+			`UPDATE deliveries
+			 SET status = 'delivered', acked_at = COALESCE(acked_at, ?)
+			 WHERE message_id = ?
+			   AND target_pane = ?
+			   AND status = 'queued'
+			   AND EXISTS (
+			     SELECT 1 FROM messages m JOIN threads t ON t.id = m.thread_id
+			     WHERE m.id = deliveries.message_id AND t.session_id IS ?
+			   )`,
+		);
 		return this.sqlite.transaction(() => {
 			let count = 0;
-			for (const id of messageIds) count += stmt.run(now, id, pane ?? null, pane ?? null, sessionId).changes;
+			for (const id of messageIds) count += stmt.run(now, id, pane, sessionId).changes;
 			return count;
 		})();
+	}
+
+	ackMessages(messageIds: string[], pane: number | undefined, sessionId: SessionId, now = Date.now()): number {
+		return this.markRead({ pane, messageIds }, sessionId, now).marked_deliveries;
 	}
 
 	listQueuedPushDeliveries(pane: number, onlyNow = false): InboxItem[] {
@@ -824,7 +945,10 @@ export class IntercomDb {
 			params.push(opts.thread_id);
 		}
 		if (opts.unread_only) {
-			clauses.push("d.status != 'acked'");
+			clauses.push(
+				"d.status NOT IN ('pushing', 'delivered', 'acked')",
+				"m.rowid > MAX(COALESCE(arr.read_rowid, 0), COALESCE(atr.read_rowid, 0))",
+			);
 		}
 		const where = `WHERE ${clauses.join(" AND ")}`;
 		const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
@@ -838,6 +962,8 @@ export class IntercomDb {
 				 FROM deliveries d
 				 JOIN messages m ON m.id = d.message_id
 				 JOIN threads t ON t.id = m.thread_id
+				 LEFT JOIN agent_room_reads arr ON arr.pane = d.target_pane AND arr.session_id IS t.session_id
+				 LEFT JOIN agent_thread_reads atr ON atr.pane = d.target_pane AND atr.thread_id = m.thread_id
 				 ${where}
 				 ORDER BY m.created_at DESC, d.id DESC
 				 LIMIT ?`,
@@ -1053,8 +1179,8 @@ export class IntercomDb {
 		opts: { thread_id?: string; before_message_id?: string },
 		result: { messages: HubMessageSummary[]; next_before_message_id: string | null },
 		now = Date.now(),
-	): void {
-		if (result.messages.length === 0) return;
+	): number {
+		if (result.messages.length === 0) return 0;
 		const lookup = this.sqlite.query<{ seq: number; thread_id: string }, [string, SessionId]>(
 			"SELECT m.rowid AS seq, m.thread_id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND t.session_id IS ?",
 		);
@@ -1065,10 +1191,16 @@ export class IntercomDb {
 			   read_rowid = MAX(agent_thread_reads.read_rowid, excluded.read_rowid),
 			   updated_at = excluded.updated_at`,
 		);
-		this.sqlite.transaction(() => {
+		const consumeDelivery = this.sqlite.query(
+			`UPDATE deliveries
+			 SET status = 'delivered', acked_at = COALESCE(acked_at, ?)
+			 WHERE message_id = ? AND target_pane = ? AND status = 'queued'`,
+		);
+		return this.sqlite.transaction(() => {
 			const perThreadMax = new Map<string, number>();
 			let pageMax = 0;
 			let pageMin = Number.POSITIVE_INFINITY;
+			let consumed = 0;
 			for (const msg of result.messages) {
 				const row = lookup.get(msg.id, sessionId);
 				if (!row) continue;
@@ -1077,6 +1209,7 @@ export class IntercomDb {
 				if (seq < pageMin) pageMin = seq;
 				const prev = perThreadMax.get(row.thread_id) ?? 0;
 				if (seq > prev) perThreadMax.set(row.thread_id, seq);
+				consumed += consumeDelivery.run(now, msg.id, pane).changes;
 			}
 			for (const [threadId, maxSeq] of perThreadMax) {
 				upsertThread.run(pane, threadId, maxSeq, now);
@@ -1097,6 +1230,7 @@ export class IntercomDb {
 					now,
 				);
 			}
+			return consumed;
 		})();
 	}
 
@@ -1261,11 +1395,17 @@ export class IntercomDb {
 		const aliveAgents = this.listAgents({ aliveOnly: true, sessionId });
 		const counts = new Map<number, { unread: number; queued: number }>();
 		for (const row of this.sqlite.query<{ target_pane: number; unread: number; queued: number }, [SessionId]>(`
-			SELECT d.target_pane, COUNT(*) AS unread,
+			SELECT d.target_pane,
+				SUM(m.rowid > MAX(COALESCE(arr.read_rowid, 0), COALESCE(atr.read_rowid, 0))) AS unread,
 				SUM(d.status = 'queued' AND d.mode IN ('push_when_idle', 'push_now')) AS queued
-			FROM deliveries d JOIN messages m ON m.id = d.message_id JOIN threads t ON t.id = m.thread_id
-			WHERE t.session_id IS ? AND d.status != 'acked' GROUP BY d.target_pane`).all(sessionId)) {
-			counts.set(row.target_pane, row);
+			FROM deliveries d
+			JOIN messages m ON m.id = d.message_id
+			JOIN threads t ON t.id = m.thread_id
+			LEFT JOIN agent_room_reads arr ON arr.pane = d.target_pane AND arr.session_id IS t.session_id
+			LEFT JOIN agent_thread_reads atr ON atr.pane = d.target_pane AND atr.thread_id = m.thread_id
+			WHERE t.session_id IS ? AND d.status NOT IN ('pushing', 'delivered', 'acked')
+			GROUP BY d.target_pane`).all(sessionId)) {
+			counts.set(row.target_pane, { unread: Number(row.unread ?? 0), queued: Number(row.queued ?? 0) });
 		}
 
 		const recentMsgs = this.readMessages(sessionId, 30, true);

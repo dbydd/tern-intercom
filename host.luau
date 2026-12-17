@@ -839,7 +839,7 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 			if #ids == 0 then
 				return
 			end
-			companion_api("POST", "/api/messages/ack", { message_ids = ids }, nil, cx.pane)
+			companion_api("POST", "/api/messages/read", { message_ids = ids }, nil, cx.pane)
 		end,
 		reset_loop = function(thread_id: string)
 			companion_api("POST", "/api/settings", { reset_thread_id = thread_id }, function(_d, err)

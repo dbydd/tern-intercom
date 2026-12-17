@@ -100,7 +100,8 @@ Commands:
   send <target|@all> <message...> [--kind K] [--delivery D] [--thread T] [--human]
   inbox [--pane N] [--all]                         Show inbox messages
   activity [--pane N] [--only-unnoticed]           Show unread shared blackboard threads
-  ack <msg_id...>                                  Acknowledge messages
+  mark-read [<msg_id...>] [--thread T] [--all] [--pane N]
+                                                   Mark messages, threads, or room read (alias: ack)
   history clear --yes                              Delete this Tern session's chat and pending messages
   spawn <cwd> <prompt...> [--agent omp|agy|...] [--alias A] [--how split|tab] [--parent <alias|id|none>] [--visible|--parked]
   park <alias|id> | unpark <alias|id>              Move an agent into or out of the parked deck
@@ -253,10 +254,27 @@ async function main(): Promise<void> {
 			console.log(JSON.stringify(await apiCall("POST", "/api/history/clear", { confirm: true }), null, 2));
 			break;
 		}
+		case "mark-read":
 		case "ack": {
 			const ids = positionals.slice(1);
-			if (ids.length === 0) throw new Error("Usage: ack <msg_id...>");
-			console.log(JSON.stringify(await apiCall("POST", "/api/messages/ack", { message_ids: ids }), null, 2));
+			const threadId = typeof flags.thread === "string" ? flags.thread : undefined;
+			const all = flags.all === true;
+			const pane = typeof flags.pane === "string" && /^\d+$/.test(flags.pane) ? Number(flags.pane) : undefined;
+			if (!all && !threadId && ids.length === 0) {
+				throw new Error("Usage: mark-read [<msg_id...>] [--thread <thr_id>] [--all] [--pane N]");
+			}
+			console.log(
+				JSON.stringify(
+					await apiCall("POST", "/api/messages/read", {
+						pane,
+						...(ids.length > 0 ? { message_ids: ids } : {}),
+						...(threadId ? { thread_id: threadId } : {}),
+						...(all ? { all: true } : {}),
+					}),
+					null,
+					2,
+				),
+			);
 			break;
 		}
 		case "park":

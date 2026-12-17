@@ -644,15 +644,20 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, Loop Guard, wait
 		expect(asks[0]!.text).toContain("First task");
 		expect(asks[0]!.text).toContain("Second task");
 
-		// Simulate target starting work -> clears in-flight lock and marks delivered.
+		// Simulate target starting work -> clears in-flight lock and marks delivered (no manual ack needed).
 		await service.handleWindowEvent({
 			window_id: "default",
 			conn_id: "c1",
 			type: "agent_state",
 			payload: { pane: 20, old: "idle", new: "working" },
 		});
-		const inbox = service.getInbox({ pane: 20, unread_only: true });
-		expect(inbox.every((m) => m.status === "delivered")).toBe(true);
+		expect(asks[0]!.text).not.toContain("intercom_ack");
+		expect(asks[0]!.text).not.toContain("intercom_mark_read");
+		expect(service.getInbox({ pane: 20, unread_only: true })).toEqual([]);
+		const allInbox = service.getInbox({ pane: 20, unread_only: false });
+		expect(allInbox).toHaveLength(2);
+		expect(allInbox.every((m) => m.status === "delivered")).toBe(true);
+		expect(service.getHubSnapshot().counts.unread_messages).toBe(0);
 
 		service.destroy();
 	});
@@ -1139,6 +1144,8 @@ describe("HTTP + SSE + Streamable MCP + Stdio Shim end-to-end", () => {
 				: [];
 		expect(tools.length).toBe(MCP_TOOLS.length);
 		expect(tools).toContainEqual(expect.objectContaining({ name: "intercom_history" }));
+		expect(tools).toContainEqual(expect.objectContaining({ name: "intercom_mark_read" }));
+		expect(tools).not.toContainEqual(expect.objectContaining({ name: "intercom_ack" }));
 
 		// 4. Spawn real stdio MCP shim inheriting TERN_PANE=777 and call intercom_whoami + intercom_register.
 		const binEntry = resolve(import.meta.dir, "../../bin/tern-intercom.ts");
@@ -1425,14 +1432,15 @@ describe("Shared blackboard unread activity awareness", () => {
 			expect(retried[0]!.text).toContain(note2.thread_id);
 			expect(retried[0]!.text).toContain(note1.thread_id);
 
-			// Partial room history page (limit: 1) marks only returned thread read, preserving older unread threads; full room read clears all without acking deliveries.
-			await service.sendMessage({ from_pane: 10, to: 30, kind: "fyi", body: "Keep unacked" }, 1);
-			const beforeReadCount = service.whoami(30).unread_count;
+			// Partial room history page (limit: 1) marks only returned thread read, preserving older unread threads; full room read clears all including unread fyi deliveries.
+			await service.sendMessage({ from_pane: 10, to: 30, kind: "fyi", body: "FYI clears when read via history" }, 1);
+			expect(service.whoami(30).unread_count).toBe(1);
 			await dispatchMcpTool(service, "intercom_history", { limit: 1 }, { pane: 30 });
 			expect(service.whoami(30).unread_thread_count).toBeGreaterThanOrEqual(3);
+			expect(service.whoami(30).unread_count).toBe(0);
 			await dispatchMcpTool(service, "intercom_history", { limit: 50 }, { pane: 30 });
 			expect(service.whoami(30).unread_thread_count).toBe(0);
-			expect(service.whoami(30).unread_count).toBe(beforeReadCount);
+			expect(service.whoami(30).unread_count).toBe(0);
 
 			// Verify persistence across companion restart.
 			const afterRead = await service.sendMessage({ to: "@note", human: true, body: "Persisted unread note" }, 1);
@@ -1450,6 +1458,113 @@ describe("Shared blackboard unread activity awareness", () => {
 			} finally {
 				restarted.stop();
 			}
+		} finally {
+			running.stop();
+		}
+	});
+
+	test("stateless messages: reading own inbox/history or replying cancels pending pushes, while intercom_mark_read covers threads, messages, room, and legacy ack", async () => {
+		const { running, service, asks, request } = await blackboardRoom();
+		try {
+			// Put pane 30 into working so push_when_idle stays queued.
+			await service.handleWindowEvent({
+				window_id: "w1", conn_id: "c1", session_id: 1,
+				type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "working" },
+			});
+
+			// 1. Thread with an earlier peer message + a queued @frontend message.
+			const peerLead = await service.sendMessage({ from_pane: 10, to: 20, body: "Peer context before tapping frontend" }, 1);
+			const queuedInbox = await service.sendMessage({
+				from_pane: 10, to: 30, thread_id: peerLead.thread_id, body: "Pull this via inbox while working",
+			}, 1);
+			expect(service.whoami(30).queued_count).toBe(1);
+			expect(service.whoami(30).unread_count).toBe(1);
+
+			// Inspecting pane 30's inbox from pane 10 is read-only and must NOT consume pane 30's pending push.
+			await dispatchMcpTool(service, "intercom_inbox", { pane: 30 }, { pane: 10 });
+			expect(service.whoami(30).queued_count).toBe(1);
+
+			// Pane 30 reading its OWN inbox consumes the queued push without hiding the unseen earlier peer message!
+			const ownInboxRes = await dispatchMcpTool(service, "intercom_inbox", {}, { pane: 30 });
+			const ownInboxData = JSON.parse(ownInboxRes.content[0]!.text) as { count: number; messages: Array<{ message_id: string }> };
+			expect(ownInboxData.count).toBe(1);
+			expect(ownInboxData.messages[0]!.message_id).toBe(queuedInbox.message_id);
+			expect(service.whoami(30).queued_count).toBe(0);
+			expect(service.whoami(30).unread_count).toBe(0);
+			// Earlier peer context in peerLead.thread_id is still unread on the blackboard until thread history is read!
+			expect(service.whoami(30).unread_threads.map((t) => t.thread_id)).toEqual([peerLead.thread_id]);
+
+			// 2. Queued push read via intercom_history(thread_id) is also consumed and does NOT push on idle.
+			const queuedHist = await service.sendMessage({ from_pane: 10, to: 30, body: "Read via history while working" }, 1);
+			expect(service.whoami(30).queued_count).toBe(1);
+			await dispatchMcpTool(service, "intercom_history", { thread_id: queuedHist.thread_id }, { pane: 30 });
+			expect(service.whoami(30).queued_count).toBe(0);
+			expect(service.whoami(30).unread_count).toBe(0);
+
+			// 3. Replying with in_reply_to cancels any pending push on the replied-to message.
+			const queuedReply = await service.sendMessage({ from_pane: 10, to: 30, body: "Need quick answer" }, 1);
+			expect(service.whoami(30).queued_count).toBe(1);
+			await service.sendMessage({
+				from_pane: 30, to: 10, thread_id: queuedReply.thread_id, in_reply_to: queuedReply.message_id, body: "Got it!",
+			}, 1);
+			expect(service.whoami(30).queued_count).toBe(0);
+
+			// Transitioning pane 30 to idle must NOT double-push any of the 3 already-read/replied messages!
+			const asksBeforeIdle = asks.filter((a) => a.pane === 30).length;
+			await service.handleWindowEvent({
+				window_id: "w1", conn_id: "c1", session_id: 1,
+				type: "agent_state", payload: { pane: 30, session: 1, old: "working", new: "idle" },
+			});
+			expect(asks.filter((a) => a.pane === 30)).toHaveLength(asksBeforeIdle);
+
+			// 4. intercom_mark_read: empty call errors; thread_id / message_ids / all:true work; session isolation & legacy intercom_ack work.
+			await service.handleWindowEvent({
+				window_id: "w1", conn_id: "c1", session_id: 1,
+				type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "working" },
+			});
+			expect((await dispatchMcpTool(service, "intercom_mark_read", {}, { pane: 30 })).isError).toBe(true);
+
+			const noteA = await service.sendMessage({ to: "@note", human: true, body: "Board note A" }, 1);
+			const noteB = await service.sendMessage({ to: "@note", human: true, body: "Board note B" }, 1);
+			const queuedMark = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via mark_read" }, 1);
+			const queuedLegacy = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via legacy ack" }, 1);
+			const room2Note = await service.sendMessage({ to: "@note", human: true, body: "Room 2 private" }, 2);
+
+			// Mark noteA by thread_id + queuedMark by message_ids via intercom_mark_read.
+			const markRes = await dispatchMcpTool(
+				service,
+				"intercom_mark_read",
+				{ thread_id: noteA.thread_id, message_ids: [queuedMark.message_id, room2Note.message_id] },
+				{ pane: 30 },
+			);
+			expect(markRes.isError).toBeUndefined();
+			expect(JSON.parse(markRes.content[0]!.text)).toMatchObject({ marked_deliveries: 1, marked_threads: 1, marked_all: false });
+			expect(service.whoami(30).unread_threads.map((t) => t.thread_id)).not.toContain(noteA.thread_id);
+			expect(service.whoami(30).unread_threads.map((t) => t.thread_id)).toContain(noteB.thread_id);
+
+			// Legacy intercom_ack MCP call + HTTP /api/messages/ack still work for live running agents.
+			const legacyRes = await dispatchMcpTool(service, "intercom_ack", { message_ids: [queuedLegacy.message_id] }, { pane: 30 });
+			expect(legacyRes.isError).toBeUndefined();
+			expect(JSON.parse(legacyRes.content[0]!.text)).toMatchObject({ marked_deliveries: 1, acked: 1 });
+			expect(service.whoami(30).queued_count).toBe(0);
+
+			// HTTP POST /api/messages/read with all: true clears remaining unread threads (noteB + peerLead) in room 1 only.
+			const readAllHttp = await fetch(`http://${running.info.host}:${running.info.port}/api/messages/read`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-intercom-token": running.info.token,
+					"x-tern-pane": "30",
+				},
+				body: JSON.stringify({ all: true }),
+			});
+			expect(readAllHttp.status).toBe(200);
+			expect(service.whoami(30).unread_thread_count).toBe(0);
+			expect(service.whoami(30).unread_count).toBe(0);
+			// Room 2 pane 99 still sees its own unread note!
+			expect(service.whoami(99).unread_threads.map((t) => t.thread_id)).toEqual([room2Note.thread_id]);
+			// Keep unused helper reference clean.
+			expect((await request("/api/messages/activity?pane=30", { "x-tern-pane": "30" })).status).toBe(200);
 		} finally {
 			running.stop();
 		}

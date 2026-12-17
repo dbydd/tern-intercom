@@ -178,7 +178,7 @@ On non-macOS platforms, use `Ctrl` in place of `Cmd`. `tern-intercom hub` and `i
 
 - **Identity & Discovery (4)**: `intercom_whoami`, `intercom_register`, `intercom_list_agents`, `intercom_read_agent`
 - **Lifecycle & Hierarchy Control (2)**: `intercom_spawn_agent`, `intercom_control_agent` (`focus` | `park` | `unpark` | `interrupt` | `stop` | `mute` | `unmute`)
-- **Messaging & Managed Tasks (6)**: `intercom_send`, `intercom_task_read`, `intercom_history`, `intercom_inbox`, `intercom_ack`, `intercom_wait_reply`
+- **Messaging & Managed Tasks (6)**: `intercom_send`, `intercom_task_read`, `intercom_history`, `intercom_inbox`, `intercom_mark_read`, `intercom_wait_reply`
 - **Shared Native Kanban Board — `cx.board` (6)**: `intercom_board_open`, `intercom_board_read`, `intercom_board_add_card`, `intercom_board_update_card`, `intercom_board_claim`, `intercom_board_lane`
 - **Whiteboard & Panels (2)**: `intercom_whiteboard`, `intercom_dashboard_open`
 
@@ -202,6 +202,7 @@ tern-intercom send '@task(Check the diff) @task(Review the findings) @reviewer' 
 tern-intercom send reviewer "Ready for review" --kind handoff
 tern-intercom inbox --all
 tern-intercom activity
+tern-intercom mark-read --all
 tern-intercom flush
 tern-intercom hub
 tern-intercom board open TODO.md

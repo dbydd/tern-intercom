@@ -105,8 +105,7 @@ export function formatInboxDigest(pane: number, items: InboxItem[], activity?: R
 		].join("\n");
 	});
 	const latest = items[items.length - 1]!;
-	const idsList = items.map((i) => `"${i.message_id}"`).join(", ");
-	const footer = `Reply with intercom_send(thread_id="${latest.thread_id}", in_reply_to="${latest.message_id}", body="...") or acknowledge with intercom_ack(message_ids=[${idsList}]).`;
+	const footer = `Reply with intercom_send(thread_id="${latest.thread_id}", in_reply_to="${latest.message_id}", body="...") if a reply is needed.`;
 	const activityBlock = activity ? formatRoomActivity(activity, { hasCurrentThread: true, maxThreads: 5 }) : null;
 	return activityBlock
 		? `${header}\n---\n${sections.join("\n---\n")}\n---\n${footer}\n---\n${activityBlock}`

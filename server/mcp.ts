@@ -158,7 +158,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_history",
-		description: "Read the shared blackboard in your Tern session, newest first. Includes full messages between peers, broadcasts, room notes and attachments, once per message. from_alive tells whether the original sender pane is still live here (null for non-agent posts). Marks returned threads read for your unread blackboard activity awareness without acknowledging deliveries. Pass next_before_message_id as before_message_id until null.",
+		description: "Read the shared blackboard in your Tern session, newest first. Includes full messages between peers, broadcasts, room notes and attachments, once per message. from_alive tells whether the original sender pane is still live here (null for non-agent posts). Automatically marks returned threads read for your pane and cancels any pending push for those messages. Pass next_before_message_id as before_message_id until null.",
 		inputSchema: {
 			type: "object",
 			additionalProperties: false,
@@ -171,25 +171,28 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_inbox",
-		description: "Read messages addressed to you (or another pane/thread).",
+		description: "Read messages addressed to you (or inspect another pane/thread). Reading your own inbox automatically marks returned messages read and cancels pending pushes for them.",
 		inputSchema: {
 			type: "object",
 			properties: {
 				pane: { type: "number", description: "Filter by target pane (defaults to caller pane)." },
 				thread_id: { type: "string", description: "Filter by thread id." },
-				unread_only: { type: "boolean", description: "Only unacknowledged messages (default true)." },
+				unread_only: { type: "boolean", description: "Only unread/unpushed messages (default true)." },
 				limit: { type: "number", description: "Max rows (default 30)." },
 			},
 		},
 	},
 	{
-		name: "intercom_ack",
-		description: "Acknowledge one or more received message ids.",
+		name: "intercom_mark_read",
+		description: "Optionally mark specific messages, threads, or the whole room read for your pane (and cancel any pending push for them). Rarely needed—pushed digests and messages read via intercom_history/intercom_inbox are already treated as read.",
 		inputSchema: {
 			type: "object",
-			required: ["message_ids"],
+			additionalProperties: false,
 			properties: {
-				message_ids: { type: "array", items: { type: "string" } },
+				message_ids: { type: "array", items: { type: "string" }, description: "Specific message ids to mark read." },
+				thread_id: { type: "string", description: "Single thread id to mark read up to its latest message." },
+				thread_ids: { type: "array", items: { type: "string" }, description: "Multiple thread ids to mark read up to their latest messages." },
+				all: { type: "boolean", description: "Mark all current messages in this room read for your pane." },
 			},
 		},
 	},
@@ -485,11 +488,13 @@ export async function dispatchMcpTool(
 			case "intercom_inbox": {
 				const targetPane = typeof args.pane === "number" ? args.pane : callerPane ?? undefined;
 				const threadId = typeof args.thread_id === "string" ? args.thread_id : undefined;
+				const readingSelf = targetPane !== undefined && identity !== null && targetPane === identity;
 				const items = service.getInbox({
 					pane: targetPane,
 					thread_id: threadId,
 					unread_only: args.unread_only !== false,
 					limit: typeof args.limit === "number" ? args.limit : 30,
+					mark_read: readingSelf,
 				}, sessionId);
 				return withRoomActivity(
 					service,
@@ -498,14 +503,38 @@ export async function dispatchMcpTool(
 					toolResult({ pane: targetPane ?? null, count: items.length, messages: items }),
 					{
 						currentThreadIds: threadId ? [threadId] : undefined,
-						excludeMessageIds: targetPane === identity ? items.map((i) => i.message_id) : undefined,
+						excludeMessageIds: readingSelf ? items.map((i) => i.message_id) : undefined,
 					},
 				);
 			}
 
+			case "intercom_mark_read": {
+				if (args.message_ids !== undefined && !Array.isArray(args.message_ids)) throw new Error("Invalid message_ids");
+				if (args.thread_id !== undefined && typeof args.thread_id !== "string") throw new Error("Invalid thread_id");
+				if (args.thread_ids !== undefined && !Array.isArray(args.thread_ids)) throw new Error("Invalid thread_ids");
+				if (args.all !== undefined && typeof args.all !== "boolean") throw new Error("Invalid all flag");
+				const hasTarget =
+					args.all === true ||
+					args.message_ids !== undefined ||
+					args.thread_id !== undefined ||
+					args.thread_ids !== undefined;
+				if (!hasTarget) throw new Error("Specify message_ids, thread_id, thread_ids, or all: true");
+				const res = service.markRead(
+					{
+						pane: callerPane ?? undefined,
+						message_ids: Array.isArray(args.message_ids) ? args.message_ids.map(String) : undefined,
+						thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
+						thread_ids: Array.isArray(args.thread_ids) ? args.thread_ids.map(String) : undefined,
+						all: args.all === true,
+					},
+					sessionId,
+				);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
+			}
+
 			case "intercom_ack": {
 				const ids = Array.isArray(args.message_ids) ? args.message_ids.map(String) : [];
-				const res = service.ackMessages(ids, callerPane ?? undefined, sessionId);
+				const res = service.markRead({ pane: callerPane ?? undefined, message_ids: ids }, sessionId);
 				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
@@ -659,7 +688,7 @@ export async function handleMcpJsonRpc(
 						version: "0.2.0",
 					},
 					instructions:
-						"Tern Intercom is a session-scoped shared blackboard connecting omp and ACP managed agents in Tern. Every message lives on the session's shared board; @alias/@paneNumber/@all mentions tap peers to wake them, while plain posts stay silent notes. Use intercom_whoami or intercom_list_agents to discover peers. Incoming digests and tool responses passively include concise [Blackboard activity] notes when other threads have new posts since your last read; use intercom_history(thread_id) to inspect any thread you choose (which marks it read without acking deliveries), intercom_whoami to list all unread threads, intercom_task_read for managed @task results, intercom_read_agent for live transcripts, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
+						"Tern Intercom is a session-scoped shared blackboard connecting omp and ACP managed agents in Tern. Every message is stateless on the session's shared board; @alias/@paneNumber/@all mentions tap peers to wake them, while plain posts stay silent notes. Pushed digests and messages read via intercom_history or intercom_inbox are automatically treated as read (no manual ack needed; intercom_mark_read is optional for catching up on threads without fetching them). Use intercom_whoami or intercom_list_agents to discover peers. Incoming digests and tool responses passively include concise [Blackboard activity] notes when other threads have new posts since your last read; use intercom_history(thread_id) to inspect any thread you choose, intercom_whoami to list all unread threads, intercom_task_read for managed @task results, intercom_read_agent for live transcripts, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
 				},
 			};
 		}
