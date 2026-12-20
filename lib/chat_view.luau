@@ -236,9 +236,37 @@ local function undo(d: Draft): boolean
 	return true
 end
 
+-- Keep the original ASCII word boundary when a handle is followed by CJK prose.
+-- An exact registered mixed-script alias takes precedence over its ASCII prefix.
+local function mention_token(text: string, first: number, hub: Record?): string
+	local last = first - 1
+	local ascii_end = last
+	while last < #text do
+		local byte = string.byte(text, last + 1) :: number
+		if byte < 128 then
+			if not string.match(string.sub(text, last + 1, last + 1), "[%w_.%-]") then break end
+			if last == ascii_end then ascii_end += 1 end
+			last += 1
+		else
+			local cp = utf8.codepoint(text, last + 1)
+			if cp == 0xa0 or (cp >= 0x2000 and cp <= 0x206f) or (cp >= 0x3000 and cp <= 0x303f)
+				or (cp >= 0xff01 and cp <= 0xff0f) or (cp >= 0xff1a and cp <= 0xff20)
+				or (cp >= 0xff3b and cp <= 0xff40) or (cp >= 0xff5b and cp <= 0xff65) then break end
+			last = (utf8.offset(text, 2, last + 1) or (#text + 1)) - 1
+		end
+	end
+	local token = string.gsub(string.sub(text, first, last), "%.+$", "")
+	if hub and ascii_end >= first and ascii_end < last and not agent_for(hub, token) then
+		local prefix = string.gsub(string.sub(text, first, ascii_end), "%.+$", "")
+		if prefix == "all" or agent_for(hub, prefix) then return prefix end
+	end
+	return token
+end
+
 local function handle(a: Record): string
 	local alias = a.alias
-	if type(alias) == "string" and alias ~= "all" and string.match(alias, "^[%w_-]+[%.%w_-]*$") and not string.match(alias, "[.]$") then
+	if type(alias) == "string" and alias ~= "" and alias ~= "all" and not string.match(alias, "^%.")
+		and mention_token(alias, 1, nil) == alias then
 		return alias
 	end
 	return tostring(a.pane)
@@ -275,7 +303,7 @@ local function route(d: Draft, hub: Record?, fallback: Address?): Record
 			continue
 		end
 		if start > 1 and string.match(string.sub(d.text, start - 1, start - 1), "[%w_%.+%-]") then continue end
-		local token = string.gsub(string.match(d.text, "^[%w_.%-]*", start + 1) or "", "%.+$", "")
+		local token = mention_token(d.text, start + 1, hub)
 		local stop = start + #token
 		local a = if token ~= "" then agent_for(hub, token) else nil
 		local broadcast = token == "all"
@@ -288,7 +316,7 @@ local function route(d: Draft, hub: Record?, fallback: Address?): Record
 		elseif token ~= "" then r.invalid = "@" .. token end
 		if broadcast or a or token ~= "" then
 			local from = offset + units(string.sub(d.text, last + 1, start - 1), start - 1 - last)
-			offset, last = from + 1 + #token, stop
+			offset, last = from + 1 + units(token, #token), stop
 			table.insert(r.decor, { from = from, to = offset, s = if broadcast or a then "accent" else "warning" })
 		end
 		if not d.dismissed and d.cursor >= start and d.cursor <= stop and not (d.cursor == stop and (a or broadcast)) then
@@ -296,7 +324,9 @@ local function route(d: Draft, hub: Record?, fallback: Address?): Record
 			r.first, r.last = start - 1, stop
 			for _, peer in ipairs(agents(hub)) do
 				local name = handle(peer)
-				if string.sub(string.lower(name), 1, #prefix) == prefix then table.insert(r.options, name) end
+				if string.sub(string.lower(name), 1, #prefix) == prefix or string.sub(tostring(peer.pane), 1, #prefix) == prefix then
+					table.insert(r.options, name)
+				end
 			end
 			if #agents(hub) > 0 and string.sub("all", 1, #prefix) == prefix then table.insert(r.options, "all") end
 		end

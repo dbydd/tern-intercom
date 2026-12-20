@@ -174,7 +174,7 @@ Failure:
 |---|---|---|---|
 | `agents.list` | `{}` | `{ agents: AgentSyncRow[] }` | Sync (`cx.agents:list` + `cx.session:pane`) |
 | `agents.start` | `{ prompt: string, cwd: string, command?: string, parked: boolean, how?: "split"\|"tab"\|"replace_if_alone" }` | `{ pane: number, parked: boolean, park_error?: string }` | Start once. When parked, launch in a temporary tab, park in the session deck and restore focus. A parking failure is partial success. |
-| `agents.ask` | `{ pane: number, text: string }` | `{ delivered: true, transport: "tsp_send" \| "agents_ask" }` | Checks live state & overlays; prefers TSP `cx.session:surface` + `cx.session:event("send")` (preserving human drafts in `omp` via `COMPOSER_DRAFT`), falls back to `cx.agents:ask` on non-TSP idle panes |
+| `agents.ask` | `{ pane: number, text: string }` | `{ delivered: true, transport: "agents_ask" }` | Submits a single digest via Tern’s `cx.agents:ask` for both omp and ACP. Success means Tern accepted the prompt, not that the agent read or answered it. |
 | `agents.read` | `{ pane: number, last?: number, lines?: number, max_chars?: number }` | `{ pane, source: "transcript"\|"screen", messages?: AgentMessage[], last_message: string\|null, screen: string\|null }` | Uses `cx.agents:transcript` if non-empty (`omp`), else falls back to `last_message` + `cx.session:read(pane, { as="text", lines=lines or 80, scrollback=true, max_chars=max_chars or 16000 })` |
 | `agents.interrupt` | `{ pane: number }` | `{ ok: true }` | Sync `cx.agents:interrupt` |
 | `agents.stop` | `{ pane: number }` | `{ ok: true }` | Sync `cx.agents:stop` |
@@ -252,16 +252,14 @@ Failure:
 ### 3.2 Delivery Rules
 
 1. **Default Delivery Policy (`delivery = "auto"`)**:
-   - `request`, `handoff` → `push_now` uniformly for all targets (both native `omp` and ACP, including working panes), delivered over TSP `cx.session:event("send")` without touching Tern's 1-slot `agents:ask` pending-prompt buffer. Explicit `delivery` (`push_when_idle`, `inbox_only`) overrides this choice.
+   - `request`, `handoff` → `push_now` for both native `omp` and ACP. Tern owns prompt submission and queuing. Explicit `delivery` (`push_when_idle`, `inbox_only`) overrides this choice.
    - `reply` → if the target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve it immediately and mark delivery `delivered` without a second prompt; otherwise `push_now`.
    - `fyi`, `board_event` → `inbox_only` (recorded on the shared blackboard without waking the recipient; surfaced passively via blackboard unread awareness).
-2. **Per-Pane Serial Lock, Draft Protection & Waiting-Input Guard**:
-   - Never submit when target `state == "waiting_input"`, `state == "exited"`, or a blocking overlay is present in `surface.layer`.
-   - On `omp` (non-`acp` TSP surfaces), if the composer editor holds an unsent human draft (`ed.p.text` non-blank), `agents.ask` returns `COMPOSER_DRAFT` and the scheduler defers with bounded backoff (`2s` → `5s`) until the draft clears or state changes. `tern acp` preserves drafts natively on TSP `send`.
-   - On non-TSP raw PTY panes, `agents.ask` refuses while `working` (`NON_TSP_BUSY`) so the scheduler downgrades that delivery to `push_when_idle` instead of wedging Tern's single-slot `cx.agents:ask` buffer.
+2. **Per-Pane Serial Lock and Waiting-Input Guard**:
+   - Never submit to `waiting_input` or `exited` agents. Tern handles prompt readiness and user input; Intercom does not inspect editor nodes or inject keystrokes.
    - Mute and session pause hold automatic pushes until unmuted, resumed or manually flushed. Managed task panes hold all pushes until result capture finishes.
    - One `agents.ask` at a time per pane. While `working` only `push_now` is eligible. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
-   - A transient refusal leaves the batch queued (`COMPOSER_DRAFT` / `NOT_READY` schedule a short backoff retry; `NON_TSP_BUSY` or legacy `pending prompt` / `待处理的提示词` errors downgrade to `push_when_idle`). Resuming delivery and unmuting also flush eligible messages.
+   - A busy agent with a pending native prompt defers the batch to `push_when_idle`. If the pane is idle but the slot is still occupied, or Tern reports `NOT_READY`, retry with bounded backoff (`2s` → `5s`). No fallback transport resubmits a digest.
 
    - Multiple `queued` deliveries for the same pane collapse into ONE structured prompt:
      ```text

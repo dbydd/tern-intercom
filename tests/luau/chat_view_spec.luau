@@ -33,7 +33,8 @@ local hub: Record = {
 		{ id = "a", thread_id = "one", from_pane = A, from_label = "old", to_target = tostring(B), body = "first" },
 	},
 }
-local function setup(target: number?)
+local function setup(target: number?, roster: Record?)
+	local hub = roster or hub
 	local s = chat.init(nil, if target then { target = target } else nil)
 	local trace: any = { sent = {}, links = {} }
 	local effects: any = {
@@ -178,6 +179,41 @@ test("caret completion replaces a fragment mid-line; dedupe panes, ignore email,
 	key("enter")
 	local p = trace.sent[1]
 	assert(p.to == nil and #p.targets == 2 and p.targets[1] == A and p.targets[2] == B)
+end)
+
+test("Chinese alias suggestions, numeric lookup and UTF-16 highlighting target the same panes", function()
+	local roster: { agents: { { pane: number, alias: string?, state: string } }, messages: { Record } } = { agents = {
+		{ pane = A, alias = "大笨龙", state = "working" },
+		{ pane = B, alias = "小基米", state = "idle" },
+		{ pane = 42, state = "idle" },
+	}, messages = {} }
+	local _, trace, view, key, event, editor = setup(nil, roster)
+	key("paste", "🌍请@")
+	local choices = view().layer.c[1].c
+	assert(choices[1].c[1].p.text == "@大笨龙" and choices[2].c[1].p.text == "@小基米")
+	assert(choices[3].c[1].p.text == "@42" and choices[4].c[1].p.text == "@all")
+	key("paste", "小基")
+	assert(#view().layer.c[1].c == 1)
+	key("tab")
+	assert(editor().text == "🌍请@小基米 " and editor().decor[1].from == 3 and editor().decor[1].to == 7)
+	key("paste", "@大笨龙，@" .. tostring(B) .. " @42 \\@小基米")
+	assert(editor().decor[2].from == 8 and editor().decor[2].to == 12)
+	key("enter")
+	local targets = trace.sent[1].targets
+	assert(#targets == 3 and targets[1] == B and targets[2] == A and targets[3] == 42)
+	trace.done(true)
+	key("paste", "@" .. string.sub(tostring(A), 1, 8))
+	assert(view().layer.c[1].c[1].c[1].p.text == "@大笨龙")
+	event({ ev = "action", act = "mention", value = "大笨龙" })
+	assert(editor().text == "@大笨龙 ")
+end)
+
+test("unknown Chinese mentions do not silently post notes or target a shorter alias", function()
+	local roster = { agents = { { pane = A, alias = "小基", state = "working" } }, messages = {} }
+	local _, trace, _, key, _, editor = setup(nil, roster)
+	key("paste", "@小基米。")
+	key("enter")
+	assert(#trace.sent == 0 and editor().buttons[2].disabled)
 end)
 
 test("image-only drafts survive failure and switching; remove, preview and retry", function()

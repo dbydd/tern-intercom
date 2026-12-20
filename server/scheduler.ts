@@ -266,8 +266,7 @@ export class DeliveryScheduler {
 		if (preference === "push_when_idle") {
 			return { mode: "push_when_idle", skipPushBecauseWaiter: false };
 		}
-		// Auto mode: actionable @mentions push immediately via TSP send across omp and ACP;
-		// non-TSP panes downgrade to push_when_idle if busy, and omp defers while a human draft is open.
+		// Tern accepts one native prompt per pane; keep deferred and silent delivery explicit.
 		if (kind === "fyi" || kind === "board_event") {
 			return { mode: "inbox_only", skipPushBecauseWaiter: false };
 		}
@@ -376,8 +375,10 @@ export class DeliveryScheduler {
 			const code = err instanceof WindowBridgeError ? err.code : "";
 			const message = err instanceof Error ? err.message : String(err);
 			const isGone = code === "AGENT_EXITED" || /not found|no agent|exited|closed/i.test(message);
-			const downgradeToIdle = code === "NON_TSP_BUSY" || /pending prompt|待处理的提示词/i.test(message);
-			const shouldRetrySoon = code === "COMPOSER_DRAFT" || code === "NOT_READY";
+			const pending = code === "PROMPT_PENDING" || /pending prompt|待处理的提示词/i.test(message);
+			const downgradeToIdle = pending && agent.state === "working";
+			// An idle pane may still have a prompt pending during startup, with no new idle edge.
+			const shouldRetrySoon = code === "NOT_READY" || (pending && !downgradeToIdle);
 			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", {
 				error: message,
 				...(downgradeToIdle ? { mode: "push_when_idle" } : {}),

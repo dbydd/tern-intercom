@@ -36,12 +36,12 @@ function findTaskEnd(text: string, open: number): number {
 	return -1;
 }
 
-// Match lib/chat_view.luau's ASCII boundaries. Skip prompts in the same pass
-// that resolves addresses so that their contents can never trigger a delivery.
+// Match Chat's inline boundaries, including CJK aliases. Task bodies are never addresses.
+const handleToken = /(?:[\w.-]|[^\x00-\x7f\u00a0\u2000-\u206f\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65])+/uy;
+const asciiPrefix = /^[\w.-]+/;
 export function parsePost(body: string, agents: readonly Handle[]): { body: string; stages: PostStage[] } {
 	let stage: PostStage = { text: "", targets: [] };
 	const stages = [stage];
-	const token = /[\w.-]+/y;
 	let start = 0;
 	for (let at = body.indexOf("@"); at >= 0; at = body.indexOf("@", at + 1)) {
 		if ((at > 0 && /[\w.+-]/.test(body[at - 1]!)) || countBackslashes(body, at) % 2) continue;
@@ -59,14 +59,20 @@ export function parsePost(body: string, agents: readonly Handle[]): { body: stri
 			at = close;
 			continue;
 		}
-		token.lastIndex = at + 1;
-		const name = token.exec(body)?.[0].replace(/\.+$/, "");
+		handleToken.lastIndex = at + 1;
+		let name = handleToken.exec(body)?.[0].replace(/\.+$/, "");
 		if (!name) continue;
+		const match = (token: string) => agents.find(a => a.alias === token || String(a.pane) === token);
+		let agent = match(name);
+		if (!agent && name !== "all") {
+			// Preserve @left看 and @all看, but never guess a shorter Chinese alias.
+			const ascii = asciiPrefix.exec(name)?.[0].replace(/\.+$/, "");
+			if (ascii && ascii !== name && (ascii === "all" || (agent = match(ascii)))) name = ascii;
+		}
 		if (name === "all") {
 			stage.targets = "@all";
 			continue;
 		}
-		const agent = agents.find(a => a.alias === name || String(a.pane) === name);
 		if (!agent) throw new Error(`Unknown mention @${name} in post`);
 		if (stage.targets !== "@all" && !stage.targets.includes(agent.pane)) stage.targets.push(agent.pane);
 	}

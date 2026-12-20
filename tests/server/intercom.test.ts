@@ -446,7 +446,7 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 
 describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () => {
 	async function workingRoom(
-		handler: (req: RpcRequest) => unknown = () => ({ delivered: true, transport: "tsp_send" }),
+		handler: (req: RpcRequest) => unknown = () => ({ delivered: true, transport: "agents_ask" }),
 		serverOpts: { retryDelayMs?: number; maxRetryDelayMs?: number } = {},
 	) {
 		const server = startCompanionServer({ dataDir: makeTempDir(), heartbeatMs: 0, orphanTimeoutMs: 0, ...serverOpts });
@@ -458,7 +458,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		});
 		const sync = () => service.handleWindowSync({ ...scope, agents: [
 			{ pane: 10, session: 1, cwd: "/tmp", state: "working", program: "omp" },
-			{ pane: 20, session: 1, cwd: "/tmp", state: "working", command: "tern acp custom", parked: true },
+			{ pane: 20, session: 1, cwd: "/tmp", state: "working", command: "tern acp agy", parked: true },
 			{ pane: 30, session: 1, cwd: "/tmp", state: "working", program: "codex" },
 		] });
 		await sync();
@@ -500,7 +500,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		const gate = Promise.withResolvers<void>();
 		const { service, sentRpcs, sync } = await workingRoom(async () => {
 			await gate.promise;
-			return { delivered: true, transport: "tsp_send" };
+			return { delivered: true, transport: "agents_ask" };
 		});
 		const send = (body: string) => service.sendMessage({ from_pane: 10, to: 20, body });
 		const first = send("initial");
@@ -539,33 +539,33 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		expect(sentRpcs[2]!.params.text).toContain("resume");
 	});
 
-	test("COMPOSER_DRAFT defers with automatic short retry, NON_TSP_BUSY downgrades to push_when_idle, and replies to a waiter never prompt", async () => {
-		let draftActive = true;
-		let refusedNonTsp = false;
+	test("native prompt readiness retries, a full slot waits for idle, and waiter replies never prompt", async () => {
+		let booting = true;
+		let refusedNative = false;
 		let refusedPending = false;
-		const draftRetryDelivered = Promise.withResolvers<void>();
+		const readyDelivered = Promise.withResolvers<void>();
 		const { service, sentRpcs, sync, state } = await workingRoom((req) => {
 			const text = String(req.params.text ?? "");
-			if (text.includes("respect human draft")) {
-				if (draftActive) {
-					throw new WindowBridgeError("COMPOSER_DRAFT", "human has unsent draft in composer");
+			if (text.includes("defer during startup")) {
+				if (booting) {
+					throw new WindowBridgeError("NOT_READY", "agent input is not ready");
 				}
-				draftRetryDelivered.resolve();
+				readyDelivered.resolve();
 			}
-			if (text.includes("raw pty busy") && !refusedNonTsp) {
-				refusedNonTsp = true;
-				throw new WindowBridgeError("NON_TSP_BUSY", "non-TSP agent cannot accept prompts while working");
+			if (text.includes("busy ACP") && !refusedNative) {
+				refusedNative = true;
+				throw new WindowBridgeError("PROMPT_PENDING", "agent already has a pending prompt");
 			}
 			if (text.includes("collide pending") && !refusedPending) {
 				refusedPending = true;
 				throw new Error("runtime error: 智能体已有待处理的提示词");
 			}
-			return { delivered: true, transport: "tsp_send" };
+			return { delivered: true, transport: "agents_ask" };
 		}, { retryDelayMs: 15, maxRetryDelayMs: 30 });
 
 		const route = { from_pane: 10, to: 20 };
-		// 1. COMPOSER_DRAFT keeps push_now queued and retries automatically once human clears/sends the draft.
-		const deferred = await service.sendMessage({ ...route, body: "respect human draft" });
+		// 1. NOT_READY keeps push_now queued and retries automatically after agent startup.
+		const deferred = await service.sendMessage({ ...route, body: "defer during startup" });
 		expect(deferred.deliveries[0]!.status).toBe("queued");
 		expect(deferred.deliveries[0]!.mode).toBe("push_now");
 		const firstAttemptCount = sentRpcs.length;
@@ -577,25 +577,25 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 				markedDelivered.resolve();
 			}
 		};
-		draftActive = false;
-		await Promise.all([draftRetryDelivered.promise, markedDelivered.promise]);
+		booting = false;
+		await Promise.all([readyDelivered.promise, markedDelivered.promise]);
 		service.db.markDeliveriesStatus = origMark;
 		expect(sentRpcs.length).toBeGreaterThan(firstAttemptCount);
 		const finalDeferred = service.db.getDelivery(deferred.deliveries[0]!.delivery_id);
 		expect(finalDeferred?.status).toBe("delivered");
 		expect(finalDeferred?.last_error).toBeNull();
 
-		// 2. NON_TSP_BUSY downgrades to push_when_idle so working syncs stop retrying until idle.
-		const beforeNonTsp = sentRpcs.length;
-		const nonTsp = await service.sendMessage({ ...route, body: "raw pty busy" });
-		expect(nonTsp.deliveries[0]!.status).toBe("queued");
-		expect(nonTsp.deliveries[0]!.mode).toBe("push_when_idle");
+		// 2. PROMPT_PENDING downgrades to push_when_idle so working syncs stop retrying until idle.
+		const beforeNative = sentRpcs.length;
+		const native = await service.sendMessage({ ...route, body: "busy ACP" });
+		expect(native.deliveries[0]!.status).toBe("queued");
+		expect(native.deliveries[0]!.mode).toBe("push_when_idle");
 		await sync();
 		await Promise.resolve();
-		expect(sentRpcs).toHaveLength(beforeNonTsp + 1); // No extra working retry!
+		expect(sentRpcs).toHaveLength(beforeNative + 1); // No extra working retry!
 		await state("idle");
-		expect(sentRpcs).toHaveLength(beforeNonTsp + 2);
-		expect(sentRpcs.at(-1)!.params.text).toContain("raw pty busy");
+		expect(sentRpcs).toHaveLength(beforeNative + 2);
+		expect(sentRpcs.at(-1)!.params.text).toContain("busy ACP");
 
 		// 3. Legacy pending-prompt refusal also downgrades cleanly to push_when_idle.
 		await state("working");
@@ -617,6 +617,35 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		expect((await waiting)?.body).toBe("direct response");
 		await sync();
 		expect(sentRpcs).toHaveLength(beforeReply);
+	});
+
+	test("an idle ACP pane with a pending native prompt retries without a state transition", async () => {
+		const accepted = Promise.withResolvers<void>();
+		const delivered = Promise.withResolvers<void>();
+		let busy = true;
+		const { service, sentRpcs, state } = await workingRoom(() => {
+			if (busy) {
+				busy = false;
+				throw new WindowBridgeError("PROMPT_PENDING", "native slot occupied");
+			}
+			accepted.resolve();
+			return { delivered: true, transport: "agents_ask" };
+		}, { retryDelayMs: 15 });
+		const mark = service.db.markDeliveriesStatus.bind(service.db);
+		service.db.markDeliveriesStatus = (ids, status, extra) => {
+			mark(ids, status, extra);
+			if (status === "delivered") delivered.resolve();
+		};
+		await state("idle");
+		const result = await service.sendMessage({ from_pane: 10, to: 20, body: "one ACP digest" });
+		expect(result.deliveries[0]!.status).toBe("queued");
+		await accepted.promise;
+		await state("working");
+		await delivered.promise;
+		service.db.markDeliveriesStatus = mark;
+		expect(sentRpcs).toHaveLength(2);
+		expect(sentRpcs[1]!.params.text).toContain("one ACP digest");
+		expect(service.db.getDelivery(result.deliveries[0]!.delivery_id)?.status).toBe("delivered");
 	});
 
 	test("explicit push_when_idle merges into one digest and never pushes while waiting_input", async () => {

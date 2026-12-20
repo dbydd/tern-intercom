@@ -107,6 +107,18 @@ describe("parsePost targets", () => {
 		expect(parsePost("@42 你好", agents).stages[0]!.targets).toEqual([42]);
 	});
 
+	test("routes Chinese aliases independently of punctuation, escapes, shared prefixes and pane IDs", () => {
+		const peers = [
+			{ pane: LEFT, alias: "小基" }, { pane: RIGHT, alias: "小基米" },
+			{ pane: REVIEWER, alias: "大笨龙" }, { pane: 42, alias: "dev龙" },
+		];
+		const body = `请@小基米，找@大笨龙。 @${RIGHT} @dev龙！ \\@小基`;
+		expect(parsePost(body, peers).stages[0]!.targets).toEqual([RIGHT, REVIEWER, 42]);
+		expect(parsePost("@小基米 @all", peers).stages[0]!.targets).toBe("@all");
+		expect(parsePost("@task(问@小基) @大笨龙", peers).stages[1]!.targets).toEqual([REVIEWER]);
+		expect(() => parsePost("@小基米甲", peers)).toThrow(/Unknown mention @小基米甲/);
+	});
+
 	test("broadcast dominates but every other mention is still validated", () => {
 		expect(parsePost("@all @left", agents).stages[0]!.targets).toBe("@all");
 		expect(parsePost("@left @all @right", agents).stages[0]!.targets).toBe("@all");
