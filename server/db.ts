@@ -212,6 +212,16 @@ export class IntercomDb {
 		this.sqlite.exec(`UPDATE managed_posts SET state_json = json_set(state_json,
 			'$.status', 'failed', '$.error', 'Companion restarted during launch or delivery; check panes before retrying')
 			WHERE active_pane IS NULL AND json_extract(state_json, '$.status') IN ('starting', 'delivering')`);
+		// Older schedulers demoted busy recipients. Only restore an immediate fan-out
+		// when a sibling proves its original mode. Legacy tables have no refusal log.
+		if (this.sqlite.query(`SELECT 1 FROM pragma_table_info('deliveries') WHERE name = 'last_error'`).get()) {
+			this.sqlite.exec(`UPDATE deliveries AS stalled SET mode = 'push_now'
+				WHERE stalled.status = 'queued' AND stalled.mode = 'push_when_idle'
+				  AND (stalled.last_error LIKE '%pending prompt%' OR stalled.last_error LIKE '%待处理的提示词%')
+				  AND EXISTS (SELECT 1 FROM deliveries AS sibling
+				              WHERE sibling.message_id = stalled.message_id
+				                AND sibling.target_pane <> stalled.target_pane AND sibling.mode = 'push_now')`);
+		}
 		// Liveness must be re-established by Tern after a restart. Keep placement and lineage.
 		this.sqlite.exec("UPDATE agents SET alive = 0, state = 'exited' WHERE alive = 1");
 	}
@@ -788,13 +798,12 @@ export class IntercomDb {
 	markDeliveriesStatus(
 		ids: number[],
 		status: DeliveryStatus,
-		extra: { error?: string | null; incrementAttempts?: boolean; pushedAt?: number | null; mode?: DeliveryMode } = {},
+		extra: { error?: string | null; incrementAttempts?: boolean; pushedAt?: number | null } = {},
 	): void {
 		if (ids.length === 0) return;
 		const stmt = this.sqlite.query(
 			`UPDATE deliveries SET
 				status = ?,
-				mode = COALESCE(?, mode),
 				attempts = attempts + ?,
 				last_error = CASE WHEN ? THEN ? ELSE last_error END,
 				pushed_at = COALESCE(?, pushed_at)
@@ -804,7 +813,6 @@ export class IntercomDb {
 			for (const id of ids) {
 				stmt.run(
 					status,
-					extra.mode ?? null,
 					extra.incrementAttempts ? 1 : 0,
 					extra.error !== undefined ? 1 : 0,
 					extra.error ?? null,

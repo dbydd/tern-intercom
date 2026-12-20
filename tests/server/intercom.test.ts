@@ -539,26 +539,16 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		expect(sentRpcs[2]!.params.text).toContain("resume");
 	});
 
-	test("native prompt readiness retries, a full slot waits for idle, and waiter replies never prompt", async () => {
+	test("native prompt readiness retries and waiter replies never prompt", async () => {
 		let booting = true;
-		let refusedNative = false;
-		let refusedPending = false;
 		const readyDelivered = Promise.withResolvers<void>();
-		const { service, sentRpcs, sync, state } = await workingRoom((req) => {
+		const { service, sentRpcs, sync } = await workingRoom((req) => {
 			const text = String(req.params.text ?? "");
 			if (text.includes("defer during startup")) {
 				if (booting) {
 					throw new WindowBridgeError("NOT_READY", "agent input is not ready");
 				}
 				readyDelivered.resolve();
-			}
-			if (text.includes("busy ACP") && !refusedNative) {
-				refusedNative = true;
-				throw new WindowBridgeError("PROMPT_PENDING", "agent already has a pending prompt");
-			}
-			if (text.includes("collide pending") && !refusedPending) {
-				refusedPending = true;
-				throw new Error("runtime error: 智能体已有待处理的提示词");
 			}
 			return { delivered: true, transport: "agents_ask" };
 		}, { retryDelayMs: 15, maxRetryDelayMs: 30 });
@@ -585,38 +575,121 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		expect(finalDeferred?.status).toBe("delivered");
 		expect(finalDeferred?.last_error).toBeNull();
 
-		// 2. PROMPT_PENDING downgrades to push_when_idle so working syncs stop retrying until idle.
-		const beforeNative = sentRpcs.length;
-		const native = await service.sendMessage({ ...route, body: "busy ACP" });
-		expect(native.deliveries[0]!.status).toBe("queued");
-		expect(native.deliveries[0]!.mode).toBe("push_when_idle");
-		await sync();
-		await Promise.resolve();
-		expect(sentRpcs).toHaveLength(beforeNative + 1); // No extra working retry!
-		await state("idle");
-		expect(sentRpcs).toHaveLength(beforeNative + 2);
-		expect(sentRpcs.at(-1)!.params.text).toContain("busy ACP");
-
-		// 3. Legacy pending-prompt refusal also downgrades cleanly to push_when_idle.
-		await state("working");
-		const beforePending = sentRpcs.length;
-		const collided = await service.sendMessage({ ...route, body: "collide pending" });
-		expect(collided.deliveries[0]!.status).toBe("queued");
-		expect(collided.deliveries[0]!.mode).toBe("push_when_idle");
-		await sync();
-		await Promise.resolve();
-		expect(sentRpcs).toHaveLength(beforePending + 1);
-		await state("idle");
-		expect(sentRpcs).toHaveLength(beforePending + 2);
-		expect(sentRpcs.at(-1)!.params.text).toContain("collide pending");
-
-		// 4. Replies matching an active waiter never prompt.
+		// 2. Replies matching an active waiter never prompt.
 		const beforeReply = sentRpcs.length;
 		const waiting = service.waitReply({ pane: 20, thread_id: deferred.thread_id, after_message_id: deferred.message_id });
 		await service.sendMessage({ ...route, body: "direct response", in_reply_to: deferred.message_id });
 		expect((await waiting)?.body).toBe("direct response");
 		await sync();
 		expect(sentRpcs).toHaveLength(beforeReply);
+	});
+
+	for (const [busy, refusal] of [
+		[10, new WindowBridgeError("PROMPT_PENDING", "native slot occupied")],
+		[20, new Error("runtime error: 智能体已有待处理的提示词")],
+	] as const) {
+		test(`@all retries only the refused working pane ${busy} without an idle edge`, async () => {
+			let occupied = true;
+			const { service, sentRpcs, sync } = await workingRoom(req => {
+				if (req.params.pane === busy && occupied) {
+					occupied = false;
+					throw refusal;
+				}
+				return { delivered: true, transport: "agents_ask" };
+			}, { retryDelayMs: 20 });
+			const deferred = await service.sendMessage({ from_pane: 30, to: busy, delivery: "push_when_idle", body: "later" });
+			const post = await service.sendMessage({ from_pane: 30, body: "@all first broadcast" });
+			const stalled = post.deliveries.find(d => d.target_pane === busy)!;
+			const sibling = post.deliveries.find(d => d.target_pane !== busy)!;
+			expect(stalled).toMatchObject({ status: "queued", mode: "push_now" });
+			expect(sibling.status).toBe("delivered");
+			const delivered = Promise.withResolvers<void>();
+			const mark = service.db.markDeliveriesStatus.bind(service.db);
+			service.db.markDeliveriesStatus = (ids, status, extra) => {
+				mark(ids, status, extra);
+				if (status === "delivered" && ids.includes(stalled.delivery_id)) delivered.resolve();
+			};
+			await sync();
+			expect(sentRpcs).toHaveLength(2);
+			await delivered.promise;
+			service.db.markDeliveriesStatus = mark;
+			expect(sentRpcs).toHaveLength(3);
+			expect(sentRpcs[2]!.params.pane).toBe(busy);
+			const inbox = String(sentRpcs[2]!.params.text).split("[Blackboard activity")[0]!;
+			expect(inbox).toContain(`[${post.message_id} | thread:`);
+			expect(inbox).toContain("first broadcast");
+			expect(inbox).not.toContain(deferred.message_id);
+			expect(service.db.getDelivery(stalled.delivery_id)).toMatchObject({ status: "delivered", attempts: 2, last_error: null });
+			expect(service.db.getDelivery(sibling.delivery_id)?.attempts).toBe(1);
+			expect(service.db.getDelivery(deferred.deliveries[0]!.delivery_id)).toMatchObject({ status: "queued", mode: "push_when_idle", attempts: 0 });
+		});
+	}
+
+	test("a refused @all arrives in full on the recipient's next MCP call, never on a peer or a later retry", async () => {
+		const { service, sentRpcs, sync } = await workingRoom(req => {
+			if (req.params.pane === 10) throw new WindowBridgeError("PROMPT_PENDING", "native slot occupied");
+			return { delivered: true };
+		}, { retryDelayMs: 60_000 });
+		const deferred = await service.sendMessage({ from_pane: 30, to: 10, body: "later", delivery: "push_when_idle" });
+		const body = "@all " + "完整正文".repeat(100) + " — end of broadcast";
+		const post = await service.sendMessage({ from_pane: 30, body });
+		const refused = post.deliveries.find(d => d.target_pane === 10)!;
+		const sibling = post.deliveries.find(d => d.target_pane === 20)!;
+		const list = (pane: number) => dispatchMcpTool(service, "intercom_list_agents", { refresh: false }, { pane });
+		const digests = (v: Awaited<ReturnType<typeof list>>) => v.content.filter(c => c.text.startsWith("[Intercom Inbox"));
+		expect(digests(await list(20))).toHaveLength(0);
+		expect(service.db.getDelivery(refused.delivery_id)?.status).toBe("queued");
+		const inbox = digests(await list(10));
+		expect(inbox).toHaveLength(1);
+		expect(inbox[0]!.text).toContain(body);
+		expect(inbox[0]!.text).toContain(post.message_id);
+		expect(inbox[0]!.text).not.toContain(deferred.message_id);
+		expect(service.db.getDelivery(refused.delivery_id)).toMatchObject({ status: "delivered", attempts: 1, last_error: null });
+		expect(service.db.getDelivery(sibling.delivery_id)?.attempts).toBe(1);
+		expect(service.db.getDelivery(deferred.deliveries[0]!.delivery_id)?.status).toBe("queued");
+		await sync();
+		expect(digests(await list(10))).toHaveLength(0);
+		expect(sentRpcs).toHaveLength(2);
+	});
+
+	test("in-band receipt respects mute and returns the updated counts with the full message", async () => {
+		const { service } = await workingRoom(() => {
+			throw new WindowBridgeError("PROMPT_PENDING", "native slot occupied");
+		}, { retryDelayMs: 60_000 });
+		const post = await service.sendMessage({ from_pane: 10, to: 20, body: "direct message" });
+		const who = () => dispatchMcpTool(service, "intercom_whoami", {}, { pane: 20 });
+		service.db.registerAgent(20, { muted: true });
+		const muted = await who();
+		expect(muted.content).toHaveLength(1);
+		expect(JSON.parse(muted.content[0]!.text).queued_count).toBe(1);
+		service.db.registerAgent(20, { muted: false });
+		const received = await who();
+		expect(JSON.parse(received.content[0]!.text).queued_count).toBe(0);
+		expect(received.content[1]!.text).toContain(post.message_id);
+		expect((await who()).content).toHaveLength(1);
+	});
+
+	test("restart restores only refused deliveries with a proven immediate sibling", () => {
+		const file = join(makeTempDir(), "intercom.sqlite");
+		const db = new IntercomDb(file);
+		const thread = db.ensureThread(undefined, null);
+		const request = { thread_id: thread.id, from_label: "human", to_target: "@all", kind: "request" as const, body: "hello" };
+		const message = db.createMessage(request);
+		const blocked = db.createDelivery(message.id, 10, "push_when_idle", "queued");
+		const sent = db.createDelivery(message.id, 20, "push_now", "delivered");
+		const later = db.createMessage(request);
+		const deferred = db.createDelivery(later.id, 10, "push_when_idle", "queued");
+		db.createDelivery(later.id, 20, "push_when_idle", "delivered");
+		db.markDeliveriesStatus([blocked.id, deferred.id], "queued", { incrementAttempts: true, error: "pending prompt" });
+		db.close();
+		const reopened = new IntercomDb(file);
+		try {
+			reopened.registerAgent(10, { alias: "receiver" });
+			expect(reopened.listQueuedPushDeliveries(10, true).map(d => d.message_id)).toEqual([message.id]);
+			expect(reopened.getDelivery(blocked.id)).toMatchObject({ mode: "push_now", status: "queued", attempts: 1 });
+			expect(reopened.getDelivery(sent.id)).toEqual(sent);
+			expect(reopened.getDelivery(deferred.id)?.mode).toBe("push_when_idle");
+		} finally { reopened.close(); }
 	});
 
 	test("an idle ACP pane with a pending native prompt retries without a state transition", async () => {

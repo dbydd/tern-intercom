@@ -347,6 +347,8 @@ function withRoomActivity(
 	opts: { currentThreadIds?: string[]; excludeMessageIds?: string[] } = {},
 ): { content: Array<{ type: "text"; text: string }>; isError?: boolean } {
 	if (result.isError) return result;
+	const digest = service.scheduler.takeRetryDigest(pane, sessionId);
+	if (digest) result.content.push({ type: "text", text: digest });
 	const activity = service.db.getUnreadActivity(pane, sessionId, {
 		currentThreadIds: opts.currentThreadIds,
 		excludeMessageIds: opts.excludeMessageIds,
@@ -375,7 +377,12 @@ export async function dispatchMcpTool(
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
 	const callerPane = ctx.pane ?? null;
 	try {
-		if (name === "intercom_whoami") return toolResult(service.whoami(callerPane, { markNoticed: true }));
+		if (name === "intercom_whoami") {
+			const digest = callerPane == null ? null : service.scheduler.takeRetryDigest(callerPane, service.resolveSession(callerPane));
+			const result = toolResult(service.whoami(callerPane, { markNoticed: true }));
+			if (digest) result.content.push({ type: "text", text: digest });
+			return result;
+		}
 		const identity = callerPane ?? (name === "intercom_register" && typeof args.pane === "number" ? args.pane : null);
 		if (identity === null) return toolResult("No Tern pane detected. Register your pane first.", true);
 		const sessionId = service.resolveSession(identity);
@@ -391,7 +398,7 @@ export async function dispatchMcpTool(
 					muted: typeof args.muted === "boolean" ? args.muted : undefined,
 				}, sessionId);
 				ctx.pane = identity;
-				return withRoomActivity(service, identity, sessionId, toolResult(rec));
+				return callerPane === null ? toolResult(rec) : withRoomActivity(service, identity, sessionId, toolResult(rec));
 			}
 
 			case "intercom_list_agents": {

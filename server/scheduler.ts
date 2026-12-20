@@ -308,9 +308,28 @@ export class DeliveryScheduler {
 			return;
 		}
 		if (newState === "idle" || newState === "working") {
+			// A repeated working snapshot is not evidence that the native slot is free.
+			if (newState === "working" && this.retryTimers.has(pane)) return;
 			this.clearRetry(pane, false);
 			await this.flushPane(pane);
 		}
+	}
+
+	// A busy pane can call MCP long before Tern frees its native prompt slot.
+	// Claim only that caller's immediate deliveries while a refused push is backing off.
+	takeRetryDigest(pane: number, sessionId: SessionId): string | null {
+		if (this.retryTimers.get(pane)?.sessionId !== sessionId || this.inFlight.has(pane)) return null;
+		const agent = this.db.getAgent(pane);
+		if (!agent?.alive || agent.session_id !== sessionId || agent.muted ||
+			agent.state === "waiting_input" || agent.state === "exited" ||
+			this.db.getSettings(sessionId).auto_push_paused || this.db.isTaskPane(pane)) return null;
+		const items = this.db.listQueuedPushDeliveries(pane, true);
+		if (!items.length) return null;
+		const digest = formatInboxDigest(pane, items);
+		this.db.markDeliveriesStatus(items.map(item => item.delivery_id), "delivered", { error: null });
+		this.clearRetry(pane);
+		this.onChange();
+		return digest;
 	}
 
 	async flushAll(sessionId: SessionId, opts: { force?: boolean } = {}): Promise<number> {
@@ -376,14 +395,9 @@ export class DeliveryScheduler {
 			const message = err instanceof Error ? err.message : String(err);
 			const isGone = code === "AGENT_EXITED" || /not found|no agent|exited|closed/i.test(message);
 			const pending = code === "PROMPT_PENDING" || /pending prompt|待处理的提示词/i.test(message);
-			const downgradeToIdle = pending && agent.state === "working";
-			// An idle pane may still have a prompt pending during startup, with no new idle edge.
-			const shouldRetrySoon = code === "NOT_READY" || (pending && !downgradeToIdle);
-			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", {
-				error: message,
-				...(downgradeToIdle ? { mode: "push_when_idle" } : {}),
-			});
-			if (shouldRetrySoon) {
+			// A prompt can leave Tern's slot mid-turn, without an idle state change.
+			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", { error: message });
+			if (!isGone && (pending || code === "NOT_READY")) {
 				this.scheduleRetry(pane, sessionId);
 			} else {
 				this.clearRetry(pane);

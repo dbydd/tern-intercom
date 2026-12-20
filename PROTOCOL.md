@@ -259,7 +259,8 @@ Failure:
    - Never submit to `waiting_input` or `exited` agents. Tern handles prompt readiness and user input; Intercom does not inspect editor nodes or inject keystrokes.
    - Mute and session pause hold automatic pushes until unmuted, resumed or manually flushed. Managed task panes hold all pushes until result capture finishes.
    - One `agents.ask` at a time per pane. While `working` only `push_now` is eligible. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
-   - A busy agent with a pending native prompt defers the batch to `push_when_idle`. If the pane is idle but the slot is still occupied, or Tern reports `NOT_READY`, retry with bounded backoff (`2s` → `5s`). No fallback transport resubmits a digest.
+   - If Tern already has a pending native prompt or reports `NOT_READY`, retry that pane with bounded backoff (`2s` → `5s`) even during a long turn. A refusal never changes the requested delivery mode. Other recipients are not retried.
+   - During native retry backoff, a recipient’s own Intercom MCP result can carry the full pending `push_now` digest. Submission and this fallback are mutually exclusive. Muted, paused, approval-blocked, managed, explicitly deferred and inbox-only deliveries are excluded.
 
    - Multiple `queued` deliveries for the same pane collapse into ONE structured prompt:
      ```text
