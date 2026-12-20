@@ -123,6 +123,7 @@ role = "Role"
 directory = "Directory"
 queue = "Queue"
 pane = "Pane"
+irc = "IRC"
 latest = "Latest"
 
 [chat]

@@ -939,10 +939,17 @@ export type BrowserResult = {
 
 --- An agent block in any session; unknown optional fields are tern.json.null.
 export type AgentBlock = {
-	pane: number, command: string?, model: string?, cwd: string,
+	pane: number, pid: number?, command: string?, model: string?, cwd: string,
 	state: "idle" | "working" | "waiting_input" | "exited", last_message: string?,
 	--- Why a queued prompt could not be delivered (for example, omp needs updating).
 	delivery_error: string?,
+}
+
+--- Structured admission result returned by `cx.agents:insert`.
+export type AgentInsertResult = {
+	status: "accepted" | "queued" | "busy" | "exited",
+	transport: ("native" | "pty")?,
+	error: string?,
 }
 
 --- A chat message; tools retain the TSP call's name, target, status, metadata and text.
@@ -976,6 +983,9 @@ declare extern type AgentsCx with
 	--- Native prompts queue until sendable=true, even if already editable/focused; bootstrap false is not an error.
 	--- Blank/concurrent pending prompts or unsupported native omp error.
 	function ask(self, agent: number | string | Agent, text: string): ()
+	--- Synchronously inserts a message into an agent pane's session with a typed admission status
+	--- (`accepted`, `queued`, `busy`, or `exited`) without overwriting a pending prompt.
+	function insert(self, agent: number | string | Agent, text: string): AgentInsertResult
 	--- Desktop async: resolves with last assistant text when idle; timeout is ms (default 30000).
 	--- Queued/newly submitted prompts are not idle; delivery errors reject the awaitable.
 	--- Carly uses await(...); plugins use :next(function(message, err, cx) ... end).

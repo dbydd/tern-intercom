@@ -112,10 +112,41 @@ export function formatInboxDigest(pane: number, items: InboxItem[], activity?: R
 		: `${header}\n---\n${sections.join("\n---\n")}\n---\n${footer}`;
 }
 
+export interface MeshDeliveryOutcome {
+	handled: boolean;
+	delivered?: boolean;
+	error?: string;
+	terminal?: boolean;
+}
+
+export type MeshDeliveryHook = (args: {
+	target: AgentRecord;
+	items: InboxItem[];
+	digest: string;
+	sessionId: SessionId;
+}) => Promise<MeshDeliveryOutcome>;
+
+/**
+ * Formats messages for native omp IRC delivery (`omp.irc.incoming`).
+ * Keeps direct messages concise (body + attachment paths) without verbose inbox boilerplate.
+ */
+export function formatOmpIrcBody(items: InboxItem[], opts: { includeSender?: boolean } = {}): string {
+	return items
+		.map((item) => {
+			const prefix = opts.includeSender ? `[${item.from_label} | ${item.thread_id}]\n` : "";
+			const attachments = (item.meta.attachments ?? []).map(
+				(a, i) => `[Attachment ${i + 1} (${a.mime}, ${a.width}x${a.height}): ${a.path}]`,
+			);
+			return [prefix + item.body, ...attachments].filter(Boolean).join("\n");
+		})
+		.join("\n---\n");
+}
+
 export class DeliveryScheduler {
 	private readonly db: IntercomDb;
 	private readonly bridge: WindowBridge;
 	private readonly onChange: () => void;
+	private meshDeliver?: MeshDeliveryHook;
 	private readonly inFlight = new Map<number, InFlightBatch>();
 	private readonly retryTimers = new Map<number, { sessionId: SessionId; timer: Timer }>();
 	private readonly retryBackoffMs = new Map<number, number>();
@@ -160,6 +191,10 @@ export class DeliveryScheduler {
 			void this.flushPane(pane, { sessionId });
 		}, delay);
 		this.retryTimers.set(pane, { sessionId, timer });
+	}
+
+	setMeshDeliveryHook(hook?: MeshDeliveryHook): void {
+		this.meshDeliver = hook;
 	}
 
 	destroy(): void {
@@ -346,6 +381,8 @@ export class DeliveryScheduler {
 	async flushPane(pane: number, opts: { sessionId?: SessionId; force?: boolean } = {}): Promise<number> {
 		const agent = this.db.getAgent(pane);
 		if (!agent || !agent.alive || agent.state === "exited") return 0;
+		// External MCP agents pull deliveries via intercom_inbox / intercom_wait_reply, never Tern cx.agents:ask.
+		if (agent.origin === "mcp_external") return 0;
 		const sessionId = agent.session_id;
 		if (opts.sessionId !== undefined && opts.sessionId !== sessionId) return 0;
 
@@ -386,8 +423,57 @@ export class DeliveryScheduler {
 		this.inFlight.set(pane, batch);
 		this.onChange();
 
+		if (this.meshDeliver) {
+			try {
+				const meshRes = await this.meshDeliver({ target: agent, items: eligible, digest, sessionId });
+				if (meshRes.handled) {
+					if (this.inFlight.get(pane) !== batch) return 0;
+					if (meshRes.delivered) {
+						if (activity.newly_active_threads > 0 && activity.max_rowid > 0) {
+							this.db.markActivityNoticed(pane, sessionId, activity.max_rowid);
+						}
+						this.delivered(pane, batch);
+						return eligible.length;
+					}
+					this.inFlight.delete(pane);
+					const errMsg = meshRes.error || "omp IRC delivery failed";
+					this.db.markDeliveriesStatus(deliveryIds, meshRes.terminal ? "failed" : "queued", { error: errMsg });
+					if (!meshRes.terminal) {
+						this.scheduleRetry(pane, sessionId);
+					} else {
+						this.clearRetry(pane);
+					}
+					this.onChange();
+					return 0;
+				}
+			} catch (err) {
+				if (this.inFlight.get(pane) !== batch) return 0;
+				this.inFlight.delete(pane);
+				const errMsg = err instanceof Error ? err.message : String(err);
+				this.db.markDeliveriesStatus(deliveryIds, "queued", { error: errMsg });
+				this.scheduleRetry(pane, sessionId);
+				this.onChange();
+				return 0;
+			}
+		}
+
+		// External omp peers cannot fall back to Tern cx.agents:ask.
+		if (agent.origin === "omp_external") {
+			if (this.inFlight.get(pane) !== batch) return 0;
+			this.inFlight.delete(pane);
+			this.db.markDeliveriesStatus(deliveryIds, "failed", { error: "omp IRC mesh is unavailable for external omp peer" });
+			this.clearRetry(pane);
+			this.onChange();
+			return 0;
+		}
+
+		let askRes: { status?: string; delivered?: boolean; error?: string | null } | undefined;
 		try {
-			await this.bridge.callRpc("agents.ask", { pane, text: digest }, { pane, sessionId, timeoutMs: 10_000 });
+			askRes = await this.bridge.callRpc<{ status?: string; delivered?: boolean; error?: string | null }>(
+				"agents.ask",
+				{ pane, text: digest },
+				{ pane, sessionId, timeoutMs: 10_000 },
+			);
 		} catch (err) {
 			if (this.inFlight.get(pane) !== batch) return 0;
 			this.inFlight.delete(pane);
@@ -407,6 +493,19 @@ export class DeliveryScheduler {
 		}
 
 		if (this.inFlight.get(pane) !== batch) return 0;
+		if (askRes?.status === "busy" || askRes?.status === "exited") {
+			this.inFlight.delete(pane);
+			const isGone = askRes.status === "exited";
+			const message = askRes.error || (isGone ? "agent has exited" : "agent already has a pending prompt");
+			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", { error: message });
+			if (!isGone) {
+				this.scheduleRetry(pane, sessionId);
+			} else {
+				this.clearRetry(pane);
+			}
+			this.onChange();
+			return 0;
+		}
 		if (activity.newly_active_threads > 0 && activity.max_rowid > 0) {
 			this.db.markActivityNoticed(pane, sessionId, activity.max_rowid);
 		}

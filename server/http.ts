@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { WindowBridge, WindowBridgeError } from "./bridge.ts";
 import { IntercomDb } from "./db.ts";
-import { handleMcpJsonRpc, type JsonRpcRequest } from "./mcp.ts";
+import { handleMcpJsonRpc, LATEST_MCP_PROTOCOL_VERSION, type JsonRpcRequest, type McpCallerContext } from "./mcp.ts";
 import {
 	PROTOCOL_VERSION,
 	dbPath,
@@ -98,7 +98,64 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 
 	let lastTouchAt = Date.now();
 	let stopped = false;
-	const mcpSessions = new Map<string, { pane: number | null }>();
+	const mcpSessions = new Map<string, McpCallerContext>();
+	const mcpStreams = new Map<string, Set<(notification: Record<string, unknown>) => void>>();
+	const unsubMcpEvents = service.onMcpEvent((ev) => {
+		for (const [sid, emitters] of mcpStreams) {
+			if (emitters.size === 0) continue;
+			const ctx = mcpSessions.get(sid);
+			if (!ctx) continue;
+			const subs = ctx.subscriptions;
+			const push = (notification: Record<string, unknown>) => {
+				for (const send of emitters) send(notification);
+			};
+			if (ev.type === "inbox_message") {
+				if (ctx.pane != null && ctx.pane === ev.targetPane) {
+					push({
+						jsonrpc: "2.0",
+						method: "notifications/message",
+						params: {
+							level: "info",
+							logger: "tern-intercom",
+							data: {
+								event: "inbox_message",
+								message_id: ev.item.message_id,
+								thread_id: ev.item.thread_id,
+								from_pane: ev.item.from_pane,
+								from_label: ev.item.from_label,
+								kind: ev.item.kind,
+								body: ev.item.body,
+								created_at: ev.item.created_at,
+							},
+						},
+					});
+					if (subs?.has("intercom://inbox")) {
+						push({
+							jsonrpc: "2.0",
+							method: "notifications/resources/updated",
+							params: { uri: "intercom://inbox" },
+						});
+					}
+				}
+			} else if (ev.type === "history_updated") {
+				if (subs?.has("intercom://history")) {
+					push({
+						jsonrpc: "2.0",
+						method: "notifications/resources/updated",
+						params: { uri: "intercom://history" },
+					});
+				}
+			} else if (ev.type === "roster_updated") {
+				if (subs?.has("intercom://roster")) {
+					push({
+						jsonrpc: "2.0",
+						method: "notifications/resources/updated",
+						params: { uri: "intercom://roster" },
+					});
+				}
+			}
+		}
+	});
 
 	const server = Bun.serve({
 		hostname: host,
@@ -461,11 +518,71 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 				if (path === "/mcp") {
 					if (method === "DELETE") {
 						const sid = req.headers.get("mcp-session-id");
-						if (sid) mcpSessions.delete(sid);
+						if (sid) {
+							const closed = mcpSessions.get(sid);
+							mcpSessions.delete(sid);
+							mcpStreams.delete(sid);
+							if (closed?.external && closed.pane != null) {
+								await service.unregisterExternalAgent(closed.pane);
+							}
+						}
 						return new Response(null, { status: 204 });
 					}
 					if (method === "GET") {
-						return new Response("Method Not Allowed (use POST for MCP Streamable HTTP)", { status: 405 });
+						const sid = req.headers.get("mcp-session-id");
+						if (!sid) {
+							return json({ error: "Missing Mcp-Session-Id header for MCP SSE stream" }, 400);
+						}
+						const sessionCtx = mcpSessions.get(sid);
+						if (!sessionCtx) {
+							return json({ error: "Unknown MCP session" }, 404);
+						}
+						const encoder = new TextEncoder();
+						let eventSeq = 0;
+						let pingTimer: Timer | null = null;
+						let emitFn: ((notification: Record<string, unknown>) => void) | null = null;
+						const stream = new ReadableStream<Uint8Array>({
+							start: (controller) => {
+								const emitters = mcpStreams.get(sid) ?? new Set();
+								mcpStreams.set(sid, emitters);
+								emitFn = (notification: Record<string, unknown>) => {
+									try {
+										eventSeq++;
+										controller.enqueue(
+											encoder.encode(`id: ${eventSeq}\nevent: message\ndata: ${JSON.stringify(notification)}\n\n`),
+										);
+									} catch {
+										if (emitFn) emitters.delete(emitFn);
+									}
+								};
+								emitters.add(emitFn);
+								controller.enqueue(encoder.encode(": connected\n\n"));
+								const hbMs = opts.heartbeatMs ?? 15_000;
+								if (hbMs > 0) {
+									pingTimer = setInterval(() => {
+										try {
+											controller.enqueue(encoder.encode(": ping\n\n"));
+										} catch {
+											if (pingTimer) clearInterval(pingTimer);
+										}
+									}, hbMs);
+								}
+							},
+							cancel: () => {
+								if (pingTimer) clearInterval(pingTimer);
+								if (emitFn) mcpStreams.get(sid)?.delete(emitFn);
+							},
+						});
+						return new Response(stream, {
+							status: 200,
+							headers: {
+								"content-type": "text/event-stream; charset=utf-8",
+								"cache-control": "no-cache, no-transform",
+								connection: "keep-alive",
+								"mcp-session-id": sid,
+								"mcp-protocol-version": sessionCtx.protocolVersion ?? LATEST_MCP_PROTOCOL_VERSION,
+							},
+						});
 					}
 					if (method === "POST") {
 						const payload = await readJsonBody<JsonRpcRequest | JsonRpcRequest[]>(req);
@@ -475,24 +592,36 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						if (existing?.pane != null && headerPane !== undefined && existing.pane !== headerPane) {
 							return json({ error: "MCP caller pane mismatch" }, 403);
 						}
-						const ctx = existing ?? { pane: null };
+						const headerCwd = req.headers.get("x-intercom-cwd")?.trim() || null;
+						const headerClientId = req.headers.get("x-intercom-client-id")?.trim() || null;
+						const ctx: McpCallerContext = existing ?? {
+							pane: null,
+							cwd: headerCwd,
+							clientId: headerClientId,
+						};
 						ctx.pane ??= headerPane ?? null;
+						if (headerCwd && !ctx.cwd) ctx.cwd = headerCwd;
+						if (headerClientId && !ctx.clientId) ctx.clientId = headerClientId;
 						if (!sid && (Array.isArray(payload) ? payload.some(item => item.method === "initialize") : payload.method === "initialize")) {
 							sid = "mcp_" + randomBytes(16).toString("hex");
 							mcpSessions.set(sid, ctx);
 						}
+						const mcpHeaders: Record<string, string> = {
+							"mcp-protocol-version": ctx.protocolVersion ?? LATEST_MCP_PROTOCOL_VERSION,
+							...(sid ? { "mcp-session-id": sid } : {}),
+						};
 						if (Array.isArray(payload)) {
 							const responses = [];
 							for (const item of payload) {
 								const resp = await handleMcpJsonRpc(service, item, ctx);
 								if (resp) responses.push(resp);
 							}
-							if (!responses.length) return new Response(null, { status: 202 });
-							return json(responses, 200, sid ? { "mcp-session-id": sid } : {});
+							if (!responses.length) return new Response(null, { status: 202, headers: mcpHeaders });
+							return json(responses, 200, mcpHeaders);
 						}
 						const resp = await handleMcpJsonRpc(service, payload, ctx);
-						if (!resp) return new Response(null, { status: 202 });
-						return json(resp, 200, sid ? { "mcp-session-id": sid } : {});
+						if (!resp) return new Response(null, { status: 202, headers: mcpHeaders });
+						return json(resp, 200, mcpHeaders);
 					}
 				}
 
@@ -536,6 +665,8 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 	const stop = () => {
 		if (stopped) return;
 		stopped = true;
+		unsubMcpEvents();
+		mcpStreams.clear();
 		if (orphanTimer) {
 			clearInterval(orphanTimer);
 			orphanTimer = null;

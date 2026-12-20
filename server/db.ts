@@ -1,9 +1,11 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type {
+	AgentOrigin,
 	AgentRecord,
 	AgentState,
 	AgentSyncRow,
+	AgentTransport,
 	BoardSnapshot,
 	DeliveryMode,
 	DeliveryRecord,
@@ -91,6 +93,8 @@ export class IntercomDb {
 				tab_id INTEGER,
 				muted INTEGER NOT NULL DEFAULT 0,
 				alive INTEGER NOT NULL DEFAULT 1,
+				origin TEXT,
+				mesh_pid INTEGER,
 				updated_at INTEGER NOT NULL
 			);
 
@@ -222,6 +226,15 @@ export class IntercomDb {
 				              WHERE sibling.message_id = stalled.message_id
 				                AND sibling.target_pane <> stalled.target_pane AND sibling.mode = 'push_now')`);
 		}
+		// Additive columns for omp IRC mesh integration (safe on existing DBs).
+		const agentCols = this.sqlite.query<{ name: string }, []>("PRAGMA table_info(agents)").all();
+		if (!agentCols.some((c) => c.name === "origin")) {
+			this.sqlite.exec("ALTER TABLE agents ADD COLUMN origin TEXT;");
+		}
+		if (!agentCols.some((c) => c.name === "mesh_pid")) {
+			this.sqlite.exec("ALTER TABLE agents ADD COLUMN mesh_pid INTEGER;");
+		}
+		this.sqlite.exec("CREATE INDEX IF NOT EXISTS idx_agents_mesh_pid ON agents(mesh_pid);");
 		// Liveness must be re-established by Tern after a restart. Keep placement and lineage.
 		this.sqlite.exec("UPDATE agents SET alive = 0, state = 'exited' WHERE alive = 1");
 	}
@@ -300,8 +313,26 @@ export class IntercomDb {
 		} catch {
 			tags = [];
 		}
+		const pane = Number(row.pane);
+		const program = (row.program as string | null) ?? null;
+		const command = (row.command as string | null) ?? null;
+		const rawOrigin = (row.origin as AgentOrigin | null) ?? null;
+		const isOmp =
+			rawOrigin === "tern_omp" ||
+			rawOrigin === "omp_external" ||
+			(rawOrigin === null &&
+				(program?.trim().toLowerCase() === "omp" ||
+					/^(?:.*\/)?omp(?:\s|$)/i.test(command?.trim() ?? "")));
+		const origin: AgentOrigin = rawOrigin ?? (isOmp ? "tern_omp" : "tern_acp");
+		const meshPid = row.mesh_pid === null || row.mesh_pid === undefined ? null : Number(row.mesh_pid);
+		const transport: AgentTransport =
+			origin === "mcp_external"
+				? "mcp_inbox"
+				: (origin === "tern_omp" || origin === "omp_external") && meshPid !== null
+					? "omp_irc"
+					: "agents_ask";
 		return {
-			pane: Number(row.pane),
+			pane,
 			parent_pane: row.parent_pane == null ? null : Number(row.parent_pane),
 			parked: row.parked === 1,
 			alias: (row.alias as string | null) ?? null,
@@ -309,9 +340,12 @@ export class IntercomDb {
 			tags,
 			title: (row.title as string | null) ?? null,
 			cwd: (row.cwd as string | null) ?? null,
-			command: (row.command as string | null) ?? null,
-			program: (row.program as string | null) ?? null,
+			command,
+			program,
 			model: (row.model as string | null) ?? null,
+			origin,
+			mesh_pid: meshPid,
+			transport,
 			state: (row.state as AgentState) ?? "idle",
 			last_message: (row.last_message as string | null) ?? null,
 			delivery_error: (row.delivery_error as string | null) ?? null,
@@ -420,10 +454,18 @@ export class IntercomDb {
 	resolveAgent(target: number | string, sessionId: SessionId = null): AgentRecord | null {
 		const raw = String(target).trim();
 		if (!raw) return null;
-		const stripped = raw.startsWith("pane:") ? raw.slice(5) : raw;
+		const stripped = raw.startsWith("pane:")
+			? raw.slice(5)
+			: raw.startsWith("agent://")
+				? raw.slice("agent://".length).split("/")[0] ?? ""
+				: raw;
 		if (/^\d+$/.test(stripped)) {
-			const agent = this.getAgent(Number(stripped));
-			return agent?.session_id === sessionId ? agent : null;
+			const num = Number(stripped);
+			const agent = this.getAgent(num);
+			if (agent && agent.session_id === sessionId) return agent;
+			const byMesh = this.getAgentByMeshPid(num, sessionId);
+			if (byMesh) return byMesh;
+			return null;
 		}
 		const byAlias = this.getAgentByAlias(raw, sessionId);
 		if (byAlias) return byAlias;
@@ -436,6 +478,174 @@ export class IntercomDb {
 		return matches.length === 1 ? (matches[0] ?? null) : null;
 	}
 
+	getAgentByMeshPid(meshPid: number, sessionId?: SessionId): AgentRecord | null {
+		if (sessionId !== undefined) {
+			const row = this.sqlite
+				.query<Record<string, unknown>, [number, SessionId]>(
+					"SELECT * FROM agents WHERE mesh_pid = ? AND session_id IS ? AND alive = 1 LIMIT 1",
+				)
+				.get(meshPid, sessionId);
+			if (row) return this.mapAgent(row);
+		}
+		const fallback = this.sqlite
+			.query<Record<string, unknown>, [number]>(
+				"SELECT * FROM agents WHERE mesh_pid = ? AND alive = 1 ORDER BY updated_at DESC LIMIT 1",
+			)
+			.get(meshPid);
+		if (!fallback) return null;
+		const mapped = this.mapAgent(fallback);
+		if (sessionId !== undefined && mapped.session_id !== sessionId) return null;
+		return mapped;
+	}
+
+	listAllLiveAgents(): AgentRecord[] {
+		return this.sqlite
+			.query<Record<string, unknown>, []>("SELECT * FROM agents WHERE alive = 1 AND state <> 'exited' ORDER BY pane ASC")
+			.all()
+			.map((r) => this.mapAgent(r));
+	}
+
+	setAgentMeshPid(pane: number, meshPid: number | null): void {
+		this.sqlite.query("UPDATE agents SET mesh_pid = ? WHERE pane = ?").run(meshPid, pane);
+	}
+
+	upsertExternalAgent(
+		opts: {
+			pane: number;
+			origin: "omp_external" | "mcp_external";
+			mesh_pid: number;
+			session_id?: SessionId;
+			alias?: string | null;
+			role?: string | null;
+			tags?: string[];
+			title?: string | null;
+			cwd?: string | null;
+			program?: string | null;
+			state?: AgentState;
+			muted?: boolean;
+			alive?: boolean;
+		},
+		now = Date.now(),
+	): AgentRecord {
+		const existing = this.getAgent(opts.pane);
+		const sessionId = opts.session_id !== undefined ? opts.session_id : existing?.session_id ?? null;
+		const alias = opts.alias !== undefined ? opts.alias?.trim() || null : existing?.alias ?? null;
+		if (alias) {
+			const holder = this.getAgentByAlias(alias, sessionId);
+			if (holder && holder.pane !== opts.pane) {
+				if (!holder.alive) {
+					this.sqlite.query("UPDATE agents SET alias = NULL WHERE pane = ?").run(holder.pane);
+				} else {
+					throw new Error(`Agent alias already in use: ${alias}`);
+				}
+			}
+		}
+		const state = opts.state ?? existing?.state ?? "idle";
+		const alive = opts.alive === undefined ? state !== "exited" : opts.alive;
+		if (!existing) {
+			this.sqlite
+				.query(
+					`INSERT INTO agents (
+						pane, alias, role, tags_json, title, cwd, command, program, model,
+						state, window_id, session_id, tab_id, parked, muted, alive, origin, mesh_pid, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, NULL, ?, NULL, 0, ?, ?, ?, ?, ?)`,
+				)
+				.run(
+					opts.pane,
+					alias,
+					opts.role ?? null,
+					JSON.stringify(opts.tags ?? []),
+					opts.title ?? null,
+					opts.cwd ?? null,
+					opts.program ?? (opts.origin === "omp_external" ? "omp" : "mcp"),
+					state,
+					sessionId,
+					opts.muted ? 1 : 0,
+					alive ? 1 : 0,
+					opts.origin,
+					opts.mesh_pid,
+					now,
+				);
+		} else {
+			this.sqlite
+				.query(
+					`UPDATE agents SET
+						alias = ?,
+						role = ?,
+						tags_json = ?,
+						title = COALESCE(?, title),
+						cwd = COALESCE(?, cwd),
+						program = COALESCE(?, program),
+						state = ?,
+						session_id = ?,
+						muted = ?,
+						alive = ?,
+						origin = ?,
+						mesh_pid = ?,
+						updated_at = ?
+					 WHERE pane = ?`,
+				)
+				.run(
+					alias,
+					opts.role !== undefined ? opts.role : existing.role,
+					opts.tags !== undefined ? JSON.stringify(opts.tags) : JSON.stringify(existing.tags),
+					opts.title ?? null,
+					opts.cwd ?? null,
+					opts.program ?? null,
+					state,
+					sessionId,
+					opts.muted !== undefined ? (opts.muted ? 1 : 0) : existing.muted ? 1 : 0,
+					alive ? 1 : 0,
+					opts.origin,
+					opts.mesh_pid,
+					now,
+					opts.pane,
+				);
+		}
+		return this.getAgent(opts.pane)!;
+	}
+
+	markExternalAgentOffline(pane: number, now = Date.now()): void {
+		this.sqlite
+			.query("UPDATE agents SET alive = 0, state = 'exited', updated_at = ? WHERE pane = ? AND origin IN ('omp_external', 'mcp_external')")
+			.run(now, pane);
+	}
+
+	findLatestThreadBetween(paneA: number | null, paneB: number | null, sessionId: SessionId): string | null {
+		if (paneA != null && paneB != null) {
+			const row = this.sqlite
+				.query<{ thread_id: string }, [SessionId, number, number, number, number]>(
+					`SELECT m.thread_id
+					 FROM messages m
+					 JOIN threads t ON t.id = m.thread_id
+					 JOIN deliveries d ON d.message_id = m.id
+					 WHERE t.session_id IS ?
+					   AND ((m.from_pane = ? AND d.target_pane = ?) OR (m.from_pane = ? AND d.target_pane = ?))
+					 ORDER BY m.created_at DESC, m.rowid DESC
+					 LIMIT 1`,
+				)
+				.get(sessionId, paneA, paneB, paneB, paneA);
+			return row?.thread_id ?? null;
+		}
+		const targetPane = paneA ?? paneB;
+		if (targetPane != null) {
+			const row = this.sqlite
+				.query<{ thread_id: string }, [SessionId, number, number]>(
+					`SELECT m.thread_id
+					 FROM messages m
+					 JOIN threads t ON t.id = m.thread_id
+					 LEFT JOIN deliveries d ON d.message_id = m.id
+					 WHERE t.session_id IS ?
+					   AND ((m.from_pane IS NULL AND d.target_pane = ?) OR (m.from_pane = ? AND m.to_target = 'human'))
+					 ORDER BY m.created_at DESC, m.rowid DESC
+					 LIMIT 1`,
+				)
+				.get(sessionId, targetPane, targetPane);
+			return row?.thread_id ?? null;
+		}
+		return null;
+	}
+
 	syncWindowAgents(windowId: string, rows: AgentSyncRow[], now = Date.now()): number[] {
 		const seenPanes = new Set<number>();
 		const moved: number[] = [];
@@ -443,8 +653,8 @@ export class IntercomDb {
 		const upsert = this.sqlite.query(`
 			INSERT INTO agents (
 				pane, title, cwd, command, program, model, state, last_message, delivery_error,
-				window_id, session_id, tab_id, parked, alive, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				window_id, session_id, tab_id, parked, alive, origin, mesh_pid, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(pane) DO UPDATE SET
 				title = COALESCE(excluded.title, agents.title),
 				cwd = COALESCE(excluded.cwd, agents.cwd),
@@ -459,6 +669,8 @@ export class IntercomDb {
 				tab_id = excluded.tab_id,
 				parked = excluded.parked,
 				alive = excluded.alive,
+				origin = excluded.origin,
+				mesh_pid = COALESCE(excluded.mesh_pid, agents.mesh_pid),
 				updated_at = excluded.updated_at
 		`);
 
@@ -475,6 +687,10 @@ export class IntercomDb {
 					this.sqlite.query("DELETE FROM agent_thread_reads WHERE pane = ?").run(r.pane);
 					moved.push(r.pane);
 				}
+				const isOmp =
+					r.program?.trim().toLowerCase() === "omp" ||
+					/^(?:.*\/)?omp(?:\s|$)/i.test(r.command?.trim() ?? "");
+				const nativePid = isOmp && typeof r.pid === "number" && Number.isSafeInteger(r.pid) && r.pid > 0 ? r.pid : null;
 				upsert.run(
 					r.pane,
 					r.title ?? null,
@@ -490,12 +706,16 @@ export class IntercomDb {
 					r.parked ? null : r.tab ?? null,
 					r.parked ? 1 : 0,
 					r.state === "exited" ? 0 : 1,
+					isOmp ? "tern_omp" : "tern_acp",
+					nativePid,
 					now,
 				);
 			}
 			// Mark panes previously owned by this window that vanished as not alive.
 			const prevRows = this.sqlite
-				.query<{ pane: number }, [string]>("SELECT pane FROM agents WHERE window_id = ? AND alive = 1")
+				.query<{ pane: number }, [string]>(
+					"SELECT pane FROM agents WHERE window_id = ? AND alive = 1 AND COALESCE(origin, 'tern_acp') NOT IN ('omp_external', 'mcp_external')",
+				)
 				.all(windowId);
 			const markDead = this.sqlite.query(
 				"UPDATE agents SET alive = 0, state = 'exited', updated_at = ? WHERE pane = ?",
@@ -1490,6 +1710,9 @@ export class IntercomDb {
 				program: a.program,
 				command: a.command,
 				model: a.model,
+				origin: a.origin,
+				mesh_pid: a.mesh_pid ?? null,
+				transport: a.transport,
 				state: a.state,
 				muted: a.muted,
 				queued_count: counts.get(a.pane)?.queued ?? 0,

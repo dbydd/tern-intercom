@@ -8,6 +8,8 @@ export function isSessionId(value: unknown): value is number {
 }
 
 export type AgentState = "idle" | "working" | "waiting_input" | "exited";
+export type AgentOrigin = "tern_omp" | "tern_acp" | "omp_external" | "mcp_external";
+export type AgentTransport = "omp_irc" | "agents_ask" | "mcp_inbox";
 export type MessageKind = "request" | "reply" | "fyi" | "handoff" | "board_event";
 export type DeliveryPreference = "auto" | "push_when_idle" | "push_now" | "inbox_only";
 export type DeliveryMode = "push_when_idle" | "push_now" | "inbox_only";
@@ -24,6 +26,7 @@ export interface ServerInfo {
 
 export interface AgentSyncRow {
 	pane: number;
+	pid?: number | null;
 	title?: string | null;
 	cwd: string;
 	command?: string | null;
@@ -94,6 +97,9 @@ export interface AgentRecord {
 	command: string | null;
 	program: string | null;
 	model: string | null;
+	origin?: AgentOrigin;
+	mesh_pid?: number | null;
+	transport?: AgentTransport;
 	state: AgentState;
 	last_message: string | null;
 	delivery_error: string | null;
@@ -226,6 +232,9 @@ export interface HubAgentSummary {
 	program: string | null;
 	command: string | null;
 	model: string | null;
+	origin?: AgentOrigin;
+	mesh_pid?: number | null;
+	transport?: AgentTransport;
 	state: AgentState;
 	muted: boolean;
 	queued_count: number;

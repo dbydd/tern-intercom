@@ -23,9 +23,46 @@ export interface JsonRpcResponse {
 	error?: { code: number; message: string; data?: unknown };
 }
 
+export const SUPPORTED_MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26"] as const;
+export const LATEST_MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0];
+
+export function negotiateMcpProtocolVersion(requested?: unknown): string {
+	if (typeof requested === "string" && (SUPPORTED_MCP_PROTOCOL_VERSIONS as readonly string[]).includes(requested)) {
+		return requested;
+	}
+	return LATEST_MCP_PROTOCOL_VERSION;
+}
+
 export interface McpCallerContext {
 	pane?: number | null;
+	external?: boolean;
+	cwd?: string | null;
+	clientId?: string | null;
+	protocolVersion?: string;
+	logLevel?: string;
+	subscriptions?: Set<string>;
 }
+
+export const MCP_RESOURCES = [
+	{
+		uri: "intercom://roster",
+		name: "Intercom Roster",
+		description: "Live agents in your Tern session and bound omp IRC mesh peers.",
+		mimeType: "application/json",
+	},
+	{
+		uri: "intercom://inbox",
+		name: "Intercom Inbox",
+		description: "Recent messages addressed to your pane or external MCP peer.",
+		mimeType: "application/json",
+	},
+	{
+		uri: "intercom://history",
+		name: "Intercom Shared Blackboard History",
+		description: "Recent messages across the shared room blackboard.",
+		mimeType: "application/json",
+	},
+] as const;
 
 export const MCP_TOOLS: McpToolDef[] = [
 	{
@@ -39,10 +76,11 @@ export const MCP_TOOLS: McpToolDef[] = [
 		inputSchema: {
 			type: "object",
 			properties: {
-				pane: { type: "number", description: "Explicit Tern pane id (optional when TERN_PANE is inherited)." },
+				pane: { type: "number", description: "Explicit Tern pane id (optional when TERN_PANE is inherited; omit for external non-Tern MCP clients)." },
 				parent: { type: ["integer", "string", "null"], description: "Parent pane ID or exact alias; null makes a root." },
 				alias: { type: "string", description: "Short unique handle (e.g. 'omp-left', 'agy-right', 'reviewer')." },
 				role: { type: "string", description: "Role label (e.g. 'backend', 'luau-plugin', 'qa')." },
+				cwd: { type: "string", description: "Working directory for external non-Tern MCP clients (canonicalized for omp mesh project matching)." },
 				tags: { type: "array", items: { type: "string" } },
 				muted: { type: "boolean", description: "Pause auto-push prompts into your pane." },
 			},
@@ -379,16 +417,56 @@ export async function dispatchMcpTool(
 	try {
 		if (name === "intercom_whoami") {
 			const digest = callerPane == null ? null : service.scheduler.takeRetryDigest(callerPane, service.resolveSession(callerPane));
-			const result = toolResult(service.whoami(callerPane, { markNoticed: true }));
+			const info = service.whoami(callerPane, { markNoticed: true });
+			const result = toolResult(ctx.external ? { ...info, external: true } : info);
 			if (digest) result.content.push({ type: "text", text: digest });
 			return result;
 		}
+		if (name === "intercom_register" && callerPane === null && args.pane === undefined) {
+			const rec = await service.registerExternalAgent({
+				alias: typeof args.alias === "string" ? args.alias : undefined,
+				role: typeof args.role === "string" ? args.role : undefined,
+				tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+				muted: typeof args.muted === "boolean" ? args.muted : undefined,
+				cwd: typeof args.cwd === "string" ? args.cwd : ctx.cwd ?? undefined,
+			});
+			ctx.pane = rec.pane;
+			ctx.external = true;
+			return toolResult({ ...rec, external: true });
+		}
+		if (name === "intercom_list_agents" && callerPane === null) {
+			const agents = await service.listAgents(
+				{
+					refresh: args.refresh === true,
+					aliveOnly: args.include_exited !== true,
+				},
+				null,
+			);
+			return toolResult({
+				caller_pane: null,
+				external: true,
+				count: agents.length,
+				agents,
+			});
+		}
 		const identity = callerPane ?? (name === "intercom_register" && typeof args.pane === "number" ? args.pane : null);
-		if (identity === null) return toolResult("No Tern pane detected. Register your pane first.", true);
+		if (identity === null) return toolResult("No Tern pane detected. Call intercom_register first (external MCP clients can omit pane).", true);
 		const sessionId = service.resolveSession(identity);
 		switch (name) {
 			case "intercom_register": {
 				if (args.pane !== undefined && args.pane !== identity) throw new Error("Cannot override the caller pane");
+				if (ctx.external) {
+					const rec = await service.registerExternalAgent({
+						pane: identity,
+						alias: typeof args.alias === "string" ? args.alias : undefined,
+						role: typeof args.role === "string" ? args.role : undefined,
+						tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+						muted: typeof args.muted === "boolean" ? args.muted : undefined,
+						cwd: typeof args.cwd === "string" ? args.cwd : ctx.cwd ?? undefined,
+						sessionId,
+					});
+					return withRoomActivity(service, identity, sessionId, toolResult({ ...rec, external: true }));
+				}
 				const rec = service.registerAgent({
 					pane: identity,
 					parent: args.parent as SpawnAgentInput["parent"],
@@ -681,22 +759,24 @@ export async function handleMcpJsonRpc(
 
 	switch (req.method) {
 		case "initialize": {
-			const clientVersion =
-				typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "2025-03-26";
+			const negotiated = negotiateMcpProtocolVersion(req.params?.protocolVersion);
+			ctx.protocolVersion = negotiated;
 			return {
 				jsonrpc: "2.0",
 				id: req.id ?? null,
 				result: {
-					protocolVersion: clientVersion,
+					protocolVersion: negotiated,
 					capabilities: {
 						tools: { listChanged: false },
+						resources: { subscribe: true, listChanged: false },
+						logging: {},
 					},
 					serverInfo: {
 						name: "tern-intercom",
-						version: "0.2.0",
+						version: "0.3.0",
 					},
 					instructions:
-						"Tern Intercom is a session-scoped shared blackboard connecting omp and ACP managed agents in Tern. Every message is stateless on the session's shared board; @alias/@paneNumber/@all mentions tap peers to wake them, while plain posts stay silent notes. Pushed digests and messages read via intercom_history or intercom_inbox are automatically treated as read (no manual ack needed; intercom_mark_read is optional for catching up on threads without fetching them). Use intercom_whoami or intercom_list_agents to discover peers. Incoming digests and tool responses passively include concise [Blackboard activity] notes when other threads have new posts since your last read; use intercom_history(thread_id) to inspect any thread you choose, intercom_whoami to list all unread threads, intercom_task_read for managed @task results, intercom_read_agent for live transcripts, intercom_spawn_agent to start agents, intercom_board_* and intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
+						"Tern Intercom is a session-scoped shared blackboard connecting omp, Tern ACP agents, and external MCP clients. Native omp IRC peers communicate via omp agents v3 mesh; ACP panes use Tern's native pane insertion boundary; external MCP clients receive native MCP SSE event pushes (notifications/message and notifications/resources/updated). Use intercom_whoami or intercom_list_agents to discover peers, intercom_register to bind an alias (external MCP clients can omit pane), intercom_send to message peers or @all, intercom_history/intercom_inbox to read messages, intercom_wait_reply to wait synchronously, and intercom_board_*/intercom_whiteboard for native Tern blocks.",
 				},
 			};
 		}
@@ -707,6 +787,91 @@ export async function handleMcpJsonRpc(
 
 		case "ping":
 			return isNotification ? null : { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+
+		case "logging/setLevel": {
+			if (typeof req.params?.level === "string") {
+				ctx.logLevel = req.params.level;
+			}
+			return isNotification ? null : { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+		}
+
+		case "resources/list":
+			return isNotification
+				? null
+				: {
+						jsonrpc: "2.0",
+						id: req.id ?? null,
+						result: { resources: MCP_RESOURCES },
+					};
+
+		case "resources/read": {
+			if (isNotification) return null;
+			const uri = typeof req.params?.uri === "string" ? req.params.uri.trim() : "";
+			try {
+				const callerPane = ctx.pane ?? null;
+				const sessionId = callerPane != null ? service.resolveSession(callerPane) : null;
+				let payload: unknown;
+				if (uri === "intercom://roster") {
+					const agents = await service.listAgents({ refresh: false, aliveOnly: true }, sessionId);
+					payload = { session_id: sessionId, caller_pane: callerPane, count: agents.length, agents };
+				} else if (uri === "intercom://inbox") {
+					const messages =
+						callerPane != null
+							? service.getInbox({ pane: callerPane, unread_only: false, limit: 30, mark_read: false }, sessionId)
+							: [];
+					payload = { session_id: sessionId, pane: callerPane, count: messages.length, messages };
+				} else if (uri === "intercom://history") {
+					payload = service.readHistory(null, sessionId, { limit: 30 });
+				} else {
+					return {
+						jsonrpc: "2.0",
+						id: req.id ?? null,
+						error: { code: -32002, message: `Unknown resource URI: ${uri}` },
+					};
+				}
+				return {
+					jsonrpc: "2.0",
+					id: req.id ?? null,
+					result: {
+						contents: [
+							{
+								uri,
+								mimeType: "application/json",
+								text: JSON.stringify(payload, null, 2),
+							},
+						],
+					},
+				};
+			} catch (err) {
+				return {
+					jsonrpc: "2.0",
+					id: req.id ?? null,
+					error: { code: -32603, message: err instanceof Error ? err.message : String(err) },
+				};
+			}
+		}
+
+		case "resources/subscribe": {
+			if (isNotification) return null;
+			const uri = typeof req.params?.uri === "string" ? req.params.uri.trim() : "";
+			if (!MCP_RESOURCES.some((r) => r.uri === uri)) {
+				return {
+					jsonrpc: "2.0",
+					id: req.id ?? null,
+					error: { code: -32002, message: `Unknown resource URI: ${uri}` },
+				};
+			}
+			ctx.subscriptions ??= new Set<string>();
+			ctx.subscriptions.add(uri);
+			return { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+		}
+
+		case "resources/unsubscribe": {
+			if (isNotification) return null;
+			const uri = typeof req.params?.uri === "string" ? req.params.uri.trim() : "";
+			ctx.subscriptions?.delete(uri);
+			return { jsonrpc: "2.0", id: req.id ?? null, result: {} };
+		}
 
 		case "tools/list":
 			return isNotification

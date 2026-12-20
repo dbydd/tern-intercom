@@ -38,6 +38,55 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 	const callerPane = detectCallerPane(opts.pane);
 	let mcpSessionId: string | null = null;
 	let sessionToken: string | undefined;
+	let sseAbort: AbortController | null = null;
+	let stdinClosed = false;
+	const inFlight = new Set<Promise<void>>();
+	const stopNotificationStream = () => {
+		sseAbort?.abort();
+		sseAbort = null;
+	};
+
+	const startNotificationStream = (server: { host: string; port: number; token: string }, sid: string) => {
+		if (stdinClosed) return;
+		sseAbort?.abort();
+		const abort = new AbortController();
+		sseAbort = abort;
+		void (async () => {
+			try {
+				const res = await fetch(`http://${server.host}:${server.port}/mcp`, {
+					method: "GET",
+					headers: {
+						accept: "text/event-stream",
+						"x-intercom-token": server.token,
+						"mcp-session-id": sid,
+					},
+					signal: abort.signal,
+				});
+				if (!res.ok || !res.body) return;
+				const reader = res.body.getReader();
+				const decoder = new TextDecoder();
+				let sseBuf = "";
+				while (true) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					sseBuf += decoder.decode(value, { stream: true });
+					let idx = sseBuf.indexOf("\n\n");
+					while (idx !== -1) {
+						const frame = sseBuf.slice(0, idx);
+						sseBuf = sseBuf.slice(idx + 2);
+						let data = "";
+						for (const line of frame.split("\n")) {
+							if (line.startsWith("data:")) data += line.slice(5).trim();
+						}
+						if (data) process.stdout.write(`${data}\n`);
+						idx = sseBuf.indexOf("\n\n");
+					}
+				}
+			} catch {
+				// Companion restarted or stdin closed.
+			}
+		})();
+	};
 
 	const forward = async (req: JsonRpcRequest): Promise<void> => {
 		const isNotification = req.id === undefined;
@@ -62,6 +111,10 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 		};
 		if (callerPane !== null) {
 			headers["x-tern-pane"] = String(callerPane);
+		} else {
+			headers["x-intercom-cwd"] = process.cwd();
+			const clientId = process.env.TERN_INTERCOM_CLIENT_ID?.trim();
+			if (clientId) headers["x-intercom-client-id"] = clientId;
 		}
 		if (mcpSessionId && sessionToken === server.token) {
 			headers["mcp-session-id"] = mcpSessionId;
@@ -75,9 +128,10 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 				signal: AbortSignal.timeout(310_000),
 			});
 			const sid = res.headers.get("mcp-session-id");
-			if (sid) {
+			if (sid && (sid !== mcpSessionId || sessionToken !== server.token)) {
 				mcpSessionId = sid;
 				sessionToken = server.token;
+				startNotificationStream(server, sid);
 			}
 
 			if (res.status === 202 || res.status === 204 || isNotification) {
@@ -109,7 +163,8 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 		if (!trimmed) return;
 		try {
 			const parsed = JSON.parse(trimmed) as JsonRpcRequest;
-			void forward(parsed);
+			const task = forward(parsed).finally(() => inFlight.delete(task));
+			inFlight.add(task);
 		} catch (err) {
 			writeStdoutJson({
 				jsonrpc: "2.0",
@@ -124,7 +179,12 @@ export async function runMcpStdioShim(opts: { pane?: number; dataDir?: string } 
 
 	while (true) {
 		const { value, done } = await reader.read();
-		if (done) break;
+		if (done) {
+			stdinClosed = true;
+			await Promise.allSettled(inFlight);
+			stopNotificationStream();
+			break;
+		}
 		buffer += decoder.decode(value, { stream: true });
 
 		// Support both newline-delimited JSON (MCP stdio standard) and Content-Length framing if sent.
