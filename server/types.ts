@@ -14,6 +14,57 @@ export type MessageKind = "request" | "reply" | "fyi" | "handoff" | "board_event
 export type DeliveryPreference = "auto" | "push_when_idle" | "push_now" | "inbox_only";
 export type DeliveryMode = "push_when_idle" | "push_now" | "inbox_only";
 export type DeliveryStatus = "queued" | "pushing" | "delivered" | "acked" | "failed";
+export type DeliverySemanticState = "accepted" | "delivered" | "failed";
+export type MessageDeliverySummaryStatus = "accepted" | "delivered" | "partial" | "failed";
+export type AgentCompletionResult = "done" | "failed" | "exited" | "closed" | "waiting_input" | "session_ended";
+
+export interface DeliveryAckInfo {
+	acked: boolean;
+	acked_at: number | null;
+	state: "acked" | "delivered" | "pending" | "failed";
+	transport: string | null;
+	receipt: string | null;
+	resolved_waiters: number;
+}
+
+export interface MessageAckSummary {
+	available: boolean;
+	acked: boolean;
+	acked_count: number;
+	delivered_count: number;
+	accepted_count: number;
+	failed_count: number;
+	acked_at: number | null;
+	receipts: Array<{
+		delivery_id: number;
+		target_pane: number;
+		target_alias: string | null;
+		delivery_state: DeliverySemanticState;
+		status: DeliveryStatus;
+		acked: boolean;
+		acked_at: number | null;
+		pushed_at: number | null;
+		transport: string | null;
+		receipt: string | null;
+		error: string | null;
+	}>;
+}
+
+export interface AgentStatusView {
+	pane: number;
+	alias: string | null;
+	role: string | null;
+	state: AgentState;
+	alive: boolean;
+	parked: boolean;
+	parent_pane: number | null;
+	completed: boolean;
+	result: AgentCompletionResult | null;
+	last_message: string | null;
+	delivery_error: string | null;
+	finished_at: number | null;
+	updated_at: number;
+}
 
 export interface ServerInfo {
 	version: number;
@@ -140,6 +191,8 @@ export interface DeliveryRecord {
 	status: DeliveryStatus;
 	attempts: number;
 	last_error: string | null;
+	transport: string | null;
+	receipt: string | null;
 	pushed_at: number | null;
 	acked_at: number | null;
 	created_at: number;

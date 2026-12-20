@@ -179,6 +179,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 
 				thread_id: { type: "string", description: "Existing thread id to continue." },
 				in_reply_to: { type: "string", description: "Message id being answered." },
+				idempotency_key: { type: "string", description: "Optional per-session key to deduplicate retries and return the original stable message_id." },
 			},
 		},
 	},
@@ -292,13 +293,13 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_board_update_card",
-		description: "Move, check/uncheck, edit, or remove a card on the shared Tern Kanban Board (supports card_id OR card_match title substring).",
+		description: "Move, check/uncheck, close, edit, or remove a card on the shared Tern Kanban Board (supports card_id OR card_match title substring).",
 		inputSchema: {
 			type: "object",
 			required: ["op"],
 			properties: {
 				board: { type: ["string", "number"] },
-				op: { type: "string", enum: ["move", "check", "edit", "remove"] },
+				op: { type: "string", enum: ["move", "check", "close", "edit", "remove"] },
 				card_id: { type: "string" },
 				card_match: { type: "string", description: "Case-insensitive title substring (resilient against stale IDs)." },
 				lane: { type: "string", description: "Destination lane for op=move." },
@@ -543,6 +544,7 @@ export async function dispatchMcpTool(
 					delivery: args.delivery as DeliveryPreference | undefined,
 					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
 					in_reply_to: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
+					idempotency_key: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined,
 				}, sessionId);
 				return withRoomActivity(service, identity, sessionId, toolResult(res), {
 					currentThreadIds: [res.thread_id],
@@ -678,11 +680,11 @@ export async function dispatchMcpTool(
 				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 
-			case "intercom_board_update_card": {
+				case "intercom_board_update_card": {
 				const res = await service.updateBoardCard({
 					board: args.board as string | number | undefined,
 					caller_pane: callerPane,
-					op: args.op as "move" | "check" | "edit" | "remove",
+					op: args.op as "move" | "check" | "close" | "edit" | "remove",
 					card_id: typeof args.card_id === "string" ? args.card_id : undefined,
 					card_match: typeof args.card_match === "string" ? args.card_match : undefined,
 					lane: typeof args.lane === "string" ? args.lane : undefined,

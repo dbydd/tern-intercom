@@ -291,7 +291,8 @@ local function api_request(
 	path: string,
 	body_tbl: any?,
 	cb: ((data: any?, err: string?, cx: WindowCx?) -> ())?,
-	scope_session: number?
+	scope_session: number?,
+	timeout_ms: number?
 )
 	local info = read_server(false) or read_server(true)
 	if not info then
@@ -313,12 +314,15 @@ local function api_request(
 		headers["Content-Type"] = "application/json"
 		body = tern.json.encode(body_tbl)
 	end
+	local req_timeout = if type(timeout_ms) == "number" and timeout_ms > 0
+		then math.min(120000, math.floor(timeout_ms))
+		else 10000
 
 	tern.fetch(util.base_url(info) .. path, {
 		method = method,
 		headers = headers,
 		body = body,
-		timeout_ms = 10000,
+		timeout_ms = req_timeout,
 	}, function(res: FetchResult, fresh_cx: WindowCx?)
 		if res.error ~= nil then
 			cached_server = nil
@@ -2605,8 +2609,24 @@ end)
 
 -- Carly Exports & Request Context ---------------------------------------------
 
-local function carly_api(cx: WindowCx, call: ExportCall, method: string, path: string, body_tbl: any?): ExportWait
+local CARLY_WAIT_MAX_MS = 120000
+local CARLY_SERVER_WAIT_MAX_MS = 115000
+
+local function carly_api(
+	cx: WindowCx,
+	call: ExportCall,
+	method: string,
+	path: string,
+	body_tbl: any?,
+	wait_ms: number?
+): ExportWait
 	local scope_session = observe_current_session(cx)
+	local export_wait = if type(wait_ms) == "number" and wait_ms > 0
+		then math.min(CARLY_WAIT_MAX_MS, math.floor(wait_ms))
+		else 15000
+	local fetch_timeout = if type(wait_ms) == "number" and wait_ms > 0
+		then math.min(CARLY_WAIT_MAX_MS, math.floor(wait_ms))
+		else 10000
 	api_request(method, path, body_tbl, function(data, err)
 		if call.cancelled then
 			return
@@ -2616,8 +2636,28 @@ local function carly_api(cx: WindowCx, call: ExportCall, method: string, path: s
 		else
 			call:reply(data)
 		end
-	end, scope_session)
-	return call:wait(15000)
+	end, scope_session, fetch_timeout)
+	return call:wait(export_wait)
+end
+
+local function board_card_selector(card: any, o: { [string]: any }): (string?, string?, string?)
+	local card_str: string? = nil
+	local card_id: string? = if type(o.card_id) == "string" then o.card_id else nil
+	local card_match: string? = if type(o.card_match) == "string" then o.card_match else nil
+	if type(card) == "string" then
+		card_str = card
+	elseif type(card) == "table" then
+		if card_id == nil and type(card.card_id) == "string" then
+			card_id = card.card_id
+		end
+		if card_match == nil and type(card.card_match) == "string" then
+			card_match = card.card_match
+		end
+		if card_str == nil and type(card.card) == "string" then
+			card_str = card.card
+		end
+	end
+	return card_str, card_id, card_match
 end
 
 tern.carly.export("status", {
@@ -2636,18 +2676,34 @@ end)
 
 tern.carly.export("send", {
 	sig = "(to: number | string, body: string, opts: table?) -> table",
-	doc = "Send an intercom message to a pane id, alias, or '@all'.",
+	doc = "Send an intercom message to a pane id, alias, '@all', or '@note'; returns stable message_id, delivery_status (accepted|delivered|partial|failed), deliveries, and ack info. Supports optional idempotency_key.",
 }, function(to: any, body: any, opts: any, cx: WindowCx, call: ExportCall)
 	local o: { [string]: any } = if type(opts) == "table" then opts else {}
+	local kind: any = o.kind
+	if kind == nil and to ~= "@note" and o.in_reply_to == nil then
+		kind = "request"
+	end
 	return carly_api(cx, call, "POST", "/api/messages/send", {
 		from_label = "carly",
 		to = to,
+		targets = o.targets,
 		body = body,
-		kind = o.kind or "request",
+		kind = kind,
 		delivery = o.delivery or "auto",
 		thread_id = o.thread_id,
 		in_reply_to = o.in_reply_to,
+		idempotency_key = o.idempotency_key,
+		meta = o.meta,
 		human = true,
+	})
+end)
+
+tern.carly.export("message_status", {
+	sig = "(message_id: string) -> table",
+	doc = "Query delivery_status, per-recipient delivery_state/errors, and ack info for a stable message_id.",
+}, function(message_id: any, cx: WindowCx, call: ExportCall)
+	return carly_api(cx, call, "POST", "/api/messages/status", {
+		message_id = message_id,
 	})
 end)
 
@@ -2680,9 +2736,47 @@ end)
 
 tern.carly.export("spawn", {
 	sig = "(opts: table) -> table",
-	doc = "Spawn a new managed omp or ACP agent via Tern Intercom ({agent?, command?, cwd, prompt, alias?, role?, parent?, parked?, how?}).",
+	doc = "Spawn a managed omp or ACP agent ({agent?, command?, cwd, prompt, alias?, role?, parent?, parked?, how?, notify_carly?, wait?, timeout_ms?, return_on_waiting_input?, include_output?}).",
 }, function(opts: any, cx: WindowCx, call: ExportCall)
-	return carly_api(cx, call, "POST", "/api/agents/spawn", opts)
+	local payload: { [string]: any } = if type(opts) == "table" then table.clone(opts) else {}
+	local wait_ms: number? = nil
+	if payload.wait == true then
+		local req_ms = if type(payload.timeout_ms) == "number" and payload.timeout_ms > 0
+			then math.min(CARLY_SERVER_WAIT_MAX_MS, math.floor(payload.timeout_ms))
+			else 30000
+		payload.timeout_ms = req_ms
+		wait_ms = math.min(CARLY_WAIT_MAX_MS, req_ms + 5000)
+	end
+	return carly_api(cx, call, "POST", "/api/agents/spawn", payload, wait_ms)
+end)
+
+tern.carly.export("agent_status", {
+	sig = "(target: number | string, opts: table?) -> table",
+	doc = "Query an agent's current state and completion status ({refresh?}).",
+}, function(target: any, opts: any, cx: WindowCx, call: ExportCall)
+	local o: { [string]: any } = if type(opts) == "table" then opts else {}
+	return carly_api(cx, call, "POST", "/api/agents/status", {
+		target = target,
+		refresh = o.refresh == true,
+	})
+end)
+
+tern.carly.export("agent_wait", {
+	sig = "(target: number | string, opts: table?) -> table",
+	doc = "Wait event-driven for an agent to finish without polling ({timeout_ms?, return_on_waiting_input?, include_output?, notify_carly?}; max 115000ms per call, or set notify_carly for async wakeup on timeout).",
+}, function(target: any, opts: any, cx: WindowCx, call: ExportCall)
+	local o: { [string]: any } = if type(opts) == "table" then opts else {}
+	local req_ms = if type(o.timeout_ms) == "number" and o.timeout_ms > 0
+		then math.min(CARLY_SERVER_WAIT_MAX_MS, math.floor(o.timeout_ms))
+		else 30000
+	local wait_ms = math.min(CARLY_WAIT_MAX_MS, req_ms + 5000)
+	return carly_api(cx, call, "POST", "/api/agents/wait", {
+		target = target,
+		timeout_ms = req_ms,
+		return_on_waiting_input = o.return_on_waiting_input == true,
+		include_output = o.include_output == true,
+		notify_carly = if type(o.notify_carly) == "string" then o.notify_carly else nil,
+	}, wait_ms)
 end)
 
 tern.carly.export("board_read", {
@@ -2704,6 +2798,85 @@ tern.carly.export("board_add", {
 		tags = o.tags,
 		due = o.due,
 		subtasks = o.subtasks,
+		notify = o.notify,
+		from_label = "carly",
+	})
+end)
+
+tern.carly.export("board_update", {
+	sig = "(card: string | table, opts: table) -> table",
+	doc = "Update an existing Markdown Board card by id or text substring ({op?, text?, tags?, due?, lane?, position?, done?, board?, notify?}).",
+}, function(card: any, opts: any, cx: WindowCx, call: ExportCall)
+	local o: { [string]: any } = if type(opts) == "table" then opts else {}
+	local card_str, card_id, card_match = board_card_selector(card, o)
+	return carly_api(cx, call, "POST", "/api/board/update", {
+		board = o.board,
+		op = o.op,
+		card = card_str,
+		card_id = card_id,
+		card_match = card_match,
+		lane = o.lane,
+		position = o.position,
+		done = o.done,
+		text = o.text,
+		tags = o.tags,
+		due = o.due,
+		notify = o.notify,
+		from_label = "carly",
+	})
+end)
+
+tern.carly.export("board_move", {
+	sig = "(card: string | table, lane: string, opts: table?) -> table",
+	doc = "Move an existing Markdown Board card to a target lane ({position?, board?, notify?}).",
+}, function(card: any, lane: any, opts: any, cx: WindowCx, call: ExportCall)
+	local o: { [string]: any } = if type(opts) == "table" then opts else {}
+	local card_str, card_id, card_match = board_card_selector(card, o)
+	return carly_api(cx, call, "POST", "/api/board/update", {
+		board = o.board,
+		op = "move",
+		card = card_str,
+		card_id = card_id,
+		card_match = card_match,
+		lane = lane,
+		position = o.position,
+		notify = o.notify,
+		from_label = "carly",
+	})
+end)
+
+tern.carly.export("board_claim", {
+	sig = "(card: string | table, opts: table?) -> table",
+	doc = "Claim an existing Markdown Board card with owner tag and move to Doing or chosen lane ({owner?, lane?, board?, notify_to?}).",
+}, function(card: any, opts: any, cx: WindowCx, call: ExportCall)
+	local o: { [string]: any } = if type(opts) == "table" then opts else {}
+	local card_str, card_id, card_match = board_card_selector(card, o)
+	return carly_api(cx, call, "POST", "/api/board/claim", {
+		board = o.board,
+		card = card_str,
+		card_id = card_id,
+		card_match = card_match,
+		owner = if type(o.owner) == "string" and o.owner ~= "" then o.owner else "carly",
+		lane = o.lane,
+		notify_to = o.notify_to,
+		from_label = "carly",
+	})
+end)
+
+tern.carly.export("board_close", {
+	sig = "(card: string | table, opts: table?) -> table",
+	doc = "Close (check done / move to Done) an existing Markdown Board card ({lane?, position?, board?, notify?}).",
+}, function(card: any, opts: any, cx: WindowCx, call: ExportCall)
+	local o: { [string]: any } = if type(opts) == "table" then opts else {}
+	local card_str, card_id, card_match = board_card_selector(card, o)
+	return carly_api(cx, call, "POST", "/api/board/update", {
+		board = o.board,
+		op = "close",
+		card = card_str,
+		card_id = card_id,
+		card_match = card_match,
+		lane = o.lane,
+		position = o.position,
 		notify = o.notify,
 		from_label = "carly",
 	})

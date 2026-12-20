@@ -60,6 +60,7 @@ type MockCxOpts = {
 	agents: { { [string]: any } }?,
 	ask_err: string?,
 	insert_fn: ((pane: number, text: string) -> { status: string, transport: string?, error: string? })?,
+	tocarly_fn: ((pane: number | string, event: string, message: string) -> number)?,
 }
 
 local function make_mock_cx(opts: MockCxOpts?)
@@ -159,6 +160,17 @@ local function make_mock_cx(opts: MockCxOpts?)
 			end,
 		},
 		agents = {
+			get = function(_self: any, pane: number | string)
+				return {
+					pane = pane,
+					tocarly = function(_agent: any, event: string, message: string): number
+						if cfg.tocarly_fn then
+							return cfg.tocarly_fn(pane, event, message)
+						end
+						return 42
+					end,
+				}
+			end,
 			list = function(): { { [string]: any } }
 				if cfg.agents ~= nil then
 					return cfg.agents
@@ -872,6 +884,69 @@ test("agents.insert and agents.ask prefer native cx.agents:insert with typed out
 	assert_eq(exited_code, "AGENT_EXITED", "agents.ask maps typed exited without string matching")
 	assert_eq(#log.asked, 0, "native insert never falls back to ask")
 	assert_eq(#log.inserted, 6, "all insert calls went through cx.agents:insert")
+end)
+
+test("agents.start notify_carly and agents.watch_carly wire native Agent:tocarly cleanly", function()
+	local seen: { { pane: any, event: string, message: string } } = {}
+	local cx = make_mock_cx({
+		tocarly_fn = function(pane: number | string, event: string, message: string): number
+			table.insert(seen, { pane = pane, event = event, message = message })
+			return 91
+		end,
+	})
+
+	local start_ok = false
+	local start_res: any = nil
+	rpc.dispatch(cx, "agents.start", {
+		cwd = "/repo",
+		prompt = "run",
+		notify_carly = "done ping",
+	}, hooks, function(ok, res)
+		start_ok = ok
+		start_res = res
+	end)
+	assert_true(start_ok, "agents.start with notify_carly succeeds")
+	assert_eq(start_res.pane, 103, "returns spawned pane")
+	assert_eq(start_res.carly_task_id, 91, "returns carly_task_id")
+	assert_eq(#seen, 1, "invoked tocarly once")
+	assert_eq(seen[1].event, "finished", "watches finished event")
+	assert_eq(seen[1].message, "done ping", "forwards trimmed message")
+
+	-- Spawn still succeeds with notify_carly_error if tocarly throws.
+	local cx_err = make_mock_cx({
+		tocarly_fn = function()
+			error("carly unavailable")
+		end,
+	})
+	local err_start_ok = false
+	local err_start_res: any = nil
+	rpc.dispatch(cx_err, "agents.start", {
+		cwd = "/repo",
+		prompt = "run",
+		notify_carly = "done ping",
+	}, hooks, function(ok, res)
+		err_start_ok = ok
+		err_start_res = res
+	end)
+	assert_true(err_start_ok, "spawn does not fail when tocarly throws")
+	assert_eq(err_start_res.pane, 103, "still returns spawned pane")
+	assert_true(type(err_start_res.notify_carly_error) == "string", "reports notify_carly_error")
+
+	-- agents.watch_carly succeeds and rejects missing message.
+	local watch_ok = false
+	local watch_res: any = nil
+	rpc.dispatch(cx, "agents.watch_carly", { pane = 103, message = "notify later" }, hooks, function(ok, res)
+		watch_ok = ok
+		watch_res = res
+	end)
+	assert_true(watch_ok, "agents.watch_carly succeeds")
+	assert_eq(watch_res.carly_task_id, 91, "agents.watch_carly returns task id")
+
+	local bad_watch_ok = true
+	rpc.dispatch(cx, "agents.watch_carly", { pane = 103, message = "   " }, hooks, function(ok)
+		bad_watch_ok = ok
+	end)
+	assert_true(not bad_watch_ok, "agents.watch_carly rejects blank message")
 end)
 
 print(string.format("rpc_spec: %d passed, %d failed", passed, failed))

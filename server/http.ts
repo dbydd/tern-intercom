@@ -276,6 +276,38 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					return json({ ok: true, ...spawned });
 				}
 
+				if ((method === "GET" || method === "POST") && path === "/api/agents/status") {
+					const body = method === "POST" ? await readJsonBody<{ target?: number | string; refresh?: boolean }>(req) : {};
+					const target =
+						body.target ??
+						(() => {
+							const q = url.searchParams.get("target") ?? url.searchParams.get("pane") ?? url.searchParams.get("alias");
+							if (q === null) return undefined;
+							return /^\d+$/.test(q) ? Number(q) : q;
+						})();
+					if (target === undefined || String(target).trim() === "") {
+						throw new Error("target (pane or alias) is required");
+					}
+					const refresh = method === "POST" ? body.refresh === true : url.searchParams.get("refresh") === "1";
+					const status = await service.getAgentStatus({ target, refresh }, sessionId);
+					return json({ ok: true, ...status });
+				}
+
+				if (method === "POST" && path === "/api/agents/wait") {
+					const body = await readJsonBody<{
+						target: number | string;
+						timeout_ms?: number;
+						return_on_waiting_input?: boolean;
+						include_output?: boolean;
+						notify_carly?: string;
+					}>(req);
+					if (body.target === undefined || String(body.target).trim() === "") {
+						throw new Error("target (pane or alias) is required");
+					}
+					const res = await service.waitAgent(body, sessionId);
+					return json({ ok: true, ...res });
+				}
+
 				if (method === "POST" && path === "/api/agents/read") {
 					const body = await readJsonBody<{
 						target: number | string;
@@ -327,8 +359,19 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						delivery: body.delivery as never,
 						thread_id: typeof body.thread_id === "string" ? body.thread_id : undefined,
 						in_reply_to: typeof body.in_reply_to === "string" ? body.in_reply_to : undefined,
+						idempotency_key: typeof body.idempotency_key === "string" ? body.idempotency_key : undefined,
 						human: body.human === true,
 					}, sessionId);
+					return json({ ok: true, ...res });
+				}
+
+				if ((method === "GET" || method === "POST") && path === "/api/messages/status") {
+					const body = method === "POST" ? await readJsonBody<{ message_id?: string }>(req) : {};
+					const messageId =
+						typeof body.message_id === "string"
+							? body.message_id
+							: (url.searchParams.get("message_id") ?? "");
+					const res = service.getMessageStatus(messageId, sessionId);
 					return json({ ok: true, ...res });
 				}
 
@@ -451,7 +494,8 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					const res = await service.updateBoardCard({
 						board: body.board as string | number | undefined,
 						caller_pane: headerPane,
-						op: body.op as "move" | "check" | "edit" | "remove",
+						op: typeof body.op === "string" ? (body.op as "move" | "check" | "edit" | "close" | "remove" | "update") : undefined,
+						card: typeof body.card === "string" ? body.card : undefined,
 						card_id: typeof body.card_id === "string" ? body.card_id : undefined,
 						card_match: typeof body.card_match === "string" ? body.card_match : undefined,
 						lane: typeof body.lane === "string" ? body.lane : undefined,
@@ -471,6 +515,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					const res = await service.claimBoardCard({
 						board: body.board as string | number | undefined,
 						caller_pane: headerPane,
+						card: typeof body.card === "string" ? body.card : undefined,
 						card_id: typeof body.card_id === "string" ? body.card_id : undefined,
 						card_match: typeof body.card_match === "string" ? body.card_match : undefined,
 						owner: typeof body.owner === "string" ? body.owner : undefined,

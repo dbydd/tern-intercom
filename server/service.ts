@@ -21,16 +21,23 @@ import {
 	type OmpMeshPeer,
 } from "./mesh-bridge.ts";
 import type {
+	AgentCompletionResult,
 	AgentRecord,
 	AgentState,
+	AgentStatusView,
 	AgentSyncRow,
 	SessionId,
 	BoardDiscoveryRow,
 	BoardSnapshot,
+	DeliveryAckInfo,
 	DeliveryPreference,
+	DeliveryRecord,
+	DeliverySemanticState,
 	HubSnapshot,
 	InboxItem,
 	IntercomSettings,
+	MessageAckSummary,
+	MessageDeliverySummaryStatus,
 	MessageKind,
 	RoomActivitySummary,
 	UnreadThreadSummary,
@@ -71,8 +78,26 @@ export interface SendMessageInput {
 	delivery?: DeliveryPreference;
 	thread_id?: string;
 	in_reply_to?: string;
+	idempotency_key?: string;
 	human?: boolean;
 	meta?: Record<string, unknown>;
+}
+
+export interface SendDeliveryView {
+	delivery_id: number;
+	target_pane: number;
+	target_alias: string | null;
+	mode: string;
+	status: string;
+	delivery_state: DeliverySemanticState;
+	attempts: number;
+	pushed_at: number | null;
+	acked_at: number | null;
+	error: string | null;
+	transport: string | null;
+	receipt: string | null;
+	resolved_waiters: number;
+	ack: DeliveryAckInfo;
 }
 
 export interface SendMessageResult {
@@ -81,14 +106,126 @@ export interface SendMessageResult {
 	thread_id: string;
 	kind: MessageKind;
 	to_target: string;
-	deliveries: Array<{
-		delivery_id: number;
-		target_pane: number;
-		target_alias: string | null;
-		mode: string;
-		status: string;
-		resolved_waiters: number;
-	}>;
+	delivery_status: MessageDeliverySummaryStatus;
+	ack: MessageAckSummary;
+	deduplicated?: boolean;
+	deliveries: SendDeliveryView[];
+}
+
+export interface MessageStatusResult {
+	message_id: string;
+	thread_id: string;
+	kind: MessageKind;
+	to_target: string;
+	created_at: number;
+	delivery_status: MessageDeliverySummaryStatus;
+	ack: MessageAckSummary;
+	deliveries: SendDeliveryView[];
+}
+
+export interface WaitAgentResult extends AgentStatusView {
+	timed_out: boolean;
+	carly_task_id?: number;
+	notify_carly_error?: string;
+	output?: Record<string, unknown>;
+}
+
+function toDeliverySemanticState(status: DeliveryRecord["status"]): DeliverySemanticState {
+	if (status === "failed") return "failed";
+	if (status === "delivered" || status === "acked") return "delivered";
+	return "accepted";
+}
+
+function toDeliveryAckInfo(delivery: DeliveryRecord, resolvedWaiters = 0): DeliveryAckInfo {
+	const acked = delivery.status === "acked" || delivery.acked_at !== null;
+	const state: DeliveryAckInfo["state"] =
+		delivery.status === "failed"
+			? "failed"
+			: acked
+				? "acked"
+				: delivery.status === "delivered"
+					? "delivered"
+					: "pending";
+	return {
+		acked,
+		acked_at: delivery.acked_at,
+		state,
+		transport: delivery.transport ?? (delivery.mode === "inbox_only" ? "inbox_only" : null),
+		receipt: delivery.receipt,
+		resolved_waiters: resolvedWaiters,
+	};
+}
+
+function summarizeDeliveries(deliveries: SendDeliveryView[]): {
+	delivery_status: MessageDeliverySummaryStatus;
+	ack: MessageAckSummary;
+} {
+	let ackedCount = 0;
+	let deliveredCount = 0;
+	let acceptedCount = 0;
+	let failedCount = 0;
+	let latestAckedAt: number | null = null;
+
+	const receipts = deliveries.map((d) => {
+		if (d.delivery_state === "failed") failedCount++;
+		else if (d.delivery_state === "delivered") deliveredCount++;
+		else acceptedCount++;
+		if (d.ack.acked) {
+			ackedCount++;
+			if (d.ack.acked_at !== null && (latestAckedAt === null || d.ack.acked_at > latestAckedAt)) {
+				latestAckedAt = d.ack.acked_at;
+			}
+		}
+		return {
+			delivery_id: d.delivery_id,
+			target_pane: d.target_pane,
+			target_alias: d.target_alias,
+			delivery_state: d.delivery_state,
+			status: d.status as DeliveryRecord["status"],
+			acked: d.ack.acked,
+			acked_at: d.ack.acked_at,
+			pushed_at: d.pushed_at,
+			transport: d.transport,
+			receipt: d.receipt,
+			error: d.error,
+		};
+	});
+
+	let deliveryStatus: MessageDeliverySummaryStatus;
+	if (deliveries.length === 0) {
+		deliveryStatus = "accepted";
+	} else if (failedCount === deliveries.length) {
+		deliveryStatus = "failed";
+	} else if (deliveredCount === deliveries.length) {
+		deliveryStatus = "delivered";
+	} else if (acceptedCount === deliveries.length) {
+		deliveryStatus = "accepted";
+	} else {
+		deliveryStatus = "partial";
+	}
+
+	const available = deliveries.some(
+		(d) =>
+			d.ack.acked ||
+			d.delivery_state === "delivered" ||
+			d.delivery_state === "failed" ||
+			d.transport !== null ||
+			d.receipt !== null,
+	);
+
+	return {
+		delivery_status: deliveryStatus,
+		ack: {
+			available,
+			acked: deliveries.length > 0 && ackedCount === deliveries.length,
+			acked_count: ackedCount,
+			delivered_count: deliveredCount,
+			accepted_count: acceptedCount,
+			failed_count: failedCount,
+			acked_at: latestAckedAt,
+			receipts,
+		},
+	};
 }
 
 export type AgentAction = "focus" | "park" | "unpark" | "interrupt" | "stop" | "mute" | "unmute";
@@ -109,6 +246,31 @@ export interface SpawnAgentInput {
 	alias?: string;
 	role?: string;
 	how?: "split" | "tab" | "replace_if_alone";
+	notify_carly?: string;
+	wait?: boolean;
+	timeout_ms?: number;
+	return_on_waiting_input?: boolean;
+	include_output?: boolean;
+}
+
+interface AgentCompletionRecord {
+	pane: number;
+	session_id: SessionId;
+	run_seq: number;
+	completed: boolean;
+	result: AgentCompletionResult | null;
+	last_message: string | null;
+	delivery_error: string | null;
+	finished_at: number | null;
+	updated_at: number;
+}
+
+interface AgentWaiter {
+	pane: number;
+	sessionId: SessionId;
+	returnOnWaitingInput: boolean;
+	resolve: (status: AgentCompletionRecord | null) => void;
+	timer: Timer;
 }
 
 export class IntercomService {
@@ -122,6 +284,14 @@ export class IntercomService {
 	private mesh?: MeshBridge;
 	private externalSeq = 1;
 	private readonly seenMeshDeliveryIds = new Set<string>();
+	private readonly agentCompletions = new Map<number, AgentCompletionRecord>();
+	private readonly earlyAgentFinishes = new Map<
+		number,
+		{ result: AgentCompletionResult; last_message: string | null; finished_at: number }
+	>();
+	private readonly agentWaiters = new Map<string, AgentWaiter>();
+	private readonly idleGraceTimers = new Map<number, Timer>();
+	private agentWaiterSeq = 0;
 
 	private readonly dataDir?: string;
 
@@ -150,6 +320,14 @@ export class IntercomService {
 		this.mesh = undefined;
 		this.scheduler.setMeshDeliveryHook(undefined);
 		if (mesh) void mesh.stop();
+		for (const timer of this.idleGraceTimers.values()) clearTimeout(timer);
+		this.idleGraceTimers.clear();
+		for (const [id, waiter] of this.agentWaiters) {
+			clearTimeout(waiter.timer);
+			this.agentWaiters.delete(id);
+			waiter.resolve(null);
+		}
+		this.earlyAgentFinishes.clear();
 		this.tasks.destroy();
 		this.scheduler.destroy();
 		this.bridge.destroy();
@@ -188,11 +366,11 @@ export class IntercomService {
 				body,
 			});
 			if (receipt.outcome === "injected" || receipt.outcome === "woken" || receipt.outcome === "revived") {
-				return { handled: true, delivered: true };
+				return { handled: true, delivered: true, transport: "omp_irc", receipt: receipt.outcome };
 			}
 			const errMsg = receipt.error || "omp IRC delivery failed";
 			const terminal = /no live omp instance|unknown agent/i.test(errMsg);
-			return { handled: true, delivered: false, error: errMsg, terminal };
+			return { handled: true, delivered: false, error: errMsg, terminal, transport: "omp_irc", receipt: receipt.outcome };
 		});
 		void mesh.syncTernAgents(this.db.listAllLiveAgents());
 	}
@@ -499,6 +677,134 @@ export class IntercomService {
 		return bound ?? null;
 	}
 
+	private clearIdleGrace(pane: number): void {
+		const timer = this.idleGraceTimers.get(pane);
+		if (timer) {
+			clearTimeout(timer);
+			this.idleGraceTimers.delete(pane);
+		}
+	}
+
+	private markAgentWorking(pane: number, sessionId: SessionId, now = Date.now()): void {
+		this.clearIdleGrace(pane);
+		this.earlyAgentFinishes.delete(pane);
+		const prev = this.agentCompletions.get(pane);
+		this.agentCompletions.set(pane, {
+			pane,
+			session_id: sessionId,
+			run_seq: (prev?.run_seq ?? 0) + 1,
+			completed: false,
+			result: null,
+			last_message: prev?.last_message ?? null,
+			delivery_error: null,
+			finished_at: null,
+			updated_at: now,
+		});
+	}
+
+	private recordAgentCompletion(
+		pane: number,
+		sessionId: SessionId,
+		result: AgentCompletionResult,
+		opts: { last_message?: string | null; delivery_error?: string | null; finished_at?: number } = {},
+	): AgentCompletionRecord {
+		this.clearIdleGrace(pane);
+		const now = opts.finished_at ?? Date.now();
+		const prev = this.agentCompletions.get(pane);
+		const dbAgent = this.db.getAgent(pane);
+		const record: AgentCompletionRecord = {
+			pane,
+			session_id: sessionId,
+			run_seq: prev?.run_seq ?? 1,
+			completed: true,
+			result,
+			last_message:
+				opts.last_message !== undefined
+					? opts.last_message
+					: dbAgent?.last_message ?? prev?.last_message ?? null,
+			delivery_error:
+				opts.delivery_error !== undefined
+					? opts.delivery_error
+					: dbAgent?.delivery_error ?? prev?.delivery_error ?? null,
+			finished_at: now,
+			updated_at: now,
+		};
+		this.agentCompletions.set(pane, record);
+		this.resolveAgentWaiters(record);
+		return record;
+	}
+
+	private resolveAgentWaiters(record: AgentCompletionRecord, onlyWaitingInput = false): void {
+		for (const [id, waiter] of this.agentWaiters) {
+			if (waiter.pane !== record.pane) continue;
+			if (waiter.sessionId !== record.session_id) continue;
+			if (onlyWaitingInput && !waiter.returnOnWaitingInput) continue;
+			clearTimeout(waiter.timer);
+			this.agentWaiters.delete(id);
+			waiter.resolve(record);
+		}
+	}
+
+	private scheduleIdleCompletionGrace(pane: number, sessionId: SessionId, lastMessage?: string | null): void {
+		this.clearIdleGrace(pane);
+		const timer = setTimeout(() => {
+			this.idleGraceTimers.delete(pane);
+			const agent = this.db.getAgent(pane);
+			const tracked = this.agentCompletions.get(pane);
+			if (tracked?.completed) return;
+			if (agent && agent.state === "working") return;
+			this.recordAgentCompletion(pane, sessionId, agent?.delivery_error ? "failed" : "done", {
+				last_message: lastMessage ?? agent?.last_message ?? null,
+				delivery_error: agent?.delivery_error ?? null,
+			});
+		}, 50);
+		this.idleGraceTimers.set(pane, timer);
+	}
+
+	private buildAgentStatusView(agent: AgentRecord): AgentStatusView {
+		const tracked = this.agentCompletions.get(agent.pane);
+		const hasDeliveryErr = typeof agent.delivery_error === "string" && agent.delivery_error.trim().length > 0;
+		let completed = false;
+		let result: AgentCompletionResult | null = null;
+		let finishedAt: number | null = null;
+
+		if (tracked && tracked.session_id === agent.session_id) {
+			completed = tracked.completed;
+			result = tracked.result;
+			finishedAt = tracked.finished_at;
+		}
+		if (!completed) {
+			if (!agent.alive || agent.state === "exited") {
+				completed = true;
+				result = result ?? "exited";
+				finishedAt = finishedAt ?? agent.updated_at;
+			} else if (hasDeliveryErr) {
+				completed = true;
+				result = "failed";
+				finishedAt = finishedAt ?? agent.updated_at;
+			} else if (agent.state === "idle") {
+				completed = true;
+				result = "done";
+				finishedAt = finishedAt ?? agent.updated_at;
+			}
+		}
+		return {
+			pane: agent.pane,
+			alias: agent.alias,
+			role: agent.role,
+			state: agent.state,
+			alive: agent.alive,
+			parked: agent.parked,
+			parent_pane: agent.parent_pane,
+			completed,
+			result,
+			last_message: agent.last_message ?? tracked?.last_message ?? null,
+			delivery_error: agent.delivery_error ?? tracked?.delivery_error ?? null,
+			finished_at: finishedAt,
+			updated_at: Math.max(agent.updated_at, tracked?.updated_at ?? 0),
+		};
+	}
+
 	private syncAgents(windowId: string, rows: AgentSyncRow[]): void {
 		for (const pane of this.db.syncWindowAgents(windowId, rows)) {
 			this.scheduler.cancel({ pane });
@@ -506,6 +812,25 @@ export class IntercomService {
 		}
 		for (const row of rows) {
 			if (row.delivery_error || row.state === "exited") this.tasks.stop(row.pane, row.delivery_error || "exited");
+			const tracked = this.agentCompletions.get(row.pane);
+			if (tracked && !tracked.completed) {
+				const sessionId = row.session ?? tracked.session_id;
+				if (row.state === "exited") {
+					this.recordAgentCompletion(row.pane, sessionId, "exited", {
+						last_message: row.last_message ?? null,
+						delivery_error: row.delivery_error ?? null,
+					});
+				} else if (row.delivery_error) {
+					this.recordAgentCompletion(row.pane, sessionId, "failed", {
+						last_message: row.last_message ?? null,
+						delivery_error: row.delivery_error,
+					});
+				} else if (row.state === "idle") {
+					this.recordAgentCompletion(row.pane, sessionId, "done", {
+						last_message: row.last_message ?? null,
+					});
+				}
+			}
 		}
 	}
 
@@ -583,7 +908,19 @@ export class IntercomService {
 			if (agent?.session_id != null && session !== undefined && agent.session_id !== session) return;
 			if (!agent && session === undefined && current !== undefined) {
 				// A tabless pane can finish before the agents.start reply binds its session.
-				if (ev.type === "agent_finished") this.tasks.recordEarlyFinish(pane, p);
+				if (ev.type === "agent_finished") {
+					this.tasks.recordEarlyFinish(pane, p);
+					const rawRes = typeof p.result === "string" ? p.result : "failed";
+					const earlyRes: AgentCompletionResult =
+						rawRes === "done" || rawRes === "failed" || rawRes === "exited" || rawRes === "closed"
+							? rawRes
+							: "failed";
+					this.earlyAgentFinishes.set(pane, {
+						result: earlyRes,
+						last_message: typeof p.last_message === "string" ? p.last_message : null,
+						finished_at: Date.now(),
+					});
+				}
 				return;
 			}
 		}
@@ -591,6 +928,13 @@ export class IntercomService {
 		switch (ev.type) {
 			case "session_ended": {
 				if (session === undefined) throw new Error("Missing ended session id");
+				for (const [id, waiter] of this.agentWaiters) {
+					if (waiter.sessionId !== session) continue;
+					clearTimeout(waiter.timer);
+					this.agentWaiters.delete(id);
+					const rec = this.recordAgentCompletion(waiter.pane, session, "session_ended");
+					waiter.resolve(rec);
+				}
 				this.tasks.endSession(session);
 				this.db.endSession(session);
 				this.scheduler.cancel({ sessionId: session });
@@ -611,8 +955,15 @@ export class IntercomService {
 			}
 			case "pane_closed": {
 				if (pane !== undefined) {
+					const existing = this.db.getAgent(pane);
 					this.bridge.noteWindowActivity(ev.conn_id, { removedPane: pane });
 					this.db.markPaneClosed(pane);
+					const prevComp = this.agentCompletions.get(pane);
+					if (!prevComp?.completed) {
+						this.recordAgentCompletion(pane, existing?.session_id ?? session ?? null, "closed", {
+							last_message: existing?.last_message ?? null,
+						});
+					}
 					this.tasks.stop(pane, "closed");
 					await this.scheduler.onAgentStateChanged(pane, "exited");
 					if (this.mesh) void this.mesh.syncTernAgents(this.db.listAllLiveAgents());
@@ -623,8 +974,9 @@ export class IntercomService {
 			case "agent_state": {
 				if (pane !== undefined && typeof p.new === "string") {
 					const newState = p.new as AgentState;
+					const oldState = typeof p.old === "string" ? p.old : undefined;
 					this.bridge.noteWindowActivity(ev.conn_id, { pane });
-					this.db.updateAgentState(pane, newState, {
+					const updated = this.db.updateAgentState(pane, newState, {
 						window_id: windowId, session_id: session,
 						last_message: typeof p.last_message === "string" ? p.last_message : undefined,
 						delivery_error:
@@ -638,6 +990,39 @@ export class IntercomService {
 						command: typeof p.command === "string" ? p.command : undefined,
 						model: typeof p.model === "string" ? p.model : undefined,
 					});
+					const effectiveSession = updated.session_id;
+					if (newState === "working") {
+						this.markAgentWorking(pane, effectiveSession);
+					} else if (newState === "exited") {
+						const prevComp = this.agentCompletions.get(pane);
+						this.recordAgentCompletion(pane, effectiveSession, prevComp?.completed && prevComp.result ? prevComp.result : "exited", {
+							last_message: updated.last_message,
+							delivery_error: updated.delivery_error,
+						});
+					} else if (typeof p.delivery_error === "string" && p.delivery_error) {
+						this.recordAgentCompletion(pane, effectiveSession, "failed", {
+							last_message: updated.last_message,
+							delivery_error: p.delivery_error,
+						});
+					} else if (newState === "waiting_input") {
+						const waitingRec: AgentCompletionRecord = {
+							pane,
+							session_id: effectiveSession,
+							run_seq: this.agentCompletions.get(pane)?.run_seq ?? 1,
+							completed: false,
+							result: "waiting_input",
+							last_message: updated.last_message,
+							delivery_error: updated.delivery_error,
+							finished_at: null,
+							updated_at: Date.now(),
+						};
+						this.resolveAgentWaiters(waitingRec, true);
+					} else if (newState === "idle") {
+						const tracked = this.agentCompletions.get(pane);
+						if ((tracked && !tracked.completed) || oldState === "working") {
+							this.scheduleIdleCompletionGrace(pane, effectiveSession, updated.last_message);
+						}
+					}
 					if (newState === "exited") this.tasks.stop(pane, "exited");
 					else if (typeof p.delivery_error === "string" && p.delivery_error) this.tasks.stop(pane, p.delivery_error);
 					else if (newState === "working" || newState === "waiting_input") this.tasks.adopt(pane);
@@ -649,15 +1034,23 @@ export class IntercomService {
 			}
 			case "agent_finished": {
 				if (pane !== undefined) {
-					const result = typeof p.result === "string" ? p.result : "failed";
+					const rawResult = typeof p.result === "string" ? p.result : "failed";
+					const result: AgentCompletionResult =
+						rawResult === "done" || rawResult === "failed" || rawResult === "exited" || rawResult === "closed"
+							? rawResult
+							: "failed";
 					const nextState: AgentState = result === "exited" || result === "closed" ? "exited" : "idle";
 					const finished = this.db.updateAgentState(pane, nextState, {
 						window_id: windowId, session_id: session,
 						last_message: typeof p.last_message === "string" ? p.last_message : undefined,
 						alive: nextState !== "exited",
 					});
+					this.recordAgentCompletion(pane, finished.session_id, result, {
+						last_message: finished.last_message,
+						delivery_error: finished.delivery_error,
+					});
 					await Promise.all([
-						this.tasks.finish(pane, finished.session_id, result, finished.last_message),
+						this.tasks.finish(pane, finished.session_id, rawResult, finished.last_message),
 						this.scheduler.onAgentStateChanged(pane, nextState),
 					]);
 					this.notifyHubChanged();
@@ -801,10 +1194,22 @@ export class IntercomService {
 		const wantPark = input.parked ?? (parent_pane !== null);
 		const conn = this.bridge.selectConnection(input.caller_pane ?? parent_pane ?? undefined, sessionId, true);
 		if (!conn) throw new WindowBridgeError("NO_WINDOW", "No Tern window can start an agent in the caller's session");
+		const notifyCarly = typeof input.notify_carly === "string" && input.notify_carly.trim() ? input.notify_carly.trim() : undefined;
 		const res = await this.bridge.callRpc<{
-			pane: number; parked: boolean; park_error?: string; session_id?: number; restore_error?: string;
+			pane: number;
+			parked: boolean;
+			park_error?: string;
+			session_id?: number;
+			restore_error?: string;
+			carly_task_id?: number;
+			notify_carly_error?: string;
 		}>("agents.start", {
-			prompt: input.prompt, cwd: input.cwd, command, how: input.how, parked: wantPark,
+			prompt: input.prompt,
+			cwd: input.cwd,
+			command,
+			how: input.how,
+			parked: wantPark,
+			...(notifyCarly ? { notify_carly: notifyCarly } : {}),
 		}, { connection: conn, sessionId, timeoutMs: 15_000 });
 		const pane = res.pane;
 		if (!Number.isSafeInteger(pane) || pane <= 0 || pane === parent_pane) {
@@ -816,6 +1221,8 @@ export class IntercomService {
 		}
 		this.bridge.noteWindowActivity(conn.connId, { pane, session: sessionId ?? undefined });
 		const parked = res.parked === true;
+		const early = this.earlyAgentFinishes.get(pane);
+		this.earlyAgentFinishes.delete(pane);
 		this.db.updateAgentState(pane, "working", {
 			window_id: conn.windowId, session_id: sessionId, cwd: input.cwd, command, alive: true,
 		});
@@ -823,9 +1230,161 @@ export class IntercomService {
 		this.db.registerAgent(pane, { parent_pane, alias: alias ?? undefined, role: input.role });
 		if (parent_pane != null) this.tasks.adopt(parent_pane);
 		this.db.initAgentActivityBaseline(pane, sessionId);
+		this.markAgentWorking(pane, sessionId);
+		if (early) {
+			const nextState: AgentState = early.result === "exited" || early.result === "closed" ? "exited" : "idle";
+			this.db.updateAgentState(pane, nextState, {
+				last_message: early.last_message ?? undefined,
+				alive: nextState !== "exited",
+			});
+			this.recordAgentCompletion(pane, sessionId, early.result, {
+				last_message: early.last_message,
+				finished_at: early.finished_at,
+			});
+		}
 		this.notifyHubChanged();
 		const park_error = wantPark && !parked ? res.park_error ?? "Window did not confirm parking" : undefined;
-		return { pane, session_id: sessionId, parent_pane, parked, park_error, restore_error: res.restore_error, alias, command: command ?? null };
+		const baseResult = {
+			pane,
+			session_id: sessionId,
+			parent_pane,
+			parked,
+			park_error,
+			restore_error: res.restore_error,
+			alias,
+			command: command ?? null,
+			...(typeof res.carly_task_id === "number" ? { carly_task_id: res.carly_task_id } : {}),
+			...(typeof res.notify_carly_error === "string" ? { notify_carly_error: res.notify_carly_error } : {}),
+		};
+		if (input.wait === true) {
+			const waited = await this.waitAgent(
+				{
+					target: pane,
+					timeout_ms: input.timeout_ms,
+					return_on_waiting_input: input.return_on_waiting_input,
+					include_output: input.include_output,
+				},
+				sessionId,
+			);
+			return {
+				...baseResult,
+				state: waited.state,
+				alive: waited.alive,
+				completed: waited.completed,
+				timed_out: waited.timed_out,
+				result: waited.result,
+				last_message: waited.last_message,
+				delivery_error: waited.delivery_error,
+				finished_at: waited.finished_at,
+				...(waited.output ? { output: waited.output } : {}),
+			};
+		}
+		return baseResult;
+	}
+
+	async getAgentStatus(
+		input: { target: number | string; refresh?: boolean },
+		sessionId: SessionId = null,
+	): Promise<AgentStatusView> {
+		if (input.refresh) {
+			await this.listAgents({ refresh: true, aliveOnly: false }, sessionId);
+		}
+		const agent = this.db.resolveAgent(input.target, sessionId);
+		if (!agent) {
+			throw new Error(`Unknown agent "${input.target}" in this session`);
+		}
+		return this.buildAgentStatusView(agent);
+	}
+
+	async waitAgent(
+		input: {
+			target: number | string;
+			timeout_ms?: number;
+			return_on_waiting_input?: boolean;
+			include_output?: boolean;
+			notify_carly?: string;
+		},
+		sessionId: SessionId = null,
+	): Promise<WaitAgentResult> {
+		const initialAgent = this.db.resolveAgent(input.target, sessionId);
+		if (!initialAgent) {
+			throw new Error(`Unknown agent "${input.target}" in this session`);
+		}
+		const pane = initialAgent.pane;
+		const returnOnWaitingInput = input.return_on_waiting_input === true;
+
+		const attachOutput = async (view: WaitAgentResult): Promise<WaitAgentResult> => {
+			if (input.include_output && view.alive) {
+				try {
+					view.output = await this.readAgent({ target: pane }, sessionId);
+				} catch {
+					// Output capture is best-effort after completion.
+				}
+			}
+			return view;
+		};
+
+		const initialStatus = this.buildAgentStatusView(initialAgent);
+		if (initialStatus.completed) {
+			return attachOutput({ ...initialStatus, timed_out: false });
+		}
+		if (returnOnWaitingInput && initialStatus.state === "waiting_input") {
+			return attachOutput({ ...initialStatus, result: "waiting_input", timed_out: false });
+		}
+
+		const rawTimeout = input.timeout_ms ?? 30_000;
+		const timeoutMs = Number.isFinite(rawTimeout) ? Math.max(50, Math.min(300_000, Math.floor(rawTimeout))) : 30_000;
+		const waiterId = `agent_wait_${++this.agentWaiterSeq}`;
+		const { promise, resolve } = Promise.withResolvers<AgentCompletionRecord | null>();
+		const timer = setTimeout(() => {
+			this.agentWaiters.delete(waiterId);
+			resolve(null);
+		}, timeoutMs);
+		this.agentWaiters.set(waiterId, {
+			pane,
+			sessionId,
+			returnOnWaitingInput,
+			resolve,
+			timer,
+		});
+
+		const eventRecord = await promise;
+		const freshAgent = this.db.getAgent(pane) ?? initialAgent;
+		const freshStatus = this.buildAgentStatusView(freshAgent);
+
+		if (eventRecord === null) {
+			const timedOutResult: WaitAgentResult = {
+				...freshStatus,
+				completed: freshStatus.completed,
+				timed_out: !freshStatus.completed,
+			};
+			if (timedOutResult.timed_out && typeof input.notify_carly === "string" && input.notify_carly.trim()) {
+				try {
+					const watchRes = await this.bridge.callRpc<{ carly_task_id?: number }>(
+						"agents.watch_carly",
+						{ pane, message: input.notify_carly.trim() },
+						{ pane, sessionId, timeoutMs: 10_000 },
+					);
+					if (typeof watchRes.carly_task_id === "number") {
+						timedOutResult.carly_task_id = watchRes.carly_task_id;
+					}
+				} catch (err) {
+					timedOutResult.notify_carly_error = err instanceof Error ? err.message : String(err);
+				}
+			}
+			return timedOutResult;
+		}
+
+		const finalView: WaitAgentResult = {
+			...freshStatus,
+			completed: eventRecord.completed,
+			result: eventRecord.result ?? freshStatus.result,
+			last_message: eventRecord.last_message ?? freshStatus.last_message,
+			delivery_error: eventRecord.delivery_error ?? freshStatus.delivery_error,
+			finished_at: eventRecord.finished_at ?? freshStatus.finished_at,
+			timed_out: false,
+		};
+		return attachOutput(finalView);
 	}
 
 	async readAgent(input: {
@@ -888,6 +1447,10 @@ export class IntercomService {
 		this.tasks.stop(pane, action);
 		if (action === "stop") {
 			this.db.markPaneClosed(pane);
+			const prevComp = this.agentCompletions.get(pane);
+			if (!prevComp?.completed) {
+				this.recordAgentCompletion(pane, sessionId, "closed", { last_message: agent.last_message });
+			}
 			this.notifyHubChanged();
 		}
 		return { ok: true, pane, action };
@@ -895,8 +1458,71 @@ export class IntercomService {
 
 	// ---- Messaging ----
 
+	private buildDeliveryView(delivery: DeliveryRecord, resolvedWaiters = 0): SendDeliveryView {
+		const target = this.db.getAgent(delivery.target_pane);
+		return {
+			delivery_id: delivery.id,
+			target_pane: delivery.target_pane,
+			target_alias: target?.alias ?? null,
+			mode: delivery.mode,
+			status: delivery.status,
+			delivery_state: toDeliverySemanticState(delivery.status),
+			attempts: delivery.attempts,
+			pushed_at: delivery.pushed_at,
+			acked_at: delivery.acked_at,
+			error: delivery.last_error,
+			transport: delivery.transport ?? (delivery.mode === "inbox_only" ? "inbox_only" : null),
+			receipt: delivery.receipt,
+			resolved_waiters: resolvedWaiters,
+			ack: toDeliveryAckInfo(delivery, resolvedWaiters),
+		};
+	}
+
+	getMessageStatus(messageId: string, requested?: SessionId): MessageStatusResult {
+		const sessionId = requested ?? null;
+		const trimmed = messageId?.trim();
+		if (!trimmed) throw new Error("message_id is required");
+		const msg = this.db.getMessage(trimmed, sessionId);
+		if (!msg) throw new Error(`Unknown message "${trimmed}" in this session`);
+		const deliveries = this.db.listDeliveriesForMessage(msg.id).map((d) => this.buildDeliveryView(d, 0));
+		const summary = summarizeDeliveries(deliveries);
+		return {
+			message_id: msg.id,
+			thread_id: msg.thread_id,
+			kind: msg.kind,
+			to_target: msg.to_target,
+			created_at: msg.created_at,
+			delivery_status: summary.delivery_status,
+			ack: summary.ack,
+			deliveries,
+		};
+	}
+
 	async sendMessage(input: SendMessageInput, requested?: SessionId): Promise<SendMessageResult> {
 		const sessionId = this.resolveSession(input.from_pane, requested);
+		const idempotencyKey =
+			typeof input.idempotency_key === "string" && input.idempotency_key.trim().length > 0
+				? input.idempotency_key.trim()
+				: undefined;
+		if (idempotencyKey) {
+			const existingId = this.db.getIdempotentMessageId(sessionId, idempotencyKey);
+			if (existingId) {
+				const existing = this.db.getMessage(existingId, sessionId);
+				if (existing) {
+					const status = this.getMessageStatus(existingId, sessionId);
+					return {
+						message_id: status.message_id,
+						thread_id: status.thread_id,
+						kind: status.kind,
+						to_target: status.to_target,
+						delivery_status: status.delivery_status,
+						ack: status.ack,
+						deduplicated: true,
+						deliveries: status.deliveries,
+					};
+				}
+			}
+		}
 		let body = input.body?.trim() ?? "";
 		let plan: ManagedPlan | undefined;
 		// Chat already supplies resolved addresses and unescapes its drafts. Only parse
@@ -993,11 +1619,14 @@ export class IntercomService {
 			meta: plan ? { ...input.meta, attachments, managed_task: { count: plan.stages.length - 1, result: plan.result } }
 				: attachments ? { ...input.meta, attachments } : input.meta,
 		});
+		if (idempotencyKey) {
+			this.db.recordIdempotencyKey(sessionId, idempotencyKey, msg.id, msg.created_at);
+		}
 		if (input.from_pane && input.in_reply_to) {
 			this.db.consumeQueuedDeliveries(input.from_pane, [input.in_reply_to], sessionId);
 		}
 
-		const deliveriesOut: SendMessageResult["deliveries"] = [];
+		const deliveriesOut: SendDeliveryView[] = [];
 
 		for (const target of targets) {
 			const resolvedMode = this.scheduler.resolveDeliveryMode(kind, pref, { threadId, target });
@@ -1027,18 +1656,16 @@ export class IntercomService {
 
 			const resolvedWaiters = this.scheduler.resolveWaiters(inboxItem, sessionId);
 			this.emitMcpEvent({ type: "inbox_message", sessionId, targetPane: target.pane, item: inboxItem });
-			if (resolvedWaiters > 0 && delivery.status !== "delivered") {
-				this.db.markDeliveriesStatus([delivery.id], "delivered");
+			if (resolvedWaiters > 0) {
+				this.db.markDeliveriesStatus([delivery.id], "delivered", {
+					error: null,
+					transport: "waiter",
+					receipt: "waiter_resolved",
+				});
 			}
 
-			deliveriesOut.push({
-				delivery_id: delivery.id,
-				target_pane: target.pane,
-				target_alias: target.alias,
-				mode: delivery.mode,
-				status: resolvedWaiters > 0 ? "delivered" : delivery.status,
-				resolved_waiters: resolvedWaiters,
-			});
+			const currentDelivery = this.db.getDelivery(delivery.id) ?? delivery;
+			deliveriesOut.push(this.buildDeliveryView(currentDelivery, resolvedWaiters));
 		}
 
 		this.emitMcpEvent({ type: "history_updated", sessionId, threadId, messageId: msg.id });
@@ -1054,16 +1681,22 @@ export class IntercomService {
 		if (pushes.length) await Promise.all(pushes);
 
 		// Report the status after the initial dispatch.
-		for (const d of deliveriesOut) {
-			const fresh = this.db.getDelivery(d.delivery_id);
-			if (fresh) d.status = fresh.status;
+		for (let i = 0; i < deliveriesOut.length; i++) {
+			const prev = deliveriesOut[i]!;
+			const fresh = this.db.getDelivery(prev.delivery_id);
+			if (fresh) {
+				deliveriesOut[i] = this.buildDeliveryView(fresh, prev.resolved_waiters);
+			}
 		}
 
+		const summary = summarizeDeliveries(deliveriesOut);
 		return {
 			message_id: msg.id,
 			thread_id: threadId,
 			kind,
 			to_target: toRaw,
+			delivery_status: summary.delivery_status,
+			ack: summary.ack,
 			deliveries: deliveriesOut,
 			...(plan ? { task: await this.tasks.start(plan, msg) } : {}),
 		};
@@ -1293,7 +1926,8 @@ export class IntercomService {
 	async updateBoardCard(input: {
 		board?: string | number;
 		caller_pane?: number | null;
-		op: "move" | "check" | "edit" | "remove";
+		op?: "move" | "check" | "edit" | "close" | "remove" | "update";
+		card?: string;
 		card_id?: string;
 		card_match?: string;
 		lane?: string;
@@ -1304,7 +1938,17 @@ export class IntercomService {
 		due?: string | false;
 		notify?: boolean;
 		from_label?: string;
-	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<{ ok: boolean; card_id: string; snapshot: BoardSnapshot }> {
+	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<{
+		ok: boolean;
+		card_id: string;
+		lane?: string;
+		done?: boolean;
+		closed?: boolean;
+		already_closed?: boolean;
+		already_in_lane?: boolean;
+		changed?: boolean;
+		snapshot: BoardSnapshot;
+	}> {
 		const spec = this.resolveBoardSpec(input.board, input.caller_pane, sessionId);
 		return this.boardQueue.run(String(spec), async () => {
 			const fresh = await this.bridge.callRpc<BoardSnapshot>(
@@ -1313,70 +1957,237 @@ export class IntercomService {
 				{ sessionId, timeoutMs: 10_000 },
 			);
 			const resolved = resolveCardInSnapshot(fresh, {
+				card: input.card,
 				card_id: input.card_id,
 				card_match: input.card_match,
 			});
 			const cardId = resolved.card.id;
+			const op = input.op ?? "update";
+			const findLane = (target: string) =>
+				fresh.lanes.find((l) => l.title === target || l.id === target);
 
-			let rpcRes: { snapshot: BoardSnapshot; moved?: boolean; checked?: boolean; edited?: boolean; removed?: boolean };
-			switch (input.op) {
-				case "move":
-					if (!input.lane) throw new Error("lane is required for op=move");
-					rpcRes = await this.bridge.callRpc("board.move", {
-						board: spec,
-						card_id: cardId,
-						lane: input.lane,
-						position: input.position,
-					}, { sessionId });
+			let finalSnap: BoardSnapshot = fresh;
+			let changed = false;
+			let alreadyClosed = false;
+			let alreadyInLane = false;
+
+			switch (op) {
+				case "move": {
+					if (!input.lane?.trim()) throw new Error("lane is required for op=move");
+					const targetLane = input.lane.trim();
+					const matchedLane = findLane(targetLane);
+					if (!matchedLane) {
+						throw new Error(`Lane "${targetLane}" not found in board "${fresh.path}".`);
+					}
+					const sameLane = resolved.laneId === matchedLane.id || resolved.laneTitle === matchedLane.title;
+					if (sameLane && input.position === undefined) {
+						alreadyInLane = true;
+					} else {
+						const rpcRes = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.move", {
+							board: spec,
+							card_id: cardId,
+							lane: targetLane,
+							position: input.position,
+						}, { sessionId });
+						if (rpcRes.snapshot) finalSnap = rpcRes.snapshot;
+						changed = true;
+					}
 					break;
-				case "check":
+				}
+				case "check": {
 					if (typeof input.done !== "boolean") throw new Error("done (boolean) is required for op=check");
-					rpcRes = await this.bridge.callRpc("board.check", {
-						board: spec,
-						card_id: cardId,
-						done: input.done,
-					}, { sessionId });
+					if (resolved.card.done !== input.done) {
+						const rpcRes = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.check", {
+							board: spec,
+							card_id: cardId,
+							done: input.done,
+						}, { sessionId });
+						if (rpcRes.snapshot) finalSnap = rpcRes.snapshot;
+						changed = true;
+					}
 					break;
-				case "edit":
-					rpcRes = await this.bridge.callRpc("board.edit", {
+				}
+				case "close": {
+					const targetLane = input.lane?.trim();
+					if (targetLane) {
+						const matchedLane = findLane(targetLane);
+						if (!matchedLane) {
+							throw new Error(`Lane "${targetLane}" not found in board "${fresh.path}".`);
+						}
+						const sameLane = resolved.laneId === matchedLane.id || resolved.laneTitle === matchedLane.title;
+						if (resolved.card.done && sameLane) {
+							alreadyClosed = true;
+						} else {
+							if (!sameLane) {
+								const moved = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.move", {
+									board: spec,
+									card_id: cardId,
+									lane: targetLane,
+									position: input.position,
+								}, { sessionId });
+								if (moved.snapshot) finalSnap = moved.snapshot;
+								changed = true;
+							}
+							const afterMove = finalSnap.lanes.flatMap((l) => l.cards).find((c) => c.id === cardId);
+							if (!afterMove?.done) {
+								const checked = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.check", {
+									board: spec,
+									card_id: cardId,
+									done: true,
+								}, { sessionId });
+								if (checked.snapshot) finalSnap = checked.snapshot;
+								changed = true;
+							}
+						}
+					} else if (resolved.card.done) {
+						alreadyClosed = true;
+					} else {
+						const checked = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.check", {
+							board: spec,
+							card_id: cardId,
+							done: true,
+						}, { sessionId });
+						if (checked.snapshot) finalSnap = checked.snapshot;
+						changed = true;
+					}
+					break;
+				}
+				case "edit": {
+					if (input.text === undefined && input.tags === undefined && input.due === undefined) {
+						throw new Error("At least one of text, tags, or due is required for op=edit");
+					}
+					const rpcRes = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.edit", {
 						board: spec,
 						card_id: cardId,
 						text: input.text,
 						tags: input.tags,
 						due: input.due,
 					}, { sessionId });
+					if (rpcRes.snapshot) finalSnap = rpcRes.snapshot;
+					changed = true;
 					break;
-				case "remove":
-					rpcRes = await this.bridge.callRpc("board.remove", {
+				}
+				case "remove": {
+					const rpcRes = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.remove", {
 						board: spec,
 						card_id: cardId,
 					}, { sessionId });
+					if (rpcRes.snapshot) finalSnap = rpcRes.snapshot;
+					changed = true;
 					break;
+				}
+				case "update": {
+					const hasEdit = input.text !== undefined || input.tags !== undefined || input.due !== undefined;
+					const hasMove = typeof input.lane === "string" && input.lane.trim().length > 0;
+					const hasCheck = typeof input.done === "boolean";
+					if (!hasEdit && !hasMove && !hasCheck) {
+						throw new Error("Specify op or at least one of text, tags, due, lane, done");
+					}
+					if (hasMove && !findLane(input.lane!.trim())) {
+						throw new Error(`Lane "${input.lane!.trim()}" not found in board "${fresh.path}".`);
+					}
+					if (hasEdit) {
+						const edited = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.edit", {
+							board: spec,
+							card_id: cardId,
+							text: input.text,
+							tags: input.tags,
+							due: input.due,
+						}, { sessionId });
+						if (edited.snapshot) finalSnap = edited.snapshot;
+						changed = true;
+					}
+					if (hasMove) {
+						const targetLane = input.lane!.trim();
+						const matchedLane = findLane(targetLane)!;
+						const sameLane = resolved.laneId === matchedLane.id || resolved.laneTitle === matchedLane.title;
+						if (!sameLane || input.position !== undefined) {
+							const moved = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.move", {
+								board: spec,
+								card_id: cardId,
+								lane: targetLane,
+								position: input.position,
+							}, { sessionId });
+							if (moved.snapshot) finalSnap = moved.snapshot;
+							changed = true;
+						} else {
+							alreadyInLane = true;
+						}
+					}
+					if (hasCheck) {
+						const currentCard = finalSnap.lanes.flatMap((l) => l.cards).find((c) => c.id === cardId);
+						if ((currentCard?.done ?? resolved.card.done) !== input.done) {
+							const checked = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.check", {
+								board: spec,
+								card_id: cardId,
+								done: input.done,
+							}, { sessionId });
+							if (checked.snapshot) finalSnap = checked.snapshot;
+							changed = true;
+						}
+					}
+					break;
+				}
+				default:
+					throw new Error(`Unknown board card op: ${String(op)}`);
 			}
 
-			if (rpcRes.snapshot) this.db.setCachedBoard(rpcRes.snapshot, sessionId);
-			if (input.notify) {
+			if (finalSnap) this.db.setCachedBoard(finalSnap, sessionId);
+			if (input.notify && changed) {
 				await this.emitBoardEvent(sessionId,
 					input.from_label ?? "board",
-					`Board ${input.op} on "${resolved.card.text}"`,
+					`Board ${op} on "${resolved.card.text}"`,
 					input.caller_pane,
 				);
 			}
 			this.notifyHubChanged();
-			return { ok: true, card_id: cardId, snapshot: rpcRes.snapshot };
+			let finalLane: string | undefined = resolved.laneTitle;
+			let finalDone: boolean | undefined = resolved.card.done;
+			if (op === "remove") {
+				finalLane = undefined;
+				finalDone = undefined;
+			} else if (finalSnap) {
+				for (const lane of finalSnap.lanes) {
+					const card = lane.cards.find((c) => c.id === cardId);
+					if (card) {
+						finalLane = lane.title || lane.id;
+						finalDone = card.done;
+						break;
+					}
+				}
+			}
+			return {
+				ok: true,
+				card_id: cardId,
+				lane: finalLane,
+				done: finalDone,
+				...(op === "close" ? { closed: true, already_closed: alreadyClosed } : {}),
+				...(alreadyInLane ? { already_in_lane: true } : {}),
+				changed,
+				snapshot: finalSnap,
+			};
 		});
 	}
 
 	async claimBoardCard(input: {
 		board?: string | number;
 		caller_pane?: number | null;
+		card?: string;
 		card_id?: string;
 		card_match?: string;
 		owner?: string;
 		lane?: string;
 		notify_to?: string;
 		from_label?: string;
-	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<{ ok: boolean; card_id: string; owner: string; tag: string; lane: string; snapshot: BoardSnapshot }> {
+	}, sessionId: SessionId = this.resolveSession(input.caller_pane)): Promise<{
+		ok: boolean;
+		card_id: string;
+		owner: string;
+		tag: string;
+		lane: string;
+		already_claimed?: boolean;
+		snapshot: BoardSnapshot;
+	}> {
 		const spec = this.resolveBoardSpec(input.board, input.caller_pane, sessionId);
 		const caller = input.caller_pane ? this.db.getAgent(input.caller_pane) : null;
 		const owner = input.owner?.trim() || caller?.alias || (input.caller_pane ? `pane-${input.caller_pane}` : "agent");
@@ -1391,22 +2202,26 @@ export class IntercomService {
 				{ sessionId, timeoutMs: 10_000 },
 			);
 			const resolved = resolveCardInSnapshot(fresh, {
+				card: input.card,
 				card_id: input.card_id,
 				card_match: input.card_match,
 			});
 			const cardId = resolved.card.id;
+			const existingOwnerTags = resolved.card.tags.filter((t) => t.startsWith("owner-") || t.startsWith("owner:"));
+			const hasExactOwner = existingOwnerTags.length === 1 && existingOwnerTags[0] === ownerTag;
 			const nextTags = resolved.card.tags.filter((t) => !t.startsWith("owner-") && !t.startsWith("owner:"));
 			nextTags.push(ownerTag);
 
-			await this.bridge.callRpc("board.edit", {
-				board: spec,
-				card_id: cardId,
-				tags: nextTags,
-			}, { sessionId });
-
-			// Resolve destination lane: explicit input, else match localized Doing / 进行中 / In Progress.
-			let resolvedLane = input.lane?.trim() || "";
-			if (!resolvedLane) {
+			// Resolve destination lane: explicit input (validated), else match localized Doing / 进行中 / In Progress.
+			const explicitLane = input.lane?.trim() || "";
+			let resolvedLane = explicitLane;
+			if (explicitLane) {
+				const found = fresh.lanes.find((l) => l.title === explicitLane || l.id === explicitLane);
+				if (!found) {
+					throw new Error(`Lane "${explicitLane}" not found in board "${fresh.path}".`);
+				}
+				resolvedLane = found.title || found.id;
+			} else {
 				const doingCandidates: Record<string, true> = {
 					doing: true,
 					"in progress": true,
@@ -1418,37 +2233,54 @@ export class IntercomService {
 				resolvedLane = matchLane?.title ?? resolved.laneTitle;
 			}
 
-			let finalSnap: BoardSnapshot;
 			const hasTargetLane = fresh.lanes.some((l) => l.title === resolvedLane || l.id === resolvedLane);
-			if (hasTargetLane && resolved.laneTitle !== resolvedLane) {
+			const needsMove = hasTargetLane && resolved.laneTitle !== resolvedLane && resolved.laneId !== resolvedLane;
+			if (hasExactOwner && !needsMove) {
+				this.db.setCachedBoard(fresh, sessionId);
+				return { cardId, cardText: resolved.card.text, resolvedLane, finalSnap: fresh, alreadyClaimed: true };
+			}
+
+			let finalSnap: BoardSnapshot = fresh;
+			if (!hasExactOwner) {
+				const edited = await this.bridge.callRpc<{ snapshot?: BoardSnapshot }>("board.edit", {
+					board: spec,
+					card_id: cardId,
+					tags: nextTags,
+				}, { sessionId });
+				if (edited.snapshot) finalSnap = edited.snapshot;
+			}
+
+			if (needsMove) {
 				const moved = await this.bridge.callRpc<{ snapshot: BoardSnapshot }>("board.move", {
 					board: spec,
 					card_id: cardId,
 					lane: resolvedLane,
 				}, { sessionId });
 				finalSnap = moved.snapshot;
-			} else {
-				finalSnap = await this.bridge.callRpc<BoardSnapshot>("board.read", { board: spec, rows: 500 });
+			} else if (!finalSnap || finalSnap === fresh) {
+				finalSnap = await this.bridge.callRpc<BoardSnapshot>("board.read", { board: spec, rows: 500 }, { sessionId });
 			}
 			this.db.setCachedBoard(finalSnap, sessionId);
 			this.notifyHubChanged();
-			return { cardId, cardText: resolved.card.text, resolvedLane, finalSnap };
+			return { cardId, cardText: resolved.card.text, resolvedLane, finalSnap, alreadyClaimed: false };
 		});
 
-		if (input.notify_to) {
-			await this.sendMessage({
-				from_pane: input.caller_pane ?? null,
-				from_label: input.from_label ?? owner,
-				to: input.notify_to,
-				kind: "handoff",
-				body: `Claimed board card "${result.cardText}" (${ownerTag}, lane:${result.resolvedLane}).`,
-			}, sessionId);
-		} else {
-			await this.emitBoardEvent(sessionId,
-				input.from_label ?? owner,
-				`Claimed "${result.cardText}" -> ${result.resolvedLane} (${ownerTag})`,
-				input.caller_pane,
-			);
+		if (!result.alreadyClaimed) {
+			if (input.notify_to) {
+				await this.sendMessage({
+					from_pane: input.caller_pane ?? null,
+					from_label: input.from_label ?? owner,
+					to: input.notify_to,
+					kind: "handoff",
+					body: `Claimed board card "${result.cardText}" (${ownerTag}, lane:${result.resolvedLane}).`,
+				}, sessionId);
+			} else {
+				await this.emitBoardEvent(sessionId,
+					input.from_label ?? owner,
+					`Claimed "${result.cardText}" -> ${result.resolvedLane} (${ownerTag})`,
+					input.caller_pane,
+				);
+			}
 		}
 
 		return {
@@ -1457,6 +2289,7 @@ export class IntercomService {
 			owner,
 			tag: ownerTag,
 			lane: result.resolvedLane,
+			already_claimed: result.alreadyClaimed,
 			snapshot: result.finalSnap,
 		};
 	}

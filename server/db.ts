@@ -152,10 +152,20 @@ export class IntercomDb {
 				status TEXT NOT NULL,
 				attempts INTEGER NOT NULL DEFAULT 0,
 				last_error TEXT,
+				transport TEXT,
+				receipt TEXT,
 				pushed_at INTEGER,
 				acked_at INTEGER,
 				created_at INTEGER NOT NULL,
 				FOREIGN KEY(message_id) REFERENCES messages(id)
+			);
+
+			CREATE TABLE IF NOT EXISTS message_idempotency (
+				session_key TEXT NOT NULL,
+				idempotency_key TEXT NOT NULL,
+				message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+				created_at INTEGER NOT NULL,
+				PRIMARY KEY (session_key, idempotency_key)
 			);
 
 			CREATE INDEX IF NOT EXISTS idx_deliveries_target_status
@@ -226,13 +236,20 @@ export class IntercomDb {
 				              WHERE sibling.message_id = stalled.message_id
 				                AND sibling.target_pane <> stalled.target_pane AND sibling.mode = 'push_now')`);
 		}
-		// Additive columns for omp IRC mesh integration (safe on existing DBs).
+		// Additive columns for omp IRC mesh integration and delivery receipts (safe on existing DBs).
 		const agentCols = this.sqlite.query<{ name: string }, []>("PRAGMA table_info(agents)").all();
 		if (!agentCols.some((c) => c.name === "origin")) {
 			this.sqlite.exec("ALTER TABLE agents ADD COLUMN origin TEXT;");
 		}
 		if (!agentCols.some((c) => c.name === "mesh_pid")) {
 			this.sqlite.exec("ALTER TABLE agents ADD COLUMN mesh_pid INTEGER;");
+		}
+		const deliveryCols = this.sqlite.query<{ name: string }, []>("PRAGMA table_info(deliveries)").all();
+		if (!deliveryCols.some((c) => c.name === "transport")) {
+			this.sqlite.exec("ALTER TABLE deliveries ADD COLUMN transport TEXT;");
+		}
+		if (!deliveryCols.some((c) => c.name === "receipt")) {
+			this.sqlite.exec("ALTER TABLE deliveries ADD COLUMN receipt TEXT;");
 		}
 		this.sqlite.exec("CREATE INDEX IF NOT EXISTS idx_agents_mesh_pid ON agents(mesh_pid);");
 		// Liveness must be re-established by Tern after a restart. Keep placement and lineage.
@@ -996,11 +1013,7 @@ export class IntercomDb {
 		return this.getDelivery(id)!;
 	}
 
-	getDelivery(id: number): DeliveryRecord | null {
-		const row = this.sqlite
-			.query<Record<string, unknown>, [number]>("SELECT * FROM deliveries WHERE id = ?")
-			.get(id);
-		if (!row) return null;
+	private mapDelivery(row: Record<string, unknown>): DeliveryRecord {
 		return {
 			id: Number(row.id),
 			message_id: String(row.message_id),
@@ -1009,16 +1022,90 @@ export class IntercomDb {
 			status: row.status as DeliveryStatus,
 			attempts: Number(row.attempts ?? 0),
 			last_error: (row.last_error as string | null) ?? null,
+			transport: (row.transport as string | null) ?? null,
+			receipt: (row.receipt as string | null) ?? null,
 			pushed_at: row.pushed_at === null || row.pushed_at === undefined ? null : Number(row.pushed_at),
 			acked_at: row.acked_at === null || row.acked_at === undefined ? null : Number(row.acked_at),
 			created_at: Number(row.created_at ?? 0),
 		};
 	}
 
+	getDelivery(id: number): DeliveryRecord | null {
+		const row = this.sqlite
+			.query<Record<string, unknown>, [number]>("SELECT * FROM deliveries WHERE id = ?")
+			.get(id);
+		if (!row) return null;
+		return this.mapDelivery(row);
+	}
+
+	listDeliveriesForMessage(messageId: string): DeliveryRecord[] {
+		const rows = this.sqlite
+			.query<Record<string, unknown>, [string]>("SELECT * FROM deliveries WHERE message_id = ? ORDER BY id ASC")
+			.all(messageId);
+		return rows.map((row) => this.mapDelivery(row));
+	}
+
+	getMessage(messageId: string, sessionId: SessionId = null): MessageRecord | null {
+		const row = this.sqlite
+			.query<Record<string, unknown>, [string, SessionId]>(
+				`SELECT m.* FROM messages m
+				 JOIN threads t ON t.id = m.thread_id
+				 WHERE m.id = ? AND t.session_id IS ?`,
+			)
+			.get(messageId, sessionId);
+		if (!row) return null;
+		let meta: Record<string, unknown> = {};
+		try {
+			meta = JSON.parse(String(row.meta_json ?? "{}")) as Record<string, unknown>;
+		} catch {
+			meta = {};
+		}
+		return {
+			id: String(row.id),
+			thread_id: String(row.thread_id),
+			in_reply_to: (row.in_reply_to as string | null) ?? null,
+			from_pane: row.from_pane === null || row.from_pane === undefined ? null : Number(row.from_pane),
+			from_label: String(row.from_label ?? ""),
+			to_target: String(row.to_target ?? ""),
+			kind: row.kind as MessageKind,
+			body: String(row.body ?? ""),
+			meta,
+			created_at: Number(row.created_at ?? 0),
+		};
+	}
+
+	private sessionKey(sessionId: SessionId): string {
+		return sessionId === null ? "legacy" : `session:${sessionId}`;
+	}
+
+	getIdempotentMessageId(sessionId: SessionId, key: string): string | null {
+		const row = this.sqlite
+			.query<{ message_id: string }, [string, string]>(
+				"SELECT message_id FROM message_idempotency WHERE session_key = ? AND idempotency_key = ?",
+			)
+			.get(this.sessionKey(sessionId), key);
+		return row?.message_id ?? null;
+	}
+
+	recordIdempotencyKey(sessionId: SessionId, key: string, messageId: string, now = Date.now()): void {
+		this.sqlite
+			.query(
+				`INSERT OR IGNORE INTO message_idempotency (session_key, idempotency_key, message_id, created_at)
+				 VALUES (?, ?, ?, ?)`,
+			)
+			.run(this.sessionKey(sessionId), key, messageId, now);
+	}
+
 	markDeliveriesStatus(
 		ids: number[],
 		status: DeliveryStatus,
-		extra: { error?: string | null; incrementAttempts?: boolean; pushedAt?: number | null } = {},
+		extra: {
+			error?: string | null;
+			incrementAttempts?: boolean;
+			pushedAt?: number | null;
+			transport?: string | null;
+			receipt?: string | null;
+		} = {},
 	): void {
 		if (ids.length === 0) return;
 		const stmt = this.sqlite.query(
@@ -1026,6 +1113,8 @@ export class IntercomDb {
 				status = ?,
 				attempts = attempts + ?,
 				last_error = CASE WHEN ? THEN ? ELSE last_error END,
+				transport = CASE WHEN ? THEN ? ELSE transport END,
+				receipt = CASE WHEN ? THEN ? ELSE receipt END,
 				pushed_at = COALESCE(?, pushed_at)
 			 WHERE id = ? AND status <> 'acked'`,
 		);
@@ -1036,6 +1125,10 @@ export class IntercomDb {
 					extra.incrementAttempts ? 1 : 0,
 					extra.error !== undefined ? 1 : 0,
 					extra.error ?? null,
+					extra.transport !== undefined ? 1 : 0,
+					extra.transport ?? null,
+					extra.receipt !== undefined ? 1 : 0,
+					extra.receipt ?? null,
 					extra.pushedAt ?? null,
 					id,
 				);

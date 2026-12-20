@@ -117,6 +117,8 @@ export interface MeshDeliveryOutcome {
 	delivered?: boolean;
 	error?: string;
 	terminal?: boolean;
+	transport?: string;
+	receipt?: string;
 }
 
 export type MeshDeliveryHook = (args: {
@@ -311,11 +313,15 @@ export class DeliveryScheduler {
 		return { mode: "push_now", skipPushBecauseWaiter: false };
 	}
 
-	private delivered(pane: number, batch: InFlightBatch): void {
+	private delivered(pane: number, batch: InFlightBatch, extra: { transport?: string | null; receipt?: string | null } = {}): void {
 		clearTimeout(batch.timer);
 		this.inFlight.delete(pane);
 		this.clearRetry(pane);
-		this.db.markDeliveriesStatus(batch.deliveryIds, "delivered", { error: null });
+		this.db.markDeliveriesStatus(batch.deliveryIds, "delivered", {
+			error: null,
+			...(extra.transport !== undefined ? { transport: extra.transport } : {}),
+			...(extra.receipt !== undefined ? { receipt: extra.receipt } : {}),
+		});
 		this.onChange();
 		if (batch.pending) void this.flushPane(pane, { sessionId: batch.sessionId });
 	}
@@ -428,16 +434,21 @@ export class DeliveryScheduler {
 				const meshRes = await this.meshDeliver({ target: agent, items: eligible, digest, sessionId });
 				if (meshRes.handled) {
 					if (this.inFlight.get(pane) !== batch) return 0;
+					const meshTransport = meshRes.transport ?? "omp_irc";
 					if (meshRes.delivered) {
 						if (activity.newly_active_threads > 0 && activity.max_rowid > 0) {
 							this.db.markActivityNoticed(pane, sessionId, activity.max_rowid);
 						}
-						this.delivered(pane, batch);
+						this.delivered(pane, batch, { transport: meshTransport, receipt: meshRes.receipt ?? "injected" });
 						return eligible.length;
 					}
 					this.inFlight.delete(pane);
 					const errMsg = meshRes.error || "omp IRC delivery failed";
-					this.db.markDeliveriesStatus(deliveryIds, meshRes.terminal ? "failed" : "queued", { error: errMsg });
+					this.db.markDeliveriesStatus(deliveryIds, meshRes.terminal ? "failed" : "queued", {
+						error: errMsg,
+						transport: meshTransport,
+						receipt: meshRes.receipt ?? "failed",
+					});
 					if (!meshRes.terminal) {
 						this.scheduleRetry(pane, sessionId);
 					} else {
@@ -450,7 +461,11 @@ export class DeliveryScheduler {
 				if (this.inFlight.get(pane) !== batch) return 0;
 				this.inFlight.delete(pane);
 				const errMsg = err instanceof Error ? err.message : String(err);
-				this.db.markDeliveriesStatus(deliveryIds, "queued", { error: errMsg });
+				this.db.markDeliveriesStatus(deliveryIds, "queued", {
+					error: errMsg,
+					transport: "omp_irc",
+					receipt: "error",
+				});
 				this.scheduleRetry(pane, sessionId);
 				this.onChange();
 				return 0;
@@ -461,15 +476,19 @@ export class DeliveryScheduler {
 		if (agent.origin === "omp_external") {
 			if (this.inFlight.get(pane) !== batch) return 0;
 			this.inFlight.delete(pane);
-			this.db.markDeliveriesStatus(deliveryIds, "failed", { error: "omp IRC mesh is unavailable for external omp peer" });
+			this.db.markDeliveriesStatus(deliveryIds, "failed", {
+				error: "omp IRC mesh is unavailable for external omp peer",
+				transport: "omp_irc",
+				receipt: "unavailable",
+			});
 			this.clearRetry(pane);
 			this.onChange();
 			return 0;
 		}
 
-		let askRes: { status?: string; delivered?: boolean; error?: string | null } | undefined;
+		let askRes: { status?: string; delivered?: boolean; transport?: string; error?: string | null } | undefined;
 		try {
-			askRes = await this.bridge.callRpc<{ status?: string; delivered?: boolean; error?: string | null }>(
+			askRes = await this.bridge.callRpc<{ status?: string; delivered?: boolean; transport?: string; error?: string | null }>(
 				"agents.ask",
 				{ pane, text: digest },
 				{ pane, sessionId, timeoutMs: 10_000 },
@@ -482,7 +501,11 @@ export class DeliveryScheduler {
 			const isGone = code === "AGENT_EXITED" || /not found|no agent|exited|closed/i.test(message);
 			const pending = code === "PROMPT_PENDING" || /pending prompt|待处理的提示词/i.test(message);
 			// A prompt can leave Tern's slot mid-turn, without an idle state change.
-			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", { error: message });
+			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", {
+				error: message,
+				transport: "agents_ask",
+				receipt: isGone ? "exited" : pending ? "busy" : code || "error",
+			});
 			if (!isGone && (pending || code === "NOT_READY")) {
 				this.scheduleRetry(pane, sessionId);
 			} else {
@@ -493,11 +516,17 @@ export class DeliveryScheduler {
 		}
 
 		if (this.inFlight.get(pane) !== batch) return 0;
+		const askTransport = typeof askRes?.transport === "string" && askRes.transport ? askRes.transport : "agents_ask";
+		const askReceipt = typeof askRes?.status === "string" && askRes.status ? askRes.status : "accepted";
 		if (askRes?.status === "busy" || askRes?.status === "exited") {
 			this.inFlight.delete(pane);
 			const isGone = askRes.status === "exited";
 			const message = askRes.error || (isGone ? "agent has exited" : "agent already has a pending prompt");
-			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", { error: message });
+			this.db.markDeliveriesStatus(deliveryIds, isGone ? "failed" : "queued", {
+				error: message,
+				transport: askTransport,
+				receipt: askReceipt,
+			});
 			if (!isGone) {
 				this.scheduleRetry(pane, sessionId);
 			} else {
@@ -511,10 +540,16 @@ export class DeliveryScheduler {
 		}
 		if (batch.working) {
 			// Already working: Tern can accept the prompt without another state transition.
-			this.delivered(pane, batch);
+			this.delivered(pane, batch, { transport: askTransport, receipt: askReceipt });
 		} else {
+			// Record admission transport/receipt while holding the pane until work starts.
+			this.db.markDeliveriesStatus(deliveryIds, "pushing", {
+				error: null,
+				transport: askTransport,
+				receipt: askReceipt,
+			});
 			// An idle submission holds the pane until work starts, even if the turn is too short to observe.
-			batch.timer = setTimeout(() => this.delivered(pane, batch), this.inFlightTtlMs);
+			batch.timer = setTimeout(() => this.delivered(pane, batch, { transport: askTransport, receipt: askReceipt }), this.inFlightTtlMs);
 		}
 		return eligible.length;
 	}

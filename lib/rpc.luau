@@ -430,12 +430,35 @@ function M.dispatch(
 		end
 		local new_pane: number = res
 
+		local carly_task_id: number? = nil
+		local notify_carly_error: string? = nil
+		if type(params.notify_carly) == "string" and util.trim(params.notify_carly) ~= "" then
+			local notify_msg = util.trim(params.notify_carly)
+			local ok_watch, watch_res = pcall(function()
+				local handle = cx.agents:get(new_pane)
+				return handle:tocarly("finished", notify_msg)
+			end)
+			if ok_watch and type(watch_res) == "number" then
+				carly_task_id = watch_res
+			else
+				notify_carly_error = if not ok_watch
+					then tostring(watch_res)
+					else "tocarly did not return a numeric task id"
+			end
+		end
+
 		local function scoped_payload(payload: { [string]: any }): { [string]: any }
 			if target ~= nil then
 				payload.session_id = target
 			end
 			if restore_error ~= nil then
 				payload.restore_error = restore_error
+			end
+			if carly_task_id ~= nil then
+				payload.carly_task_id = carly_task_id
+			end
+			if notify_carly_error ~= nil then
+				payload.notify_carly_error = notify_carly_error
 			end
 			return payload
 		end
@@ -638,6 +661,34 @@ function M.dispatch(
 			last_message = last_msg,
 			screen = screen_text,
 		})
+		return
+	end
+
+	if method == "agents.watch_carly" then
+		local pane = params.pane
+		local message = params.message
+		if type(pane) ~= "number" and type(pane) ~= "string" then
+			reply(false, make_err("INVALID_PARAMS", "agents.watch_carly requires pane"))
+			return
+		end
+		if type(message) ~= "string" or util.trim(message) == "" then
+			reply(false, make_err("INVALID_PARAMS", "agents.watch_carly requires non-empty message"))
+			return
+		end
+		local trimmed = util.trim(message)
+		local ok_watch, task_id = pcall(function()
+			local handle = cx.agents:get(pane)
+			return handle:tocarly("finished", trimmed)
+		end)
+		if not ok_watch then
+			reply(false, make_err(map_error_code(tostring(task_id)), tostring(task_id)))
+			return
+		end
+		if type(task_id) ~= "number" then
+			reply(false, make_err("RPC_ERROR", "tocarly did not return a numeric task id"))
+			return
+		end
+		reply(true, { ok = true, pane = pane, carly_task_id = task_id })
 		return
 	end
 
