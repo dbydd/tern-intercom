@@ -379,4 +379,81 @@ test("moving a chat block isolates drafts and restores them on return after relo
 	chat.reconcile(restored, { session_id = 7, history_revision = 2, agents = hub.agents, messages = {} }, { session_changed = true })
 	assert(restored.target == A and restored.drafts[tostring(A)].text == "keep me")
 end)
+
+test("explicit @carly completion, delivery, and reply UI work without fake agents", function()
+	local _, trace, view, key, event, editor = setup(nil)
+	key("paste", "hi @car")
+	local choices = view().layer.c[1].c
+	local names = {}
+	for _, choice in ipairs(choices) do table.insert(names, choice.c[1].p.text) end
+	assert(table.find(names, "@carly"))
+	key("tab")
+	assert(string.find(editor().text, "@carly ", 1, true) ~= nil)
+	key("enter")
+	local sent = trace.sent[1]
+	assert(sent.to == "carly" and sent.targets == nil and sent.delivery == nil)
+	assert(sent.body == "hi @carly ")
+	trace.done(true)
+
+	local carly_msg = { id = "cm1", thread_id = "carly-thread", from_pane = nil, from_label = "carly", to_target = "human", body = "Need details" }
+	local screen = view(80, true, { agents = hub.agents, messages = { carly_msg } })
+	local message = screen.main.c[2].c[1]
+	assert(message.p.author == "Carly → You")
+	local can_reply = false
+	for _, action in ipairs(message.p.actions) do
+		if action.act == "reply=cm1" then can_reply = true end
+	end
+	assert(can_reply)
+	event({ ev = "action", act = "reply", value = "cm1" })
+	key("paste", "details")
+	key("enter")
+	local reply = trace.sent[2]
+	assert(reply.to == "carly" and reply.kind == "reply" and reply.in_reply_to == "cm1" and reply.thread_id == "carly-thread")
+end)
+
+test("@carly handles dedupe, multiple mentions, CJK, escaped/email, and @all combo", function()
+	local roster = { agents = {
+		{ pane = A, alias = "left", state = "working" },
+		{ pane = B, alias = "right", state = "idle" },
+		{ pane = 42, alias = "大笨龙", state = "idle" },
+	}, messages = {} }
+	local _, trace, view, key, _, editor = setup(nil, roster)
+
+	key("paste", "hi @carly @carly")
+	key("enter")
+	assert(#trace.sent == 1 and trace.sent[1].to == "carly" and trace.sent[1].body == "hi @carly @carly")
+	trace.done(true)
+
+	key("paste", "@carly @left @carly")
+	key("enter")
+	local p = trace.sent[2]
+	assert(p.to == nil and #p.targets == 2 and p.targets[1] == A and p.targets[2] == "carly")
+	trace.done(true)
+
+	key("paste", "@all @carly ping")
+	key("enter")
+	p = trace.sent[3]
+	assert(p.to == nil and #p.targets == 2 and p.targets[1] == "@all" and p.targets[2] == "carly")
+	trace.done(true)
+
+	key("paste", "@carly，@大笨龙看")
+	key("enter")
+	p = trace.sent[4]
+	assert(#p.targets == 2 and p.targets[1] == "carly" and p.targets[2] == 42)
+	trace.done(true)
+
+	key("paste", "keep \\@carly and user@example.org")
+	key("enter")
+	p = trace.sent[5]
+	assert(p.to == "@note" and p.delivery == "inbox_only" and p.body == "keep @carly and user@example.org")
+	trace.done(true)
+
+	-- normal note without any agents still works
+	local empty = { agents = {}, messages = {} }
+	local _, trace2, _, key2 = setup(nil, empty)
+	key2("paste", "just a note")
+	key2("enter")
+	assert(trace2.sent[1].to == "@note" and trace2.sent[1].delivery == "inbox_only")
+end)
+
 print(string.format("chat_view_spec: %d passed", ok_count))

@@ -41,6 +41,7 @@ local THREAD = "main.head.thread"
 local FIELD = "dock.composer"
 local ALL = "@all"
 local NOTE = "@note"
+local CARLY = "carly"
 local DISMISS = "tern-intercom://dismiss-chat"
 local EMPTY: { Record } = {}
 
@@ -60,9 +61,18 @@ local function agent_for(hub: Record?, address: Address?): Record?
 	return nil
 end
 
+local function is_carly_address(address: Address?): boolean
+	return type(address) == "string" and string.lower(address) == CARLY
+end
+
+local function carly_name(): string
+	return i18n.t("common.carly", nil, "Carly")
+end
+
 local function display(hub: Record?, address: Address?): string
 	if address == ALL or address == "*" or address == "all" then return i18n.t("common.everyone", nil, "Everyone") end
 	if address == NOTE then return i18n.t("common.note", nil, "Note") end
+	if is_carly_address(address) then return carly_name() end
 	local a = agent_for(hub, address)
 	if a then return util.agent_display_name(a) end
 	if type(address) == "string" and not string.match(address, "^%d+$") and not string.match(address, "^pane:%d+$") then
@@ -77,6 +87,8 @@ local function sender(hub: Record?, m: Record): string
 		if a then return util.agent_display_name(a) end
 	elseif m.from_label == "human" then
 		return i18n.t("common.you", nil, "You")
+	elseif m.from_label == "carly" or m.meta and m.meta.carly_sender == true then
+		return carly_name()
 	end
 	return display(nil, m.from_label)
 end
@@ -202,8 +214,10 @@ function M.reconcile(state: ChatState, hub: Record, change: ScopeChange?)
 	-- The 30-message preview is not a deletion signal. An older live thread remains replyable.
 	for address, d in pairs(state.drafts) do
 		if d.reply then
-			local peer = agent_for(hub, d.reply.pane or tonumber(address))
-			if cleared or not peer or peer.state == "exited" then
+			local peer_address = d.reply.pane or tonumber(address)
+			local peer = agent_for(hub, peer_address)
+			local carly_reply = is_carly_address(peer_address) or (peer_address == nil and is_carly_address(address))
+			if cleared or (not carly_reply and (not peer or peer.state == "exited")) then
 				d.reply = nil
 			else
 				for _, m in ipairs(messages(hub)) do
@@ -256,9 +270,10 @@ local function mention_token(text: string, first: number, hub: Record?): string
 		end
 	end
 	local token = string.gsub(string.sub(text, first, last), "%.+$", "")
-	if hub and ascii_end >= first and ascii_end < last and not agent_for(hub, token) then
+	if ascii_end >= first and ascii_end < last and not agent_for(hub, token) then
 		local prefix = string.gsub(string.sub(text, first, ascii_end), "%.+$", "")
-		if prefix == "all" or agent_for(hub, prefix) then return prefix end
+		local lower = string.lower(prefix)
+		if lower == "all" or lower == CARLY or agent_for(hub, prefix) then return prefix end
 	end
 	return token
 end
@@ -307,19 +322,24 @@ local function route(d: Draft, hub: Record?, fallback: Address?): Record
 		local stop = start + #token
 		local a = if token ~= "" then agent_for(hub, token) else nil
 		local broadcast = token == "all"
+		local carly = token ~= "" and string.lower(token) == CARLY
 		if broadcast then r.all = true
+		elseif carly then
+			r.carly = true
+			if not table.find(r.names, carly_name()) then table.insert(r.names, carly_name()) end
 		elseif a then
 			if not table.find(r.panes, a.pane) then
 				table.insert(r.panes, a.pane)
 				table.insert(r.names, util.agent_display_name(a))
 			end
 		elseif token ~= "" then r.invalid = "@" .. token end
-		if broadcast or a or token ~= "" then
+		local matched = broadcast or carly or a
+		if matched or token ~= "" then
 			local from = offset + units(string.sub(d.text, last + 1, start - 1), start - 1 - last)
 			offset, last = from + 1 + units(token, #token), stop
-			table.insert(r.decor, { from = from, to = offset, s = if broadcast or a then "accent" else "warning" })
+			table.insert(r.decor, { from = from, to = offset, s = if matched then "accent" else "warning" })
 		end
-		if not d.dismissed and d.cursor >= start and d.cursor <= stop and not (d.cursor == stop and (a or broadcast)) then
+		if not d.dismissed and d.cursor >= start and d.cursor <= stop and not (d.cursor == stop and matched) then
 			local prefix = string.lower(string.sub(d.text, start + 1, d.cursor))
 			r.first, r.last = start - 1, stop
 			for _, peer in ipairs(agents(hub)) do
@@ -329,18 +349,21 @@ local function route(d: Draft, hub: Record?, fallback: Address?): Record
 				end
 			end
 			if #agents(hub) > 0 and string.sub("all", 1, #prefix) == prefix then table.insert(r.options, "all") end
+			if string.sub(CARLY, 1, #prefix) == prefix then table.insert(r.options, CARLY) end
 		end
 	end
-	if r.all then r.label = i18n.t("common.everyone", nil, "Everyone")
-	elseif #r.panes > 0 then r.label = table.concat(r.names, ", ")
+	if r.all then
+		r.label = if r.carly then i18n.t("common.everyone", nil, "Everyone") .. ", " .. carly_name() else i18n.t("common.everyone", nil, "Everyone")
+	elseif #r.panes > 0 or r.carly then r.label = table.concat(r.names, ", ")
 	elseif not r.invalid and fallback ~= nil then
 		local a = agent_for(hub, fallback)
-		if a then r.to, r.label, r.via_fallback = a.pane, util.agent_display_name(a), true end
+		if a then r.to, r.label, r.via_fallback = a.pane, util.agent_display_name(a), true
+		elseif is_carly_address(fallback) then r.to, r.label, r.via_fallback, r.carly = CARLY, carly_name(), true, true end
 	end
 	if not r.invalid and r.label == nil then
 		r.note, r.to, r.label = true, NOTE, i18n.t("chat.note_recipient", nil, "Note · no notify")
 	end
-	r.valid = not r.invalid and (r.note == true or #agents(hub) > 0)
+	r.valid = not r.invalid and (r.note == true or r.carly == true or #agents(hub) > 0)
 	return r
 end
 
@@ -395,9 +418,25 @@ local function send(state: ChatState, hub: Record?, effects: ChatEffects): boole
 	end
 	local raw_text, reply = d.text, d.reply
 	local body = unescape_mentions(raw_text)
+	local targets: { Address }? = nil
+	local to: Address? = nil
+	if r.all and r.carly then
+		targets = { ALL, CARLY }
+	elseif r.all then
+		to = ALL
+	elseif #r.panes > 0 and r.carly then
+		targets = table.clone(r.panes)
+		table.insert(targets :: { Address }, CARLY)
+	elseif #r.panes > 0 then
+		targets = r.panes
+	elseif r.carly then
+		to = CARLY
+	else
+		to = r.to
+	end
 	d.sending, d.error = true, nil
 	effects.send_message({
-		to = if r.all then ALL else r.to, targets = if not r.all and #r.panes > 0 then r.panes else nil,
+		to = to, targets = targets,
 		meta = if #d.images > 0 then { attachments = d.images } else nil,
 		body = body, human = true, from_label = "human",
 		kind = if reply then "reply" elseif r.note then "fyi" else "request",
@@ -520,7 +559,8 @@ local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, 
 		}) }))
 	end
 	local actions: { Record } = {}
-	if type(m.from_pane) == "number" and agent_for(hub, m.from_pane) and m.from_alive ~= false then
+	local from_carly = m.from_label == "carly" or (m.meta and m.meta.carly_sender == true)
+	if (type(m.from_pane) == "number" and agent_for(hub, m.from_pane) and m.from_alive ~= false) or from_carly then
 		table.insert(actions, { act = "reply=" .. m.id, icon = "send", title = i18n.t("chat.reply_to", { name = author }, "Reply to {name}") })
 	end
 	if not state.thread then
@@ -726,8 +766,10 @@ function M.on_event(state: ChatState, ev: any, hub: Record?, effects: ChatEffect
 		else
 			local m = find_message(hub, ev.value)
 			if not m then return end
-			if ev.act == "reply" and type(m.from_pane) == "number" and agent_for(hub, m.from_pane) and m.from_alive ~= false then
-				M.set_compose_target(state, { target = m.from_pane, label = sender(hub, m) })
+			local from_carly = m.from_label == "carly" or (m.meta and m.meta.carly_sender == true)
+			if ev.act == "reply" and ((type(m.from_pane) == "number" and agent_for(hub, m.from_pane) and m.from_alive ~= false) or from_carly) then
+				local target = if from_carly then CARLY else m.from_pane
+				M.set_compose_target(state, { target = target, label = sender(hub, m) })
 				state.thread = m.thread_id
 				draft(state).reply = {
 					id = m.id,
