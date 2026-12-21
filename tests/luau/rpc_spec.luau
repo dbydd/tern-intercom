@@ -1154,7 +1154,7 @@ test("carly.ask rejects invalid params, wrong sessions and native failures befor
 	local cx_fail, log_fail = make_mock_cx({ current_session = 4, carly_ask_err = "carly unavailable" })
 	rpc.dispatch(cx_fail, "carly.ask", carly_ask_params({ message_id = "carly_fail_retry" }), hooks, function(ok, err)
 		assert_true(not ok, "native ask failure rejected")
-		assert_eq(err.code, "RPC_ERROR", "native ask failure code")
+		assert_eq(err.code, "CARLY_UNAVAILABLE", "native ask failure code")
 		assert_true(string.find(tostring(err.message), "carly unavailable", 1, true) ~= nil, "failure message kept")
 	end)
 	assert_eq(#log_fail.carly_asked, 1, "native ask attempted once")

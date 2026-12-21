@@ -97,7 +97,7 @@ Commands:
   agents [--refresh]                               List live Tern agents (omp + ACP)
   register [--alias A] [--role R] [--pane N] [--parent <alias|id|none>]
   send '<body>' [--result inline|handle]              Post body-only with inline @mentions/@task(...)
-  send <target|@all> <message...> [--kind K] [--delivery D] [--thread T] [--human]
+  send <target|@all|@carly> <message...> [--kind K] [--delivery D] [--thread T] [--reply-to ID] [--human]
   inbox [--pane N] [--all]                         Show inbox messages
   activity [--pane N] [--only-unnoticed]           Show unread shared blackboard threads
   mark-read [<msg_id...>] [--thread T] [--all] [--pane N]
@@ -216,7 +216,7 @@ async function main(): Promise<void> {
 			const target = bodyOnly ? undefined : positionals[1];
 			const body = bodyOnly ? positionals[1] : positionals.slice(2).join(" ");
 			if (!body || (!bodyOnly && !target)) {
-				throw new Error("Usage: send '<body with @mentions/@task(prompt)>' [--result inline|handle] or send <target|@all> <message...>");
+				throw new Error("Usage: send '<body with @mentions/@task(prompt)>' [--result inline|handle] or send <target|@all|@carly> <message...>");
 			}
 			const res = await apiCall("POST", "/api/messages/send", {
 				to: target,

@@ -29,7 +29,7 @@ interface PendingRpc {
 
 export class WindowBridgeError extends Error {
 	readonly code: string;
-	constructor(code: string, message: string) {
+	constructor(code: string, message: string, readonly notSent = false) {
 		super(message);
 		this.name = "WindowBridgeError";
 		this.code = code;
@@ -363,7 +363,7 @@ export class WindowBridge {
 			clearTimeout(timer);
 			this.pending.delete(id);
 			this.removeConnection(conn.connId);
-			reject(new WindowBridgeError("WINDOW_DISCONNECTED", `Failed to send RPC ${method} to window ${conn.windowId}`));
+			reject(new WindowBridgeError("WINDOW_DISCONNECTED", `Failed to send RPC ${method} to window ${conn.windowId}`, true));
 		}
 		return promise;
 	}

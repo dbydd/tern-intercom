@@ -29,7 +29,10 @@ import type {
 	SessionId,
 	BoardDiscoveryRow,
 	BoardSnapshot,
+	CarlyDeliveryRecord,
+	CarlyRequestSource,
 	DeliveryAckInfo,
+	DeliveryMode,
 	DeliveryPreference,
 	DeliveryRecord,
 	DeliverySemanticState,
@@ -84,8 +87,8 @@ export interface SendMessageInput {
 }
 
 export interface SendDeliveryView {
-	delivery_id: number;
-	target_pane: number;
+	delivery_id: number | string;
+	target_pane: number | null;
 	target_alias: string | null;
 	mode: string;
 	status: string;
@@ -846,6 +849,7 @@ export class IntercomService {
 		const sessionId = payload.session_id ?? rows.find(a => a.pane === payload.focused_pane || a.focused)?.session ?? null;
 		if (sessionId !== null && !isSessionId(sessionId)) throw new Error("Invalid window session");
 		this.bridge.updateSync(payload, sessionId);
+		void this.scheduler.flushCarly(sessionId);
 		if (payload.agents) {
 			this.syncAgents(windowId, rows);
 			const syncedSessions = new Set<SessionId>();
@@ -944,6 +948,7 @@ export class IntercomService {
 			}
 			case "focus": {
 				this.bridge.noteWindowActivity(ev.conn_id, { pane, current, session: session ?? current, activeAt: ev.at ?? Date.now() });
+				if (current !== undefined) void this.scheduler.flushCarly(current);
 				if (pane !== undefined) this.tasks.adopt(pane);
 				this.notifyHubChanged();
 				break;
@@ -1478,6 +1483,22 @@ export class IntercomService {
 		};
 	}
 
+	private buildCarlyDeliveryView(delivery: CarlyDeliveryRecord): SendDeliveryView {
+		const acked = delivery.acked_at !== null;
+		const status = acked ? "acked" : delivery.pushed_at !== null ? "delivered" : "queued";
+		const transport = delivery.pushed_at !== null ? "carly.ask" : null;
+		const receipt = delivery.pushed_at !== null ? "queued_in_window" : null;
+		return {
+			delivery_id: `carly:${delivery.message_id}`, target_pane: null, target_alias: "carly",
+			mode: delivery.mode, status, delivery_state: toDeliverySemanticState(status),
+			attempts: delivery.attempts,
+			pushed_at: delivery.pushed_at, acked_at: delivery.acked_at, error: delivery.last_error,
+			transport, receipt, resolved_waiters: 0,
+			ack: { acked, acked_at: delivery.acked_at, state: acked ? "acked" : status === "delivered" ? "delivered" : "pending",
+				transport, receipt, resolved_waiters: 0 },
+		};
+	}
+
 	getMessageStatus(messageId: string, requested?: SessionId): MessageStatusResult {
 		const sessionId = requested ?? null;
 		const trimmed = messageId?.trim();
@@ -1485,6 +1506,8 @@ export class IntercomService {
 		const msg = this.db.getMessage(trimmed, sessionId);
 		if (!msg) throw new Error(`Unknown message "${trimmed}" in this session`);
 		const deliveries = this.db.listDeliveriesForMessage(msg.id).map((d) => this.buildDeliveryView(d, 0));
+		const carly = this.db.getCarlyDelivery(msg.id, sessionId);
+		if (carly) deliveries.push(this.buildCarlyDeliveryView(carly));
 		const summary = summarizeDeliveries(deliveries);
 		return {
 			message_id: msg.id,
@@ -1498,7 +1521,23 @@ export class IntercomService {
 		};
 	}
 
-	async sendMessage(input: SendMessageInput, requested?: SessionId): Promise<SendMessageResult> {
+	async replyAsCarly(messageId: string, body: string, sessionId: SessionId): Promise<SendMessageResult> {
+		const request = this.db.getMessage(messageId, sessionId);
+		const delivery = this.db.getCarlyDelivery(messageId, sessionId);
+		if (!request || !delivery) throw new Error("Unknown Carly request in this session");
+		if (delivery.reply_message_id) return { ...this.getMessageStatus(delivery.reply_message_id, sessionId), deduplicated: true };
+		const sender = request.from_pane === null ? null : this.db.getAgent(request.from_pane);
+		const canDeliver = sender?.alive && sender.state !== "exited" && sender.session_id === sessionId;
+		return this.sendMessage({
+			to: canDeliver ? sender.pane : "@note",
+			body, kind: "reply", thread_id: request.thread_id, in_reply_to: request.id,
+		}, sessionId, "carly", request.id);
+	}
+
+	async sendMessage(
+		input: SendMessageInput, requested?: SessionId,
+		source?: CarlyRequestSource | "carly", carlyReplyTo?: string,
+	): Promise<SendMessageResult> {
 		const sessionId = this.resolveSession(input.from_pane, requested);
 		const idempotencyKey =
 			typeof input.idempotency_key === "string" && input.idempotency_key.trim().length > 0
@@ -1525,6 +1564,10 @@ export class IntercomService {
 		}
 		let body = input.body?.trim() ?? "";
 		let plan: ManagedPlan | undefined;
+		const replyTo = input.in_reply_to ? this.db.getMessage(input.in_reply_to, sessionId) : null;
+		if (source === "carly" && !carlyReplyTo && replyTo && this.db.getCarlyDelivery(replyTo.id, sessionId)) {
+			throw new Error("Use Carly reply to answer the original requester");
+		}
 		// Chat already supplies resolved addresses and unescapes its drafts. Only parse
 		// unaddressed posts, never explicit sends, forwarded results or generated replies.
 		if (input.to === undefined && input.targets === undefined) {
@@ -1535,13 +1578,14 @@ export class IntercomService {
 			if (post.stages.length > 1) {
 				plan = this.tasks.prepare(input, sessionId, post.stages, handles);
 				input = { ...input, to: "@note", kind: "fyi" };
+			} else if (first.carly) {
+				input = { ...input, targets: first.targets === "@all" ? ["@all", "@carly"] : [...first.targets, "@carly"] };
 			} else if (first.targets === "@all") {
 				input = { ...input, to: "@all" };
 			} else if (first.targets.length) {
 				input = { ...input, targets: first.targets };
 			} else {
-				const replyTo = input.in_reply_to && this.db.messageSender(input.in_reply_to, sessionId);
-				input = { ...input, to: replyTo || "@note" };
+				input = { ...input, to: replyTo?.meta.carly_sender === true ? "@carly" : replyTo?.from_pane ?? "@note" };
 			}
 		}
 		if (input.task !== undefined && !plan) throw new Error("task options require an unaddressed post with @task(prompt)");
@@ -1562,11 +1606,10 @@ export class IntercomService {
 
 		// Determine sender label.
 		const senderAgent = input.from_pane ? this.db.getAgent(input.from_pane) : null;
-		const fromLabel =
-			input.from_label?.trim() ||
-			senderAgent?.alias ||
+		const fromLabel = source === "carly" ? "carly" :
+			input.from_label?.trim() || senderAgent?.alias ||
 			(input.from_pane ? `pane:${input.from_pane}` : input.human ? "human" : "system");
-
+		let toCarly = false;
 		let targets: AgentRecord[];
 		let toRaw: string;
 		if (input.targets !== undefined) {
@@ -1575,53 +1618,70 @@ export class IntercomService {
 			}
 			// Resolve every addressee before writing the message or advancing its thread.
 			const byPane = new Map<number, AgentRecord>();
+			toCarly = input.targets.includes("@carly");
+			const broadcast = toCarly && input.targets.includes("@all");
+			if (broadcast) {
+				for (const agent of this.db.listAgents({ aliveOnly: true, sessionId })) {
+					if (agent.pane !== input.from_pane) byPane.set(agent.pane, agent);
+				}
+			}
 			for (const address of input.targets) {
+				if (address === "@carly" || (broadcast && address === "@all")) continue;
 				const agent = typeof address === "number" ? this.db.getAgent(address)
 					: typeof address === "string" && address !== "@all" ? this.db.getAgentByAlias(address.trim(), sessionId) : null;
 				if (!agent?.alive || agent.session_id !== sessionId || agent.state === "exited") throw new Error("Unknown or offline recipient: " + address);
 				byPane.set(agent.pane, agent);
 			}
 			targets = [...byPane.values()];
-			toRaw = targets.map(a => a.alias || String(a.pane)).join(", ");
+			const labels = broadcast ? ["@all"] : targets.map(a => a.alias || String(a.pane));
+			if (toCarly) labels.push("@carly");
+			toRaw = labels.join(", ");
 		} else {
 			if (typeof input.to !== "number" && typeof input.to !== "string") throw new Error("to is required");
 			toRaw = String(input.to).trim();
 			if (!toRaw) throw new Error("to is required");
-			if (toRaw === "@note") {
+			if (toRaw === "@note" || toRaw === "@carly") {
+				toCarly = toRaw === "@carly";
 				targets = [];
 			} else if (toRaw === "@all" || toRaw === "all" || toRaw === "*") {
-				targets = this.db
-					.listAgents({ aliveOnly: true, sessionId })
-					.filter((a) => input.from_pane === undefined || input.from_pane === null || a.pane !== input.from_pane);
+				targets = this.db.listAgents({ aliveOnly: true, sessionId }).filter(a => a.pane !== input.from_pane);
 			} else {
 				const resolved = this.db.resolveAgent(input.to, sessionId);
 				if (!resolved?.alive || resolved.state === "exited") throw new Error("Unknown or offline recipient: " + toRaw);
 				targets = [resolved];
 			}
 		}
+		if (toCarly && source === "carly") throw new Error("Carly cannot send to herself");
+		if (carlyReplyTo && toRaw === "@note") toRaw = replyTo?.from_label || "human";
 		const kind: MessageKind = input.kind ?? (toRaw === "@note" ? "fyi" : input.in_reply_to ? "reply" : "request");
+		const carlyMode: DeliveryMode = pref === "inbox_only" || (pref === "auto" && (kind === "fyi" || kind === "board_event"))
+			? "inbox_only" : pref === "push_when_idle" ? "push_when_idle" : "push_now";
+		const carlySource = senderAgent
+			? senderAgent.origin === "mcp_external" || senderAgent.origin === "omp_external" ? "external" : "agent"
+			: source === "chat" ? "chat" : "external";
 		// Resolve or create thread.
-		const replyThread = input.in_reply_to ? this.db.messageThread(input.in_reply_to, sessionId) : undefined;
+		const replyThread = replyTo?.thread_id;
 		if (input.in_reply_to && (!replyThread || (input.thread_id && input.thread_id.trim() !== replyThread))) {
 			throw new Error("Reply must refer to a message in the same session and thread");
 		}
 		const threadId = input.thread_id?.trim() || replyThread || makeId("thr");
-		this.db.ensureThread(threadId, body.slice(0, 80), Date.now(), sessionId);
-
-		const msg = this.db.createMessage({
-			thread_id: threadId,
-			in_reply_to: input.in_reply_to ?? null,
-			from_pane: input.from_pane ?? null,
-			from_label: fromLabel,
-			to_target: toRaw,
-			kind,
-			body,
-			meta: plan ? { ...input.meta, attachments, managed_task: { count: plan.stages.length - 1, result: plan.result } }
-				: attachments ? { ...input.meta, attachments } : input.meta,
-		});
-		if (idempotencyKey) {
-			this.db.recordIdempotencyKey(sessionId, idempotencyKey, msg.id, msg.created_at);
-		}
+		const meta = { ...input.meta };
+		delete meta.carly_sender;
+		if (source === "carly") meta.carly_sender = true;
+		if (attachments) meta.attachments = attachments;
+		if (plan) meta.managed_task = { count: plan.stages.length - 1, result: plan.result };
+		const msg = this.db.sqlite.transaction(() => {
+			this.db.ensureThread(threadId, body.slice(0, 80), Date.now(), sessionId);
+			const message = this.db.createMessage({
+				thread_id: threadId, in_reply_to: input.in_reply_to ?? null,
+				from_pane: input.from_pane ?? null, from_label: fromLabel,
+				to_target: toRaw, kind, body, meta,
+			});
+			if (toCarly) this.db.createCarlyDelivery(message.id, carlyMode, carlySource);
+			if (carlyReplyTo) this.db.recordCarlyReply(carlyReplyTo, message);
+			if (idempotencyKey) this.db.recordIdempotencyKey(sessionId, idempotencyKey, message.id, message.created_at);
+			return message;
+		})();
 		if (input.from_pane && input.in_reply_to) {
 			this.db.consumeQueuedDeliveries(input.from_pane, [input.in_reply_to], sessionId);
 		}
@@ -1674,21 +1734,24 @@ export class IntercomService {
 		// Targets are unique. A slow pane must not delay the other recipients.
 		const pushes: Promise<number>[] = [];
 		for (const d of deliveriesOut) {
-			if (d.status === "queued" && d.mode !== "inbox_only") {
+			if (d.target_pane !== null && d.status === "queued" && d.mode !== "inbox_only") {
 				pushes.push(this.scheduler.flushPane(d.target_pane, { sessionId }));
 			}
 		}
+		if (toCarly && carlyMode !== "inbox_only") pushes.push(this.scheduler.flushCarly(sessionId));
 		if (pushes.length) await Promise.all(pushes);
 
 		// Report the status after the initial dispatch.
 		for (let i = 0; i < deliveriesOut.length; i++) {
 			const prev = deliveriesOut[i]!;
-			const fresh = this.db.getDelivery(prev.delivery_id);
+			const fresh = typeof prev.delivery_id === "number" ? this.db.getDelivery(prev.delivery_id) : null;
 			if (fresh) {
 				deliveriesOut[i] = this.buildDeliveryView(fresh, prev.resolved_waiters);
 			}
 		}
 
+		const carly = toCarly ? this.db.getCarlyDelivery(msg.id, sessionId) : null;
+		if (carly) deliveriesOut.push(this.buildCarlyDeliveryView(carly));
 		const summary = summarizeDeliveries(deliveriesOut);
 		return {
 			message_id: msg.id,

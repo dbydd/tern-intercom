@@ -7,6 +7,8 @@ import type {
 	AgentSyncRow,
 	AgentTransport,
 	BoardSnapshot,
+	CarlyDeliveryRecord,
+	CarlyRequestSource,
 	DeliveryMode,
 	DeliveryRecord,
 	DeliveryStatus,
@@ -123,6 +125,20 @@ export class IntercomDb {
 				created_at INTEGER NOT NULL,
 				FOREIGN KEY(thread_id) REFERENCES threads(id)
 			);
+
+			CREATE TABLE IF NOT EXISTS carly_deliveries (
+				message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+				source TEXT NOT NULL,
+				mode TEXT NOT NULL,
+				dispatch_started_at INTEGER,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				pushed_at INTEGER,
+				last_error TEXT,
+				reply_message_id TEXT,
+				acked_at INTEGER
+			);
+			CREATE INDEX IF NOT EXISTS idx_carly_pending ON carly_deliveries(message_id)
+				WHERE mode <> 'inbox_only' AND dispatch_started_at IS NULL AND acked_at IS NULL;
 
 			CREATE TABLE IF NOT EXISTS managed_posts (
 				message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -996,6 +1012,55 @@ export class IntercomDb {
 		};
 	}
 
+	createCarlyDelivery(messageId: string, mode: DeliveryMode, source: CarlyRequestSource): void {
+		this.sqlite.query("INSERT INTO carly_deliveries (message_id, mode, source) VALUES (?, ?, ?)")
+			.run(messageId, mode, source);
+	}
+
+	getCarlyDelivery(messageId: string, sessionId: SessionId): CarlyDeliveryRecord | null {
+		return this.sqlite.query<CarlyDeliveryRecord, [string, SessionId]>(`
+			SELECT c.* FROM carly_deliveries c JOIN messages m ON m.id = c.message_id
+			JOIN threads t ON t.id = m.thread_id WHERE c.message_id = ? AND t.session_id IS ?
+		`).get(messageId, sessionId);
+	}
+
+	listCarlyInbox(sessionId: SessionId, opts: { unread_only?: boolean; thread_id?: string; limit?: number } = {}) {
+		const limit = opts.limit ?? 50;
+		if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error("Inbox limit must be an integer from 1 to 200");
+		const rows = this.sqlite.query<CarlyDeliveryRecord & Omit<MessageRecord, "id" | "meta">, [SessionId, string | null, string | null, boolean, number]>(`
+			SELECT c.*, m.thread_id, m.in_reply_to, m.from_pane, m.from_label, m.to_target, m.kind, m.body, m.created_at
+			FROM carly_deliveries c JOIN messages m ON m.id = c.message_id JOIN threads t ON t.id = m.thread_id
+			WHERE t.session_id IS ? AND (? IS NULL OR m.thread_id = ?) AND (NOT ? OR c.acked_at IS NULL)
+			ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?
+		`).all(sessionId, opts.thread_id ?? null, opts.thread_id ?? null, opts.unread_only !== false, limit);
+		return rows;
+	}
+
+	claimNextCarlyMessage(sessionId: number, now = Date.now()): { message_id: string; source: CarlyRequestSource } | null {
+		return this.sqlite.query<{ message_id: string; source: CarlyRequestSource }, [number, number]>(`
+			UPDATE carly_deliveries SET dispatch_started_at = ?, attempts = attempts + 1, last_error = NULL WHERE message_id = (
+				SELECT c.message_id FROM carly_deliveries c JOIN messages m ON m.id = c.message_id
+				JOIN threads t ON t.id = m.thread_id WHERE t.session_id IS ? AND c.mode <> 'inbox_only'
+				AND c.dispatch_started_at IS NULL AND c.acked_at IS NULL ORDER BY m.created_at, m.rowid LIMIT 1
+			) RETURNING message_id, source
+		`).get(now, sessionId);
+	}
+
+	finishCarlyDispatch(messageId: string, result: { queued: true } | { error: string; retry: boolean }, now = Date.now()): void {
+		if ("queued" in result) {
+			this.sqlite.query("UPDATE carly_deliveries SET pushed_at = ?, last_error = NULL WHERE message_id = ?").run(now, messageId);
+		} else {
+			this.sqlite.query(`UPDATE carly_deliveries SET last_error = ?,
+				dispatch_started_at = CASE WHEN ? THEN NULL ELSE dispatch_started_at END WHERE message_id = ?`)
+				.run(result.error, result.retry, messageId);
+		}
+	}
+
+	recordCarlyReply(messageId: string, reply: MessageRecord): void {
+		this.sqlite.query("UPDATE carly_deliveries SET reply_message_id = ?, acked_at = ?, last_error = NULL WHERE message_id = ?")
+			.run(reply.id, reply.created_at, messageId);
+	}
+
 	createDelivery(
 		messageId: string,
 		targetPane: number,
@@ -1329,12 +1394,6 @@ export class IntercomDb {
 		return rows.map((r) => this.mapInbox(r));
 	}
 
-	messageSender(messageId: string, sessionId: SessionId): number | null {
-		return this.sqlite.query<{ from_pane: number | null }, [string, SessionId]>(
-			"SELECT m.from_pane FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND t.session_id IS ?",
-		).get(messageId, sessionId)?.from_pane ?? null;
-	}
-
 	messageThread(messageId: string, sessionId: SessionId): string | undefined {
 		return this.sqlite.query<{ thread_id: string }, [string, SessionId]>(
 			"SELECT m.thread_id FROM messages m JOIN threads t ON t.id = m.thread_id WHERE m.id = ? AND t.session_id IS ?",
@@ -1450,9 +1509,12 @@ export class IntercomDb {
 			SELECT m.id, m.thread_id, m.in_reply_to, m.from_pane, m.from_label, m.to_target, m.kind,
 				CASE WHEN m.from_pane IS NOT NULL THEN COALESCE(a.alive, 0) END AS from_alive,
 				${body} AS body, m.created_at, m.meta_json,
-				COALESCE((SELECT d.status FROM deliveries d WHERE d.message_id = m.id ORDER BY d.id DESC LIMIT 1), 'none') AS delivery_status
+				COALESCE((SELECT d.status FROM deliveries d WHERE d.message_id = m.id ORDER BY d.id DESC LIMIT 1),
+					CASE WHEN c.acked_at IS NOT NULL THEN 'acked' WHEN c.pushed_at IS NOT NULL THEN 'delivered'
+					WHEN c.message_id IS NOT NULL THEN 'queued' ELSE 'none' END) AS delivery_status
 			FROM messages m JOIN threads t ON t.id = m.thread_id
 			LEFT JOIN agents a ON a.pane = m.from_pane AND a.session_id IS t.session_id
+			LEFT JOIN carly_deliveries c ON c.message_id = m.id
 			WHERE ${where.join(" AND ")} ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`).all(...params, limit);
 		return rows.map(({ meta_json, from_alive, ...message }) => ({
 			from_alive: from_alive === null ? null : Boolean(from_alive),
@@ -1766,8 +1828,13 @@ export class IntercomDb {
 
 		const recentMsgs = this.readMessages(sessionId, 30, true);
 
-		let queuedTotal = 0;
-		let unreadTotal = 0;
+		const carly = this.sqlite.query<{ unread: number; queued: number | null }, [SessionId]>(`
+			SELECT COUNT(*) AS unread, SUM(c.mode <> 'inbox_only' AND c.dispatch_started_at IS NULL) AS queued
+			FROM carly_deliveries c JOIN messages m ON m.id = c.message_id JOIN threads t ON t.id = m.thread_id
+			WHERE t.session_id IS ? AND c.acked_at IS NULL AND c.pushed_at IS NULL
+		`).get(sessionId)!;
+		let queuedTotal = carly.queued ?? 0;
+		let unreadTotal = carly.unread;
 		let working = 0;
 		let idle = 0;
 		let waiting = 0;

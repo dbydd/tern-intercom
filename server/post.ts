@@ -4,6 +4,7 @@ export interface PostStage {
 	prompt?: string;
 	text: string;
 	targets: number[] | "@all";
+	carly?: true;
 }
 
 type Handle = Pick<AgentRecord, "pane" | "alias">;
@@ -64,10 +65,14 @@ export function parsePost(body: string, agents: readonly Handle[]): { body: stri
 		if (!name) continue;
 		const match = (token: string) => agents.find(a => a.alias === token || String(a.pane) === token);
 		let agent = match(name);
-		if (!agent && name !== "all") {
-			// Preserve @left看 and @all看, but never guess a shorter Chinese alias.
+		if (!agent && name !== "all" && name !== "carly") {
+			// Keep ASCII handles followed by CJK prose, but never guess a shorter Chinese alias.
 			const ascii = asciiPrefix.exec(name)?.[0].replace(/\.+$/, "");
-			if (ascii && ascii !== name && (ascii === "all" || (agent = match(ascii)))) name = ascii;
+			if (ascii && ascii !== name && (ascii === "all" || ascii === "carly" || (agent = match(ascii)))) name = ascii;
+		}
+		if (name === "carly") {
+			stage.carly = true;
+			continue;
 		}
 		if (name === "all") {
 			stage.targets = "@all";

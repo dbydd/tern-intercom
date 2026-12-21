@@ -404,7 +404,7 @@ export class ManagedTasks {
 		try {
 			const stage = run.stages[run.step]!;
 			const last = run.step === run.stages.length - 1;
-			const targets = stage.targets;
+			const targets = stage.carly && stage.targets !== "@all" ? [...stage.targets, "@carly"] : stage.targets;
 			if (last || targets.length) {
 				let body = run.stages[0]!.text;
 				for (let i = 1; i <= run.step; i++) body += this.output(run, i) + run.stages[i]!.text;

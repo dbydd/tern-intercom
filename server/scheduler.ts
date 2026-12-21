@@ -135,11 +135,14 @@ export type MeshDeliveryHook = (args: {
 export function formatOmpIrcBody(items: InboxItem[], opts: { includeSender?: boolean } = {}): string {
 	return items
 		.map((item) => {
-			const prefix = opts.includeSender ? `[${item.from_label} | ${item.thread_id}]\n` : "";
+			const carly = item.meta.carly_sender === true;
+			const prefix = carly ? `[Carly | ${item.thread_id} | ${item.message_id}]\n`
+				: opts.includeSender ? `[${item.from_label} | ${item.thread_id}]\n` : "";
+			const reply = carly ? `Reply in the same thread with intercom_send(in_reply_to="${item.message_id}", to="@carly", body="...").` : "";
 			const attachments = (item.meta.attachments ?? []).map(
 				(a, i) => `[Attachment ${i + 1} (${a.mime}, ${a.width}x${a.height}): ${a.path}]`,
 			);
-			return [prefix + item.body, ...attachments].filter(Boolean).join("\n");
+			return [prefix + item.body, ...attachments, reply].filter(Boolean).join("\n");
 		})
 		.join("\n---\n");
 }
@@ -150,6 +153,7 @@ export class DeliveryScheduler {
 	private readonly onChange: () => void;
 	private meshDeliver?: MeshDeliveryHook;
 	private readonly inFlight = new Map<number, InFlightBatch>();
+	private readonly carlyInFlight = new Map<number, object>();
 	private readonly retryTimers = new Map<number, { sessionId: SessionId; timer: Timer }>();
 	private readonly retryBackoffMs = new Map<number, number>();
 	private readonly waiters = new Map<string, ReplyWaiter>();
@@ -204,6 +208,10 @@ export class DeliveryScheduler {
 	}
 
 	cancel(scope: { sessionId?: SessionId; pane?: number } = {}): void {
+		if (scope.pane === undefined) {
+			if (scope.sessionId === undefined) this.carlyInFlight.clear();
+			else if (scope.sessionId !== null) this.carlyInFlight.delete(scope.sessionId);
+		}
 		for (const [pane, batch] of this.inFlight) {
 			if (scope.sessionId !== undefined && batch.sessionId !== scope.sessionId) continue;
 			if (scope.pane !== undefined && pane !== scope.pane) continue;
@@ -373,6 +381,46 @@ export class DeliveryScheduler {
 		return digest;
 	}
 
+	async flushCarly(sessionId: SessionId): Promise<number> {
+		if (sessionId === null || this.carlyInFlight.has(sessionId)) return 0;
+		const run = {};
+		this.carlyInFlight.set(sessionId, run);
+		let pushed = 0;
+		try {
+			while (this.carlyInFlight.get(sessionId) === run && !this.db.getSettings(sessionId).auto_push_paused) {
+				const connection = this.bridge.selectConnection(undefined, sessionId);
+				if (!connection) break;
+				const claim = this.db.claimNextCarlyMessage(sessionId);
+				if (!claim) break;
+				const msg = this.db.getMessage(claim.message_id, sessionId)!;
+				try {
+					const result = await this.bridge.callRpc<{ queued?: boolean }>("carly.ask", {
+						message_id: msg.id, thread_id: msg.thread_id, body: msg.body,
+						from_label: msg.from_label, from_pane: msg.from_pane, source: claim.source,
+					}, { sessionId, connection, timeoutMs: 5_000 });
+					if (this.carlyInFlight.get(sessionId) !== run) break;
+					if (result?.queued !== true) throw new Error("Window did not confirm Carly enqueue");
+					this.db.finishCarlyDispatch(msg.id, { queued: true });
+					pushed++;
+					this.onChange();
+				} catch (err) {
+					if (this.carlyInFlight.get(sessionId) !== run) break;
+					// A timeout/disconnect after sending is ambiguous. Keep the inbox item but
+					// don't auto-replay it into a second window that may start another turn.
+					const retry = err instanceof WindowBridgeError && (err.notSent || [
+						"SESSION_MISMATCH", "SESSION_UNAVAILABLE", "NO_WINDOW_CX", "UNKNOWN_METHOD", "CARLY_UNAVAILABLE",
+					].includes(err.code));
+					this.db.finishCarlyDispatch(msg.id, { error: err instanceof Error ? err.message : String(err), retry });
+					this.onChange();
+					break;
+				}
+			}
+			return pushed;
+		} finally {
+			if (this.carlyInFlight.get(sessionId) === run) this.carlyInFlight.delete(sessionId);
+		}
+	}
+
 	async flushAll(sessionId: SessionId, opts: { force?: boolean } = {}): Promise<number> {
 		const agents = this.db.listAgents({ aliveOnly: true, sessionId });
 		let pushedCount = 0;
@@ -381,7 +429,7 @@ export class DeliveryScheduler {
 				pushedCount += await this.flushPane(agent.pane, { ...opts, sessionId });
 			}
 		}
-		return pushedCount;
+		return pushedCount + await this.flushCarly(sessionId);
 	}
 
 	async flushPane(pane: number, opts: { sessionId?: SessionId; force?: boolean } = {}): Promise<number> {

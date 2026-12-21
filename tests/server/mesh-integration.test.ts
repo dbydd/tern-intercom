@@ -449,7 +449,9 @@ describe("omp IRC mesh constraints & upper-layer integration", () => {
 			// First attempt got typed `busy`, so scheduler queued and retried!
 			expect(toAcp.deliveries[0]?.status).toBe("queued");
 			await Bun.sleep(100);
-			const retried = db.getDelivery(toAcp.deliveries[0]!.delivery_id);
+			const deliveryId = toAcp.deliveries[0]!.delivery_id;
+			if (typeof deliveryId !== "number") throw new Error("Expected a numeric agent delivery id");
+			const retried = db.getDelivery(deliveryId);
 			expect(retried?.status).toBe("delivered");
 			expect(win.sentRpcs.filter((r) => r.params.pane === acpPane).length).toBe(2);
 		} finally {

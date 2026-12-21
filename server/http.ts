@@ -345,10 +345,28 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					return json({ ok: true, ...service.clearHistory(sessionId) });
 				}
 
-				if (method === "POST" && path === "/api/messages/send") {
+				if (method === "POST" && path === "/api/carly/reply") {
+					const body = await readJsonBody(req);
+					if (typeof body.message_id !== "string" || typeof body.body !== "string" || !body.body.trim()) {
+						throw new Error("Carly reply requires message_id and body");
+					}
+					return json({ ok: true, ...await service.replyAsCarly(body.message_id, body.body, sessionId) });
+				}
+
+				if (method === "GET" && path === "/api/carly/inbox") {
+					const messages = db.listCarlyInbox(sessionId, {
+						thread_id: url.searchParams.get("thread_id") ?? undefined,
+						unread_only: url.searchParams.get("unread_only") !== "0",
+						limit: url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : undefined,
+					});
+					return json({ ok: true, count: messages.length, messages });
+				}
+
+				if (method === "POST" && (path === "/api/messages/send" || path === "/api/carly/send")) {
 					const body = await readJsonBody<Record<string, unknown>>(req);
+					const fromCarly = path === "/api/carly/send";
 					const res = await service.sendMessage({
-						from_pane: headerPane ?? (typeof body.from_pane === "number" ? body.from_pane : null),
+						from_pane: fromCarly ? null : headerPane ?? (typeof body.from_pane === "number" ? body.from_pane : null),
 						from_label: typeof body.from_label === "string" ? body.from_label : undefined,
 						to: body.to as number | string,
 						targets: body.targets as (number | string)[] | undefined,
@@ -361,7 +379,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						in_reply_to: typeof body.in_reply_to === "string" ? body.in_reply_to : undefined,
 						idempotency_key: typeof body.idempotency_key === "string" ? body.idempotency_key : undefined,
 						human: body.human === true,
-					}, sessionId);
+					}, sessionId, fromCarly ? "carly" : req.headers.has("x-intercom-block") ? "chat" : undefined);
 					return json({ ok: true, ...res });
 				}
 

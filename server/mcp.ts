@@ -147,15 +147,15 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_send",
-		description: "Write to the session's shared message board. Usually supply only body: @alias, @42 or @all notify peers. No mention means a silent note, or a reply to the original sender with in_reply_to. Escape with \\@; email stays literal. @task(prompt) starts a parked child; only success advances to later tasks and mentions. Example: 首先是@task(查原因)，然后是@task(修复)，@reviewer 注意一下。 Explicit to or targets bypass parsing. All posts are visible in intercom_history.",
+		description: "Write to the session's shared message board. Usually supply only body: @alias, @42 or @all notify agents; explicit @carly addresses Carly separately. No mention means a silent note, or a reply to the original sender (including Carly) with in_reply_to. Escape with \\@; email stays literal. @task(prompt) starts a parked child; only success advances to later tasks and mentions. Example: 首先是@task(查原因)，然后是@task(修复)，@reviewer 注意一下。 Explicit to or targets bypass parsing. All posts are visible in intercom_history.",
 		inputSchema: {
 			type: "object",
 			required: ["body"],
 			properties: {
-				to: { type: ["number", "string"], description: "Explicit literal target (pane id, alias or @all); never parsed for inline mentions. Use to or targets, never both." },
-				targets: { type: "array", items: { type: ["integer", "string"] }, description: "Explicit literal aliases or numeric pane IDs for one shared message. Never parsed for inline mentions." },
+				to: { type: ["number", "string"], description: "Explicit literal target (pane id, alias, @all, @note or @carly); never parsed for inline mentions. Use to or targets, never both." },
+				targets: { type: "array", items: { type: ["integer", "string"] }, description: "Explicit pane IDs, aliases or @carly for one shared message; ['@all','@carly'] addresses both. Never parsed for inline mentions." },
 				meta: { type: "object", properties: { attachments: { type: "array", maxItems: 8, items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] }, description: "Forward images by managed attachment id from inbox." } } },
-				body: { type: "string", description: "Message text. Body-only posts may contain inline @alias/@paneNumber/@all mentions and @task(prompt) spawns." },
+				body: { type: "string", description: "Message text. Body-only posts may contain inline @alias/@paneNumber/@all/@carly mentions and @task(prompt) spawns." },
 				task: {
 					type: "object",
 					description: "Options for @task(...) spawns in a body-only post.",

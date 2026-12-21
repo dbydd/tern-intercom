@@ -14,6 +14,19 @@ export type MessageKind = "request" | "reply" | "fyi" | "handoff" | "board_event
 export type DeliveryPreference = "auto" | "push_when_idle" | "push_now" | "inbox_only";
 export type DeliveryMode = "push_when_idle" | "push_now" | "inbox_only";
 export type DeliveryStatus = "queued" | "pushing" | "delivered" | "acked" | "failed";
+export type CarlyRequestSource = "chat" | "agent" | "external";
+
+export interface CarlyDeliveryRecord {
+	message_id: string;
+	source: CarlyRequestSource;
+	mode: DeliveryMode;
+	dispatch_started_at: number | null;
+	attempts: number;
+	pushed_at: number | null;
+	last_error: string | null;
+	reply_message_id: string | null;
+	acked_at: number | null;
+}
 export type DeliverySemanticState = "accepted" | "delivered" | "failed";
 export type MessageDeliverySummaryStatus = "accepted" | "delivered" | "partial" | "failed";
 export type AgentCompletionResult = "done" | "failed" | "exited" | "closed" | "waiting_input" | "session_ended";
@@ -36,8 +49,8 @@ export interface MessageAckSummary {
 	failed_count: number;
 	acked_at: number | null;
 	receipts: Array<{
-		delivery_id: number;
-		target_pane: number;
+		delivery_id: number | string;
+		target_pane: number | null;
 		target_alias: string | null;
 		delivery_state: DeliverySemanticState;
 		status: DeliveryStatus;
@@ -209,7 +222,7 @@ export interface InboxItem {
 	target_pane: number;
 	kind: MessageKind;
 	body: string;
-	meta: { attachments?: Attachment[] };
+	meta: { attachments?: Attachment[]; carly_sender?: true };
 	mode: DeliveryMode;
 	status: DeliveryStatus;
 	created_at: number;
@@ -305,7 +318,7 @@ export interface HubMessageSummary {
 	to_target: string;
 	kind: MessageKind;
 	body: string;
-	meta: { attachments?: Attachment[] };
+	meta: { attachments?: Attachment[]; carly_sender?: true };
 	delivery_status: DeliveryStatus | "none";
 	created_at: number;
 }

@@ -1065,6 +1065,12 @@ local function get_hub_agents(): { { [string]: any } }
 	return {}
 end
 
+local function message_reply_target(m: { [string]: any }): (number | string)?
+	if type(m.meta) == "table" and m.meta.carly_sender == true then return "@carly" end
+	if type(m.from_pane) == "number" and m.from_alive ~= false then return m.from_pane end
+	return nil
+end
+
 local function get_hub_messages(): { { [string]: any } }
 	local hub = current_hub()
 	if hub ~= nil and type(hub.messages) == "table" then
@@ -1188,6 +1194,7 @@ end
 local function flow_quick_send(cx: WindowCx)
 	local scope_session = observe_current_session(cx)
 	local items = build_agent_pick_items(cx, true)
+	table.insert(items, { label = "@carly", icon = "sparkle", target = "@carly", display = "Carly" })
 	cx:pick({
 		items = items,
 		placeholder = i18n.t("flow.pick_send", nil, "Send message to…"),
@@ -2421,7 +2428,7 @@ tern.chrome.widget("messages", {
 			local msg_id = tostring(m.id or tostring(i))
 			local thread_id = tostring(m.thread_id or "")
 			local row_actions: { WidgetCardButton }? = nil
-			if thread_id ~= "" and type(m.from_pane) == "number" and m.from_alive ~= false then
+			if thread_id ~= "" and message_reply_target(m) ~= nil then
 				row_actions = {
 					{ id = "reply", label = i18n.t("common.reply", nil, "Reply") },
 				}
@@ -2575,8 +2582,8 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: WindowCx): boolean?
 		local msg_id = string.match(ev.row, "^msg:(.+)$")
 		if msg_id and ev.act == "reply" then
 			for _, m in ipairs(get_hub_messages()) do
-				if tostring(m.id) == msg_id and type(m.from_pane) == "number" and m.from_alive ~= false then
-					local target = m.from_pane
+				local target = message_reply_target(m)
+				if tostring(m.id) == msg_id and target ~= nil then
 					local label = tostring(m.from_label or target)
 					local thread_id = if type(m.thread_id) == "string" and m.thread_id ~= "" then m.thread_id else nil
 					prompt_send_to_target(cx, target, label, thread_id, msg_id)
@@ -2683,10 +2690,9 @@ tern.carly.export("send", {
 	if kind == nil and to ~= "@note" and o.in_reply_to == nil then
 		kind = "request"
 	end
-	return carly_api(cx, call, "POST", "/api/messages/send", {
-		from_label = "carly",
-		to = to,
-		targets = o.targets,
+	return carly_api(cx, call, "POST", "/api/carly/send", {
+		to = if o.targets == nil then to else nil,
+		targets = if type(o.targets) == "table" then tern.json.array(o.targets) else o.targets,
 		body = body,
 		kind = kind,
 		delivery = o.delivery or "auto",
@@ -2694,8 +2700,14 @@ tern.carly.export("send", {
 		in_reply_to = o.in_reply_to,
 		idempotency_key = o.idempotency_key,
 		meta = o.meta,
-		human = true,
 	})
+end)
+
+tern.carly.export("reply", {
+	sig = "(message_id: string, body: string) -> table",
+	doc = "Reply to a message addressed to Carly in the caller's session. Uses the original thread and requester; no recipient override. A retry returns the same reply.",
+}, function(message_id: any, body: any, cx: WindowCx, call: ExportCall)
+	return carly_api(cx, call, "POST", "/api/carly/reply", { message_id = message_id, body = body })
 end)
 
 tern.carly.export("message_status", {
@@ -2709,7 +2721,7 @@ end)
 
 tern.carly.export("inbox", {
 	sig = "(opts: table?) -> table",
-	doc = "Query intercom messages (optional pane, alias, thread_id, unread_only, limit).",
+	doc = "Query intercom messages (optional pane, alias, thread_id, unread_only, limit). Set alias='@carly' to read Carly's inbox without acknowledging requests.",
 }, function(opts: any, cx: WindowCx, call: ExportCall)
 	local o: { [string]: any } = if type(opts) == "table" then opts else {}
 	local q: { string } = {}
@@ -2731,7 +2743,8 @@ tern.carly.export("inbox", {
 		table.insert(q, "limit=" .. tostring(o.limit))
 	end
 	local qs = if #q > 0 then ("?" .. table.concat(q, "&")) else ""
-	return carly_api(cx, call, "GET", "/api/messages/inbox" .. qs, nil)
+	local path = if o.alias == "@carly" then "/api/carly/inbox" else "/api/messages/inbox"
+	return carly_api(cx, call, "GET", path .. qs, nil)
 end)
 
 tern.carly.export("spawn", {

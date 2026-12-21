@@ -378,11 +378,14 @@ All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent reques
 | `/api/attachments/image` | `POST` | `{ path?: string }` imports an image from a file or, without a path, the macOS clipboard. Returns `{id, path, mime, width, height, size}`. |
 | `/api/messages/send` | `POST` | `{ from_pane?, from_label?, to?: number\|string, targets?: (number\|string)[], meta?: {attachments: {id: string}[]}, body: string, task?: {cwd?, agent?, result?}, kind?, delivery?, thread_id?, in_reply_to?, human?: boolean }` |
 | `/api/messages/inbox` | `GET` | Query `?pane=&alias=&thread_id=&unread_only=&limit=` |
+| `/api/carly/inbox` | `GET` | Session's Carly requests; `?thread_id=&unread_only=&limit=`. Reading does not acknowledge. |
+| `/api/carly/reply` | `POST` | `{ message_id, body }`; one reply per Carly request. The session, thread and original requester cannot be overridden. |
+| `/api/carly/send` | `POST` | Carly `send` export's literal send, using the normal message fields and Carly sender identity. Does not allow sends to `@carly`. |
 | `/api/messages/activity` | `GET` | Query `?pane=&only_unnoticed=&limit=` — unread shared-blackboard threads for caller/pane in session |
 | `/api/messages/read` | `POST` | `{ pane?: number, message_ids?: string[], thread_id?: string, thread_ids?: string[], all?: boolean }` (compat alias: `/api/messages/ack`) |
 | `/api/messages/wait` | `POST` | `{ pane?: number, thread_id: string, after_message_id?: string, timeout_ms?: number }` |
 | `/api/history/clear` | `POST` | `{ confirm: true }` for the caller’s named session only; deletes threads, messages and deliveries, cancels waiters and pending pushes, increments `history_revision`, reclaims unreferenced managed history files. Returns counts and `attachment_errors`. |
-| `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt eligible deliveries (only `push_now` while working) |
+| `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt eligible agent deliveries (only `push_now` while working). A room-wide flush also attempts eligible Carly requests without overriding the room's pause setting. |
 | `/api/settings` | `POST` | `{ auto_push_paused?, default_board_path? }` |
 | `/api/board/list` | `GET` | List open/discovered Tern boards |
 | `/api/board/open` | `POST` | `{ path: string, how?, set_default?: boolean }` |
@@ -410,7 +413,7 @@ Transport:
 4. `intercom_read_agent` — reads target agent's recent conversation (`omp` structured transcript or ACP `last_message` + screen surface text).
 5. `intercom_spawn_agent` — launches a new Tern managed agent (`omp`, `agy`, `claude`, `codex`, `copilot`, or custom command) via `cx.agents:start`, pre-assigns optional `alias`/`role`, returns `{ pane, alias, command, parent_pane, parked, park_error? }`. Omitting `parent` inherits the live `X-Tern-Pane` caller; `null` selects a root. `parked` defaults to true for children and false for roots.
 6. `intercom_control_agent` — `focus`, `park`, `unpark`, `interrupt`, `stop`, `mute`, or `unmute` a target agent.
-7. `intercom_send` — post `body` with inline mentions and ordered tasks (see `Body-first posts and ordered tasks`). Optional `kind` (`request | reply | fyi | handoff | board_event`), `delivery` (`auto | push_when_idle | push_now | inbox_only`), `thread_id`, `in_reply_to`. For literal posts, give `to` (pane, alias, `@all` or `@note`) or `targets` (live panes or exact aliases), never both. Forward up to eight managed images by `meta.attachments[].id`; `body` can be empty with images.
+7. `intercom_send` — post `body` with inline mentions and ordered tasks (see `Body-first posts and ordered tasks`). Optional `kind` (`request | reply | fyi | handoff | board_event`), `delivery` (`auto | push_when_idle | push_now | inbox_only`), `thread_id`, `in_reply_to`. For literal posts, give `to` (pane, alias, `@all`, `@note` or `@carly`) or `targets` (live panes, exact aliases or `@carly`; use `["@all", "@carly"]` for both), never both. Carly receipts have `target_alias: "carly"`, `target_pane: null` and an opaque string `delivery_id`; agent receipts remain unchanged. A Carly reply is marked with server-set `meta.carly_sender`. Forward up to eight managed images by `meta.attachments[].id`; `body` can be empty with images.
 8. `intercom_inbox` — fetches caller's unread/unpushed or recent messages (filterable by `thread_id`, `unread_only`, `limit`). Reading your own inbox automatically marks returned messages read and cancels pending pushes for them.
 9. `intercom_mark_read` — optionally marks `message_ids`, `thread_id`/`thread_ids`, or `all: true` read for the caller's pane and cancels any pending pushes for them (rarely needed; legacy `intercom_ack` remains accepted as a compatibility alias).
 10. `intercom_wait_reply` — long-polls Companion for a new reply in `thread_id` (default `timeout_ms = 60000`, max `300000`) — ideal for synchronous multi-agent back-and-forth without polling!

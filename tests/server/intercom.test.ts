@@ -9,11 +9,16 @@ import { IntercomDb } from "../../server/db.ts";
 import { startCompanionServer, type RunningCompanion } from "../../server/http.ts";
 import { MCP_TOOLS, dispatchMcpTool, handleMcpJsonRpc } from "../../server/mcp.ts";
 import type { Attachment } from "../../server/attachments.ts";
-import { IntercomService, type SendMessageResult } from "../../server/service.ts";
+import { IntercomService, type SendDeliveryView, type SendMessageResult } from "../../server/service.ts";
 import type { BoardSnapshot, HubSnapshot, RpcRequest } from "../../server/types.ts";
 
 const tempDirs: string[] = [];
 const runningServers: RunningCompanion[] = [];
+
+function paneDeliveryId(delivery: SendDeliveryView): number {
+	if (typeof delivery.delivery_id !== "number") throw new Error("Expected a numeric agent delivery id");
+	return delivery.delivery_id;
+}
 
 function makeTempDir(): string {
 	const dir = mkdtempSync(join(tmpdir(), "tern-intercom-test-"));
@@ -408,7 +413,7 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 		targets: [1, "one", "two"], body: "", human: true, delivery: "inbox_only",
 		meta: { attachments: [{ id: image.id, path: "/wrong.png" }] },
 	});
-	expect(result.deliveries.map((d: { target_pane: number }) => d.target_pane)).toEqual([1, 2]);
+	expect(result.deliveries.map(d => d.target_pane)).toEqual([1, 2]);
 	const inbox = service.db.listInbox({ pane: 1 });
 	expect(inbox[0]?.meta.attachments).toEqual([image]);
 	expect(service.db.findNewReplyInThread(result.thread_id, { pane: 2 })?.meta.attachments).toEqual([image]);
@@ -563,7 +568,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		const origMark = service.db.markDeliveriesStatus.bind(service.db);
 		service.db.markDeliveriesStatus = (ids, nextStatus, extra) => {
 			origMark(ids, nextStatus, extra);
-			if (nextStatus === "delivered" && ids.includes(deferred.deliveries[0]!.delivery_id)) {
+			if (nextStatus === "delivered" && ids.includes(paneDeliveryId(deferred.deliveries[0]!))) {
 				markedDelivered.resolve();
 			}
 		};
@@ -571,7 +576,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		await Promise.all([readyDelivered.promise, markedDelivered.promise]);
 		service.db.markDeliveriesStatus = origMark;
 		expect(sentRpcs.length).toBeGreaterThan(firstAttemptCount);
-		const finalDeferred = service.db.getDelivery(deferred.deliveries[0]!.delivery_id);
+		const finalDeferred = service.db.getDelivery(paneDeliveryId(deferred.deliveries[0]!));
 		expect(finalDeferred?.status).toBe("delivered");
 		expect(finalDeferred?.last_error).toBeNull();
 
@@ -607,7 +612,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 			const mark = service.db.markDeliveriesStatus.bind(service.db);
 			service.db.markDeliveriesStatus = (ids, status, extra) => {
 				mark(ids, status, extra);
-				if (status === "delivered" && ids.includes(stalled.delivery_id)) delivered.resolve();
+				if (status === "delivered" && ids.includes(paneDeliveryId(stalled))) delivered.resolve();
 			};
 			await sync();
 			expect(sentRpcs).toHaveLength(2);
@@ -619,9 +624,9 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 			expect(inbox).toContain(`[${post.message_id} | thread:`);
 			expect(inbox).toContain("first broadcast");
 			expect(inbox).not.toContain(deferred.message_id);
-			expect(service.db.getDelivery(stalled.delivery_id)).toMatchObject({ status: "delivered", attempts: 2, last_error: null });
-			expect(service.db.getDelivery(sibling.delivery_id)?.attempts).toBe(1);
-			expect(service.db.getDelivery(deferred.deliveries[0]!.delivery_id)).toMatchObject({ status: "queued", mode: "push_when_idle", attempts: 0 });
+			expect(service.db.getDelivery(paneDeliveryId(stalled))).toMatchObject({ status: "delivered", attempts: 2, last_error: null });
+			expect(service.db.getDelivery(paneDeliveryId(sibling))?.attempts).toBe(1);
+			expect(service.db.getDelivery(paneDeliveryId(deferred.deliveries[0]!))).toMatchObject({ status: "queued", mode: "push_when_idle", attempts: 0 });
 		});
 	}
 
@@ -638,15 +643,15 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		const list = (pane: number) => dispatchMcpTool(service, "intercom_list_agents", { refresh: false }, { pane });
 		const digests = (v: Awaited<ReturnType<typeof list>>) => v.content.filter(c => c.text.startsWith("[Intercom Inbox"));
 		expect(digests(await list(20))).toHaveLength(0);
-		expect(service.db.getDelivery(refused.delivery_id)?.status).toBe("queued");
+		expect(service.db.getDelivery(paneDeliveryId(refused))?.status).toBe("queued");
 		const inbox = digests(await list(10));
 		expect(inbox).toHaveLength(1);
 		expect(inbox[0]!.text).toContain(body);
 		expect(inbox[0]!.text).toContain(post.message_id);
 		expect(inbox[0]!.text).not.toContain(deferred.message_id);
-		expect(service.db.getDelivery(refused.delivery_id)).toMatchObject({ status: "delivered", attempts: 1, last_error: null });
-		expect(service.db.getDelivery(sibling.delivery_id)?.attempts).toBe(1);
-		expect(service.db.getDelivery(deferred.deliveries[0]!.delivery_id)?.status).toBe("queued");
+		expect(service.db.getDelivery(paneDeliveryId(refused))).toMatchObject({ status: "delivered", attempts: 1, last_error: null });
+		expect(service.db.getDelivery(paneDeliveryId(sibling))?.attempts).toBe(1);
+		expect(service.db.getDelivery(paneDeliveryId(deferred.deliveries[0]!))?.status).toBe("queued");
 		await sync();
 		expect(digests(await list(10))).toHaveLength(0);
 		expect(sentRpcs).toHaveLength(2);
@@ -718,7 +723,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		service.db.markDeliveriesStatus = mark;
 		expect(sentRpcs).toHaveLength(2);
 		expect(sentRpcs[1]!.params.text).toContain("one ACP digest");
-		expect(service.db.getDelivery(result.deliveries[0]!.delivery_id)?.status).toBe("delivered");
+		expect(service.db.getDelivery(paneDeliveryId(result.deliveries[0]!))?.status).toBe("delivered");
 	});
 
 	test("explicit push_when_idle merges into one digest and never pushes while waiting_input", async () => {

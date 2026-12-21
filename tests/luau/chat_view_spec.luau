@@ -381,7 +381,8 @@ test("moving a chat block isolates drafts and restores them on return after relo
 end)
 
 test("explicit @carly completion, delivery, and reply UI work without fake agents", function()
-	local _, trace, view, key, event, editor = setup(nil)
+	local empty = { agents = {}, messages = {} }
+	local _, trace, view, key, event, editor = setup(nil, empty)
 	key("paste", "hi @car")
 	local choices = view().layer.c[1].c
 	local names = {}
@@ -391,14 +392,14 @@ test("explicit @carly completion, delivery, and reply UI work without fake agent
 	assert(string.find(editor().text, "@carly ", 1, true) ~= nil)
 	key("enter")
 	local sent = trace.sent[1]
-	assert(sent.to == "carly" and sent.targets == nil and sent.delivery == nil)
+	assert(sent.to == "@carly" and sent.targets == nil and sent.delivery == nil)
 	assert(sent.body == "hi @carly ")
 	trace.done(true)
 
-	local carly_msg = { id = "cm1", thread_id = "carly-thread", from_pane = nil, from_label = "carly", to_target = "human", body = "Need details" }
-	local screen = view(80, true, { agents = hub.agents, messages = { carly_msg } })
-	local message = screen.main.c[2].c[1]
-	assert(message.p.author == "Carly → You")
+	empty.messages = { { id = "cm1", thread_id = "carly-thread", from_pane = nil, from_label = "carly",
+		meta = { carly_sender = true }, to_target = "human", body = "Need details" } }
+	local message = view(80).main.c[2].c[1]
+	assert(message.p.author == "Carly → human")
 	local can_reply = false
 	for _, action in ipairs(message.p.actions) do
 		if action.act == "reply=cm1" then can_reply = true end
@@ -408,7 +409,7 @@ test("explicit @carly completion, delivery, and reply UI work without fake agent
 	key("paste", "details")
 	key("enter")
 	local reply = trace.sent[2]
-	assert(reply.to == "carly" and reply.kind == "reply" and reply.in_reply_to == "cm1" and reply.thread_id == "carly-thread")
+	assert(reply.to == "@carly" and reply.kind == "reply" and reply.in_reply_to == "cm1" and reply.thread_id == "carly-thread")
 end)
 
 test("@carly handles dedupe, multiple mentions, CJK, escaped/email, and @all combo", function()
@@ -417,29 +418,29 @@ test("@carly handles dedupe, multiple mentions, CJK, escaped/email, and @all com
 		{ pane = B, alias = "right", state = "idle" },
 		{ pane = 42, alias = "大笨龙", state = "idle" },
 	}, messages = {} }
-	local _, trace, view, key, _, editor = setup(nil, roster)
+	local _, trace, _, key = setup(nil, roster)
 
 	key("paste", "hi @carly @carly")
 	key("enter")
-	assert(#trace.sent == 1 and trace.sent[1].to == "carly" and trace.sent[1].body == "hi @carly @carly")
+	assert(#trace.sent == 1 and trace.sent[1].to == "@carly" and trace.sent[1].body == "hi @carly @carly")
 	trace.done(true)
 
 	key("paste", "@carly @left @carly")
 	key("enter")
 	local p = trace.sent[2]
-	assert(p.to == nil and #p.targets == 2 and p.targets[1] == A and p.targets[2] == "carly")
+	assert(p.to == nil and #p.targets == 2 and p.targets[1] == A and p.targets[2] == "@carly")
 	trace.done(true)
 
 	key("paste", "@all @carly ping")
 	key("enter")
 	p = trace.sent[3]
-	assert(p.to == nil and #p.targets == 2 and p.targets[1] == "@all" and p.targets[2] == "carly")
+	assert(p.to == nil and #p.targets == 2 and p.targets[1] == "@all" and p.targets[2] == "@carly")
 	trace.done(true)
 
-	key("paste", "@carly，@大笨龙看")
+	key("paste", "@carly看，@大笨龙 看")
 	key("enter")
 	p = trace.sent[4]
-	assert(#p.targets == 2 and p.targets[1] == "carly" and p.targets[2] == 42)
+	assert(#p.targets == 2 and p.targets[1] == 42 and p.targets[2] == "@carly")
 	trace.done(true)
 
 	key("paste", "keep \\@carly and user@example.org")

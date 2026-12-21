@@ -54,31 +54,13 @@ end
 --- Quote a string as a JSON string literal, escaping quotes, backslashes and control bytes.
 --- Untrusted Intercom message fields cross this boundary as data, never as prompt structure.
 local function json_quote(s: string): string
-	local out: { string } = { '"' }
-	for i = 1, #s do
-		local b = string.byte(s, i)
-		if b == 34 then
-			table.insert(out, '\\"')
-		elseif b == 92 then
-			table.insert(out, "\\\\")
-		elseif b == 8 then
-			table.insert(out, "\\b")
-		elseif b == 12 then
-			table.insert(out, "\\f")
-		elseif b == 10 then
-			table.insert(out, "\\n")
-		elseif b == 13 then
-			table.insert(out, "\\r")
-		elseif b == 9 then
-			table.insert(out, "\\t")
-		elseif b < 32 or b == 127 then
-			table.insert(out, string.format("\\u%04x", b))
-		else
-			table.insert(out, string.char(b))
-		end
-	end
-	table.insert(out, '"')
-	return table.concat(out)
+	return '"' .. string.gsub(s, '[%z\1-\31\127"\\]', function(c: string): string
+		if c == '"' or c == "\\" then return "\\" .. c end
+		if c == "\n" then return "\\n" end
+		if c == "\r" then return "\\r" end
+		if c == "\t" then return "\\t" end
+		return string.format("\\u%04x", string.byte(c))
+	end) .. '"'
 end
 
 --- Build the Carly prompt for one incoming Intercom message. Every untrusted field
@@ -478,7 +460,7 @@ function M.dispatch(
 			cx:ask_carly(prompt)
 		end)
 		if not ok_ask then
-			reply(false, make_err("RPC_ERROR", tostring(ask_err)))
+			reply(false, make_err("CARLY_UNAVAILABLE", tostring(ask_err)))
 			return
 		end
 		remember_carly_ask(session_id, message_id)

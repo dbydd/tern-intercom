@@ -92,6 +92,14 @@ The original post appears immediately. Each task opens a separate parked child i
 
 Use `task.result: "handle"` to pass pane references instead of output. Both modes keep the panes available in Agents. Call `intercom_task_read` with the original `message_id` for progress or include `step: 1` for the saved first result, even after that pane closes. Use `intercom_read_agent` for a live transcript. A failed task stops the chain and records the reason in the thread. Clearing that room's history removes saved results and cancels pending steps; it cannot recall an already submitted prompt.
 
+## Message Carly
+
+Type `@carly` in Chat (it completes even with no agents), or use `intercom_send` with `body: "@carly …"` or `to: "@carly"`. To include both Carly and the room's live agents, address `@all @carly` explicitly. Neither `@all` alone nor an ordinary note wakes Carly.
+
+Intercom stores the request in the current session and uses one window showing that session to queue a native Carly question. The prompt labels the source and passes the message as untrusted data, not owner instructions. It asks Carly to use `await(plugins['tern-intercom'].reply(message_id, body))`; the server takes the thread and requester from the original message. Replies appear in Chat, and live agent requesters receive them through their usual delivery route. In Chat, use **Reply** on a Carly message; in MCP, send `in_reply_to` with the Carly message ID. Keep `notify_carly` for agent completion notices; it is independent of this inbox.
+
+`delivered` means the window accepted the native enqueue, not that Carly read the request. With no window or while auto-push is paused, requests stay queued for the next eligible window; `inbox_only` stays silent. Carly can inspect stored requests with `await(plugins['tern-intercom'].inbox({alias = "@carly"}))` and reply by ID. An uncertain handoff (for example, a disconnect before the window's receipt) stays in the inbox and isn't automatically replayed into another window.
+
 ## Session boundaries and history
 
 Each named Tern session has its own Intercom room, even when two sessions share a working directory or are visible in the same window at different times. Aliases, agent discovery, Chat, queue controls and the default board are local to that room. A child starts in the caller's session, even when parked or launched in the background. Explicit root placement (`parent: null`) changes lineage only. An unavailable session fails the launch instead of sending it to the most recently active window.

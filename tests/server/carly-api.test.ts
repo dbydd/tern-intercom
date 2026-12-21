@@ -46,6 +46,7 @@ async function attachMockWindow(
 	const base = `http://${comp.info.host}:${comp.info.port}`;
 	const headers = { "x-intercom-token": comp.info.token };
 	const rpcCalls: RpcRequest[] = [];
+	const repliedRpcCalls: RpcRequest[] = [];
 	const rpcWaiters = new Set<() => void>();
 	const connId = `conn-${++windowSeq}`;
 	const windowId = opts.windowId ?? "win-carly";
@@ -81,13 +82,14 @@ async function attachMockWindow(
 					if (evType === "rpc" && data) {
 						const req = JSON.parse(data) as RpcRequest;
 						rpcCalls.push(req);
-						notifyRpc();
 						const reply = onRpc(req);
 						await fetch(`${base}/bridge/reply`, {
 							method: "POST",
 							headers: { ...headers, "content-type": "application/json" },
 							body: JSON.stringify({ id: req.id, ...reply }),
 						});
+						repliedRpcCalls.push(req);
+						notifyRpc();
 					}
 				}
 			}
@@ -128,7 +130,7 @@ async function attachMockWindow(
 	};
 
 	const waitForRpc: MockWindowHarness["waitForRpc"] = (method, predicate = () => true, fromIndex = 0) => {
-		const find = () => rpcCalls.slice(fromIndex).find((req) => req.method === method && predicate(req));
+		const find = () => repliedRpcCalls.find((req, index) => index >= fromIndex && req.method === method && predicate(req));
 		const existing = find();
 		if (existing) return Promise.resolve(existing);
 		const { promise, resolve } = Promise.withResolvers<RpcRequest>();
@@ -254,11 +256,9 @@ function historyForThread(
 	return history.messages as unknown as Array<Record<string, unknown>>;
 }
 
-function replyIdFrom(data: Record<string, unknown>): string | undefined {
-	for (const key of ["reply_message_id", "reply_id", "message_id"]) {
-		if (typeof data[key] === "string") return data[key] as string;
-	}
-	return undefined;
+function replyIdFrom(data: Record<string, unknown>): string {
+	if (typeof data.message_id !== "string") throw new Error("Expected reply message_id");
+	return data.message_id;
 }
 
 async function carlyInbox(
@@ -266,8 +266,7 @@ async function carlyInbox(
 	sessionId: number,
 ): Promise<{ status: number; data: Record<string, unknown>; items: Array<Record<string, unknown>> }> {
 	const res = await apiJson(comp, "GET", "/api/carly/inbox", sessionId);
-	const raw = res.data.messages ?? res.data.items ?? res.data.inbox ?? res.data.entries ?? res.data.carly_inbox ?? res.data.data;
-	return { ...res, items: deliveriesOf(raw) };
+	return { ...res, items: deliveriesOf(res.data.messages) };
 }
 
 function inboxMessageIds(items: Array<Record<string, unknown>>): string[] {
@@ -780,7 +779,7 @@ describe("Carly public HTTP/service contracts", () => {
 			message_id: chatSend.data.message_id,
 			thread_id: chatSend.data.thread_id,
 			body: "Hello Carly without agents",
-			source: "chat",
+			source: "external",
 			from_label: "human",
 			from_pane: null,
 		});
@@ -799,7 +798,7 @@ describe("Carly public HTTP/service contracts", () => {
 			message_id: cjkSend.data.message_id,
 			thread_id: cjkSend.data.thread_id,
 			body: "请@carly看看，再问@carly。",
-			source: "chat",
+			source: "external",
 			from_pane: null,
 		});
 		expect(cjkSend.data.deliveries).toHaveLength(1);
@@ -881,7 +880,7 @@ describe("Carly public HTTP/service contracts", () => {
 		expect(carlyAsks(win)).toHaveLength(allBefore + 2);
 		expect(carlyAsks(win)[allBefore + 1]!.params).toMatchObject({
 			message_id: postAll.data.message_id,
-			source: "chat",
+			source: "external",
 		});
 		expect(findAgentDelivery(postAll.data.deliveries, 30).target_pane).toBe(30);
 		expect(findCarlyDelivery(postAll.data.deliveries).target_alias).toBe("carly");
@@ -900,13 +899,17 @@ describe("Carly public HTTP/service contracts", () => {
 		comp.service.registerAgent({ pane: 40, alias: "agent-40" }, sessionId);
 		comp.service.registerAgent({ pane: 41, alias: "agent-41" }, sessionId);
 
-		// 1. Chat source.
+		// 1. Chat source comes from the bound host block, not the human label or flag.
+		await win.sync([
+			{ pane: 40, cwd: "/repo", state: "working", session: sessionId, focused: true },
+			{ pane: 41, cwd: "/repo", state: "working", session: sessionId },
+		], { pane_sessions: [{ pane: 42, session: sessionId }] });
 		const chat = await apiJson(comp, "POST", "/api/messages/send", sessionId, {
 			to: "@carly",
 			human: true,
 			from_label: "human",
 			body: "chat source",
-		});
+		}, { "x-intercom-block": "42" });
 		expect(chat.status).toBe(200);
 		expect(carlyAsks(win)[0]!.params).toMatchObject({ source: "chat", from_label: "human", from_pane: null });
 
@@ -1082,7 +1085,7 @@ describe("Carly public HTTP/service contracts", () => {
 		});
 		expect(humanReplyAgain.status).toBe(200);
 		const humanReplyIdAgain = replyIdFrom(humanReplyAgain.data);
-		if (humanReplyId && humanReplyIdAgain) expect(humanReplyIdAgain).toBe(humanReplyId);
+		expect(humanReplyIdAgain).toBe(humanReplyId);
 		expect(
 			historyForThread(comp, sessionId, "thr_human_carly").filter(
 				(m) => carlySenderOf(m) === true,
@@ -1116,7 +1119,7 @@ describe("Carly public HTTP/service contracts", () => {
 		const agentMessages = historyForThread(comp, sessionId, "thr_agent_carly");
 		const agentReplyMsg = agentMessages.find((m) => m.body === "answer for online agent");
 		expect(agentReplyMsg).toBeDefined();
-		if (agentReplyId) expect(agentReplyMsg!.id).toBe(agentReplyId);
+		expect(agentReplyMsg!.id).toBe(agentReplyId);
 		expect(agentReplyMsg).toMatchObject({
 			thread_id: "thr_agent_carly",
 			in_reply_to: agentAsk.data.message_id,
@@ -1205,7 +1208,7 @@ describe("Carly public HTTP/service contracts", () => {
 		const threadMessages = historyForThread(comp, sessionId, sent.data.thread_id as string);
 		const carlyReply = threadMessages.find((m) => m.body === "MCP answer");
 		expect(carlyReply).toBeDefined();
-		if (replyId) expect(carlyReply!.id).toBe(replyId);
+		expect(carlyReply!.id).toBe(replyId);
 		expect(carlySenderOf(carlyReply!)).toBe(true);
 		const askPanes = win.rpcCalls.filter((r) => r.method === "agents.ask");
 		expect(askPanes.length).toBeGreaterThanOrEqual(1);
@@ -1298,9 +1301,7 @@ describe("Carly public HTTP/service contracts", () => {
 		const winA = await attachMockWindow(comp, sessionId, carlyRpcHandler, { windowId: "win-backlog-a" });
 		const winB = await attachMockWindow(comp, sessionId, carlyRpcHandler, { windowId: "win-backlog-b" });
 		await Promise.all([winA.sync([]), winB.sync([])]);
-		if (carlyAsks(winA).length + carlyAsks(winB).length === 0) {
-			await Promise.race([winA.waitForRpc("carly.ask"), winB.waitForRpc("carly.ask")]);
-		}
+		await Promise.race([winA.waitForRpc("carly.ask"), winB.waitForRpc("carly.ask")]);
 		const combined = [...carlyAsks(winA), ...carlyAsks(winB)];
 		expect(combined).toHaveLength(1);
 		expect(combined[0]!.params).toMatchObject({
@@ -1308,7 +1309,7 @@ describe("Carly public HTTP/service contracts", () => {
 			message_id: queued.data.message_id,
 			thread_id: queued.data.thread_id,
 			body: "queued before window sync",
-			source: "chat",
+			source: "external",
 			from_label: "human",
 			from_pane: null,
 		});
@@ -1328,6 +1329,42 @@ describe("Carly public HTTP/service contracts", () => {
 		expect([...carlyAsks(winA), ...carlyAsks(winB), ...carlyAsks(winC)]).toHaveLength(1);
 
 		await Promise.all([winA.close(), winB.close(), winC.close()]);
+	});
+
+	test("a lost window receipt stays in the inbox without replaying in another window", async () => {
+		const comp = startCarlyServer();
+		const sessionId = 12;
+		const calls: RpcRequest[] = [];
+		comp.bridge.registerMockConnection({
+			windowId: "lost", connId: "lost", sessionId, focusedPane: null, ownedPanes: new Set(),
+			lastActiveAt: Date.now(), connectedAt: Date.now(), sendComment: () => true, close: () => {},
+			sendFrame(event, data) {
+				if (event === "rpc") {
+					calls.push(data as RpcRequest);
+					queueMicrotask(() => comp.bridge.removeConnection("lost"));
+				}
+				return true;
+			},
+		});
+		const send = await apiJson(comp, "POST", "/api/messages/send", sessionId, { to: "@carly", body: "lost receipt" });
+		expect(send.status).toBe(200);
+		expect(send.data.delivery_status).toBe("accepted");
+		expect(calls.map((call) => call.method)).toEqual(["carly.ask"]);
+		expect(findCarlyDelivery(send.data.deliveries)).toMatchObject({ acked_at: null, pushed_at: null });
+
+		const win = await attachMockWindow(comp, sessionId, carlyRpcHandler);
+		await win.sync([]);
+		expect(await comp.service.flushQueued(undefined, sessionId)).toEqual({ pushed: 0 });
+		expect(carlyAsks(win)).toHaveLength(0);
+		const inbox = await carlyInbox(comp, sessionId);
+		expect(inboxMessageIds(inbox.items)).toEqual([send.data.message_id as string]);
+		const self = await apiJson(comp, "POST", "/api/carly/send", sessionId, { to: "@carly", body: "do not loop" });
+		expect(self.status).toBe(400);
+		expect(carlyAsks(win)).toHaveLength(0);
+		const reply = await apiJson(comp, "POST", "/api/carly/reply", sessionId, { message_id: send.data.message_id, body: "manual reply" });
+		expect(reply.data.thread_id).toBe(send.data.thread_id);
+		expect((await carlyInbox(comp, sessionId)).items).toHaveLength(0);
+		await win.close();
 	});
 
 	test("inbox_only and paused requests stay accepted and visible in GET /api/carly/inbox without being marked read; resume delivers only paused backlog; cross-session is isolated", async () => {
@@ -1413,13 +1450,13 @@ describe("Carly public HTTP/service contracts", () => {
 		const resumeSetting = await apiJson(comp, "POST", "/api/settings", sessionId, { auto_push_paused: false });
 		expect(resumeSetting.status).toBe(200);
 		await win.sync([]);
-		if (carlyAsks(win).length === 0) await win.waitForRpc("carly.ask");
+		await win.waitForRpc("carly.ask");
 		const resumedAsks = carlyAsks(win);
 		expect(resumedAsks).toHaveLength(1);
 		expect(resumedAsks[0]!.params).toMatchObject({
 			session_id: sessionId,
 			message_id: paused.data.message_id,
-			source: "chat",
+			source: "external",
 			from_pane: null,
 		});
 		expect(resumedAsks.some((r) => r.params.message_id === inboxOnly.data.message_id)).toBe(false);
