@@ -122,7 +122,7 @@ test("no implicit broadcast: unaddressed text posts a no-trigger note; offline/f
 	key("paste", "hello")
 	key("enter")
 	-- Posts as a chat-only note without broadcasting or notifying any agent
-	assert(#trace.sent == 1 and trace.sent[1].to == "@note" and trace.sent[1].delivery == "inbox_only" and trace.sent[1].kind == "fyi")
+	assert(#trace.sent == 1 and trace.sent[1].to == "@note" and trace.sent[1].delivery == nil and trace.sent[1].kind == "fyi")
 	assert(trace.sent[1].targets == nil)
 	trace.done(true)
 	assert(editor().text == "" and trace.updated)
@@ -294,7 +294,7 @@ test("standalone @, escaped \\@ mentions, and clearing fallback target into note
 	assert(s.target == nil and editor().text == "先记个备忘")
 	assert(view(80).dock.c[2].p.buttons[2].text == "Note")
 	key("enter")
-	assert(#trace.sent == 4 and trace.sent[4].to == "@note" and trace.sent[4].delivery == "inbox_only")
+	assert(#trace.sent == 4 and trace.sent[4].to == "@note" and trace.sent[4].delivery == nil)
 	trace.done(true)
 
 	-- 5) Note messages render cleanly as "You · Note" in the feed
@@ -446,7 +446,7 @@ test("@carly handles dedupe, multiple mentions, CJK, escaped/email, and @all com
 	key("paste", "keep \\@carly and user@example.org")
 	key("enter")
 	p = trace.sent[5]
-	assert(p.to == "@note" and p.delivery == "inbox_only" and p.body == "keep @carly and user@example.org")
+	assert(p.to == "@note" and p.delivery == nil and p.body == "keep @carly and user@example.org")
 	trace.done(true)
 
 	-- normal note without any agents still works
@@ -454,7 +454,7 @@ test("@carly handles dedupe, multiple mentions, CJK, escaped/email, and @all com
 	local _, trace2, _, key2 = setup(nil, empty)
 	key2("paste", "just a note")
 	key2("enter")
-	assert(trace2.sent[1].to == "@note" and trace2.sent[1].delivery == "inbox_only")
+	assert(trace2.sent[1].to == "@note" and trace2.sent[1].delivery == nil)
 end)
 
 print(string.format("chat_view_spec: %d passed", ok_count))

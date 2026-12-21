@@ -437,7 +437,6 @@ local function send(state: ChatState, hub: Record?, effects: ChatEffects): boole
 		meta = if #d.images > 0 then { attachments = d.images } else nil,
 		body = body, human = true, from_label = "human",
 		kind = if reply then "reply" elseif r.note then "fyi" else "request",
-		delivery = if r.note then "inbox_only" else nil,
 		thread_id = if reply then reply.thread elseif r.note and state.thread then state.thread else nil,
 		in_reply_to = if reply then reply.id else nil,
 	}, function(ok, err)

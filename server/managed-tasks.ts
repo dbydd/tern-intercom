@@ -1,7 +1,7 @@
 import { WindowBridgeError } from "./bridge.ts";
 import type { PostStage } from "./post.ts";
 import type { IntercomService, SendMessageInput } from "./service.ts";
-import type { AgentRecord, AgentSyncRow, DeliveryPreference, MessageKind, MessageRecord, SessionId } from "./types.ts";
+import type { AgentRecord, AgentSyncRow, MessageKind, MessageRecord, SessionId } from "./types.ts";
 
 export const TASK_AGENTS = ["omp", "agy", "claude", "codex", "copilot", "pi-acp"] as const;
 export const DEFAULT_TASK_REAP_TTL_MS = 5 * 60_000;
@@ -46,7 +46,6 @@ export interface ManagedPlan {
 	agent?: TaskOptions["agent"];
 	result: TaskView["result"];
 	kind: MessageKind;
-	delivery?: DeliveryPreference;
 	stages: PostStage[];
 }
 
@@ -274,7 +273,7 @@ export class ManagedTasks {
 		}
 		return {
 			owner: owner.pane, session, cwd, agent: opts.agent, result: opts.result ?? "inline", stages,
-			kind: input.kind ?? (input.in_reply_to ? "reply" : "request"), delivery: input.delivery,
+			kind: input.kind ?? (input.in_reply_to ? "reply" : "request"),
 		};
 	}
 
@@ -410,7 +409,7 @@ export class ManagedTasks {
 				for (let i = 1; i <= run.step; i++) body += this.output(run, i) + run.stages[i]!.text;
 				await this.service.sendMessage({
 					from_pane: run.owner, thread_id: run.thread, in_reply_to: run.id, body,
-					...(targets.length && targets !== "@all" ? { targets, kind: run.kind, delivery: run.delivery } : { to: "@note" }),
+					...(targets.length && targets !== "@all" ? { targets, kind: run.kind } : { to: "@note" }),
 					meta: { managed_post: run.id, step: run.step },
 				}, run.session);
 			}

@@ -579,12 +579,6 @@ local function build_detail_card(ui: any, entry: AgentTreeEntry, is_wide: boolea
 		{ ui.span(i18n.t("agents.detail.pane", nil, "Pane"), "muted") },
 		{ ui.span(tostring(agent.pane), "mono") },
 	})
-	if type(agent.mesh_pid) == "number" then
-		table.insert(kv_items, {
-			{ ui.span(i18n.t("agents.detail.irc", nil, "IRC"), "muted") },
-			{ ui.span("agent://" .. tostring(agent.mesh_pid), "mono") },
-		})
-	end
 
 	local snippet = util.strip_markdown(agent.last_message, 140)
 	if snippet ~= "" then
@@ -594,7 +588,7 @@ local function build_detail_card(ui: any, entry: AgentTreeEntry, is_wide: boolea
 		})
 	end
 
-	local is_external = (agent.origin == "omp_external" or agent.origin == "mcp_external")
+	local is_external = (agent.origin == "mcp_external")
 	local secondary_actions: { any } = {}
 	if is_waiting then
 		table.insert(secondary_actions, ui.button(i18n.t("common.message", nil, "Message"), {

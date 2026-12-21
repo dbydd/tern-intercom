@@ -1,25 +1,14 @@
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { AgentPushHub } from "./agent-push.ts";
 import { removeAttachment, resolveAttachment, type Attachment } from "./attachments.ts";
 import { isSessionId } from "./types.ts";
 import { BoardQueue, resolveCardInSnapshot } from "./board-queue.ts";
 import { type WindowBridge, WindowBridgeError } from "./bridge.ts";
 import { IntercomDb, makeId } from "./db.ts";
-import { DeliveryScheduler, formatOmpIrcBody } from "./scheduler.ts";
+import { DeliveryScheduler } from "./scheduler.ts";
 import { parsePost } from "./post.ts";
 import { ManagedTasks, type ManagedPlan, type TaskOptions, type TaskView } from "./managed-tasks.ts";
-import {
-	EXTERNAL_MCP_PID_BASE,
-	MeshBridge,
-	OMP_MAIN_AGENT_ID,
-	OPERATOR_MESH_PID,
-	canonicalProjectDir,
-	isOsPid,
-	mapOmpStatusToAgentState,
-	resolveSessionForProject,
-	type InboundMeshMessage,
-	type OmpIrcDeliveryReceipt,
-	type OmpMeshPeer,
-} from "./mesh-bridge.ts";
 import type {
 	AgentCompletionResult,
 	AgentRecord,
@@ -33,7 +22,6 @@ import type {
 	CarlyRequestSource,
 	DeliveryAckInfo,
 	DeliveryMode,
-	DeliveryPreference,
 	DeliveryRecord,
 	DeliverySemanticState,
 	HubSnapshot,
@@ -47,6 +35,34 @@ import type {
 	WindowEventPayload,
 	WindowSyncPayload,
 } from "./types.ts";
+
+const EXTERNAL_MCP_PANE_BASE = 900_000_000_000;
+
+function canonicalProjectDir(cwd: string | null | undefined): string {
+	const raw = cwd?.trim();
+	if (!raw) return resolve(".");
+	const resolved = resolve(raw);
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
+
+function resolveSessionForProject(
+	project: string,
+	agents: Array<{ session_id: SessionId; cwd: string | null; alive: boolean }>,
+): SessionId {
+	const canonical = canonicalProjectDir(project);
+	const matches = new Set<SessionId>();
+	for (const a of agents) {
+		if (!a.alive || !a.cwd) continue;
+		if (canonicalProjectDir(a.cwd) === canonical) {
+			matches.add(a.session_id);
+		}
+	}
+	return matches.size === 1 ? ([...matches][0] ?? null) : null;
+}
 
 export function resolveAgentPresetCommand(agent?: string, command?: string): string | undefined {
 	if (command && command.trim().length > 0) return command.trim();
@@ -78,7 +94,6 @@ export interface SendMessageInput {
 	targets?: (number | string)[];
 	body: string;
 	kind?: MessageKind;
-	delivery?: DeliveryPreference;
 	thread_id?: string;
 	in_reply_to?: string;
 	idempotency_key?: string;
@@ -279,14 +294,13 @@ interface AgentWaiter {
 export class IntercomService {
 	readonly db: IntercomDb;
 	readonly bridge: WindowBridge;
+	readonly agentPush: AgentPushHub;
 	readonly scheduler: DeliveryScheduler;
 	readonly tasks: ManagedTasks;
 	readonly boardQueue: BoardQueue;
 	private readonly loadingBoards = new Set<SessionId>();
 	private readonly mcpEventListeners = new Set<(event: IntercomMcpEvent) => void>();
-	private mesh?: MeshBridge;
 	private externalSeq = 1;
-	private readonly seenMeshDeliveryIds = new Set<string>();
 	private readonly agentCompletions = new Map<number, AgentCompletionRecord>();
 	private readonly earlyAgentFinishes = new Map<
 		number,
@@ -305,6 +319,7 @@ export class IntercomService {
 			inFlightTtlMs?: number;
 			retryDelayMs?: number;
 			maxRetryDelayMs?: number;
+			agentPushTimeoutMs?: number;
 			taskReapTtlMs?: number;
 			taskReapMaxRetained?: number;
 			dataDir?: string;
@@ -313,16 +328,16 @@ export class IntercomService {
 		this.dataDir = opts.dataDir;
 		this.db = db;
 		this.bridge = bridge;
+		this.agentPush = new AgentPushHub();
 		this.boardQueue = new BoardQueue();
 		this.tasks = new ManagedTasks(this, opts);
-		this.scheduler = new DeliveryScheduler(db, bridge, () => this.notifyHubChanged(), opts);
+		this.scheduler = new DeliveryScheduler(db, bridge, () => this.notifyHubChanged(), {
+			...opts,
+			agentPush: this.agentPush,
+		});
 	}
 
 	destroy(): void {
-		const mesh = this.mesh;
-		this.mesh = undefined;
-		this.scheduler.setMeshDeliveryHook(undefined);
-		if (mesh) void mesh.stop();
 		for (const timer of this.idleGraceTimers.values()) clearTimeout(timer);
 		this.idleGraceTimers.clear();
 		for (const [id, waiter] of this.agentWaiters) {
@@ -331,254 +346,11 @@ export class IntercomService {
 			waiter.resolve(null);
 		}
 		this.earlyAgentFinishes.clear();
+		this.agentPush.destroy();
 		this.tasks.destroy();
 		this.scheduler.destroy();
 		this.bridge.destroy();
 		this.db.close();
-	}
-
-	/**
-	 * Attaches an omp IRC `MeshBridge` to this service:
-	 * - Routes deliveries to `omp` peers (`tern_omp` / `omp_external`) natively over omp IRC.
-	 * - Keeps ACP panes on Tern's native pane insertion boundary (`agents.ask` / `cx.agents:insert`).
-	 * - Mirrors live mesh roster & bindings into SQLite and Hub snapshots.
-	 * - Handles inbound `deliver` frames (for Operator Chat UI, external MCP peers, or bridged peers).
-	 */
-	attachMesh(mesh: MeshBridge): void {
-		this.mesh = mesh;
-		this.scheduler.setMeshDeliveryHook(async ({ target, items }) => {
-			const active = this.mesh;
-			if (!active || !active.isConnected()) return { handled: false };
-			const isOmpTarget = target.origin === "tern_omp" || target.origin === "omp_external";
-			if (!isOmpTarget) return { handled: false };
-
-			const toMeshPid = active.getMeshPidForPane(target.pane) ?? target.mesh_pid ?? null;
-			if (toMeshPid == null || !active.getRemotePeer(toMeshPid)) {
-				return { handled: false };
-			}
-
-			const distinctSenders = new Set(items.map((i) => i.from_pane ?? null));
-			const soleSenderPane = distinctSenders.size === 1 ? [...distinctSenders][0] : null;
-			const senderHasOwnTunnel = soleSenderPane != null && active.hasVirtualPeer(soleSenderPane);
-			const includeSender = !senderHasOwnTunnel && items.some((i) => i.from_pane !== null);
-			const body = formatOmpIrcBody(items, { includeSender });
-
-			const receipt = await active.send({
-				fromPane: senderHasOwnTunnel ? soleSenderPane : null,
-				toMeshPid,
-				body,
-			});
-			if (receipt.outcome === "injected" || receipt.outcome === "woken" || receipt.outcome === "revived") {
-				return { handled: true, delivered: true, transport: "omp_irc", receipt: receipt.outcome };
-			}
-			const errMsg = receipt.error || "omp IRC delivery failed";
-			const terminal = /no live omp instance|unknown agent/i.test(errMsg);
-			return { handled: true, delivered: false, error: errMsg, terminal, transport: "omp_irc", receipt: receipt.outcome };
-		});
-		void mesh.syncTernAgents(this.db.listAllLiveAgents());
-	}
-
-	/** Callbacks wired into a `MeshBridge` constructed for this service. */
-	createMeshCallbacks() {
-		return {
-			onRosterSync: (peers: OmpMeshPeer[], bindings: ReadonlyMap<number, number>) => {
-				this.handleMeshRosterSync(peers, bindings);
-			},
-			onInboundDeliver: (msg: InboundMeshMessage) => this.handleMeshInboundDeliver(msg),
-		};
-	}
-
-	private handleMeshRosterSync(peers: OmpMeshPeer[], bindings: ReadonlyMap<number, number>): void {
-		let changed = false;
-		const liveAgents = this.db.listAllLiveAgents();
-
-		// 1. Bind real Tern omp panes to their OS mesh PIDs.
-		const boundPanes = new Set<number>();
-		for (const [osPid, pane] of bindings) {
-			boundPanes.add(pane);
-			const agent = this.db.getAgent(pane);
-			if (agent && agent.mesh_pid !== osPid) {
-				this.db.setAgentMeshPid(pane, osPid);
-				changed = true;
-			}
-		}
-
-		// 2. Surface unbound real omp instances (running outside Tern) as `omp_external` peers.
-		const liveExternalOmpPids = new Set<number>();
-		for (const peer of peers) {
-			if (!isOsPid(peer.pid) || bindings.has(peer.pid)) continue;
-			liveExternalOmpPids.add(peer.pid);
-			const existing = this.db.getAgent(peer.pid);
-			const sessionId =
-				existing?.session_id ??
-				resolveSessionForProject(
-					peer.cwd ?? peer.project,
-					liveAgents.filter((a) => a.origin !== "omp_external" && a.origin !== "mcp_external"),
-				);
-			const nextState = mapOmpStatusToAgentState(peer.status);
-			const nextTitle = peer.title?.trim() || `omp:${peer.pid}`;
-			const nextCwd = peer.cwd ?? peer.project;
-			if (
-				!existing ||
-				!existing.alive ||
-				existing.state !== nextState ||
-				existing.title !== nextTitle ||
-				existing.cwd !== nextCwd ||
-				existing.mesh_pid !== peer.pid
-			) {
-				this.db.upsertExternalAgent({
-					pane: peer.pid,
-					origin: "omp_external",
-					mesh_pid: peer.pid,
-					session_id: sessionId,
-					title: nextTitle,
-					cwd: nextCwd,
-					program: "omp",
-					state: nextState,
-					alive: nextState !== "exited",
-				});
-				changed = true;
-			}
-		}
-
-		// 3. Mark departed `omp_external` peers offline.
-		for (const agent of liveAgents) {
-			if (agent.origin === "omp_external" && !liveExternalOmpPids.has(agent.pane)) {
-				this.db.markExternalAgentOffline(agent.pane);
-				changed = true;
-			}
-		}
-
-		if (changed) {
-			this.emitMcpEvent({ type: "roster_updated", sessionId: null });
-			this.notifyHubChanged();
-		}
-	}
-
-	private async handleMeshInboundDeliver(msg: InboundMeshMessage): Promise<OmpIrcDeliveryReceipt> {
-		const toAgent = msg.toAgentId || OMP_MAIN_AGENT_ID;
-		if (msg.deliveryId && this.seenMeshDeliveryIds.has(msg.deliveryId)) {
-			return { to: toAgent, outcome: "injected" };
-		}
-		if (msg.deliveryId) {
-			this.seenMeshDeliveryIds.add(msg.deliveryId);
-			if (this.seenMeshDeliveryIds.size > 2000) {
-				const oldest = this.seenMeshDeliveryIds.values().next().value;
-				if (oldest !== undefined) this.seenMeshDeliveryIds.delete(oldest);
-			}
-		}
-
-		const senderPane =
-			this.mesh?.getPaneForMeshPid(msg.fromPid) ??
-			this.db.getAgentByMeshPid(msg.fromPid)?.pane ??
-			null;
-		const senderAgent = senderPane !== null ? this.db.getAgent(senderPane) : null;
-		const fromLabel = senderAgent?.alias || msg.fromLabel || `omp:${msg.fromPid}`;
-
-		// Case A: omp replied directly to the Operator / Human Chat UI tunnel.
-		if (msg.targetMeshPid === OPERATOR_MESH_PID) {
-			const sessionId =
-				senderAgent?.session_id ??
-				(msg.fromPeer
-					? resolveSessionForProject(msg.fromPeer.cwd ?? msg.fromPeer.project, this.db.listAllLiveAgents())
-					: null);
-			const threadId =
-				this.db.findLatestThreadBetween(senderPane, null, sessionId) ?? makeId("thr");
-			this.db.ensureThread(threadId, msg.body.slice(0, 80), Date.now(), sessionId);
-			const msgRec = this.db.createMessage({
-				thread_id: threadId,
-				in_reply_to: null,
-				from_pane: senderPane,
-				from_label: fromLabel,
-				to_target: "human",
-				kind: "reply",
-				body: msg.body,
-				meta: {
-					transport: "omp_irc",
-					mesh_delivery_id: msg.deliveryId,
-					mesh_from_pid: msg.fromPid,
-					...(msg.progress ? { progress: true } : {}),
-				},
-			});
-			this.emitMcpEvent({ type: "history_updated", sessionId, threadId, messageId: msgRec.id });
-			this.notifyHubChanged();
-			return { to: toAgent, outcome: "injected" };
-		}
-
-		// Case B: inbound message for a registered virtual peer (external MCP or bridged ACP pane).
-		const target = this.db.getAgent(msg.targetMeshPid);
-		if (!target || !target.alive || target.state === "exited") {
-			return {
-				to: toAgent,
-				outcome: "failed",
-				error: `Target peer ${msg.targetMeshPid} is offline`,
-			};
-		}
-
-		const sessionId = target.session_id;
-		const threadId =
-			this.db.findLatestThreadBetween(senderPane, target.pane, sessionId) ?? makeId("thr");
-		this.db.ensureThread(threadId, msg.body.slice(0, 80), Date.now(), sessionId);
-		const record = this.db.createMessage({
-			thread_id: threadId,
-			in_reply_to: null,
-			from_pane: senderPane,
-			from_label: fromLabel,
-			to_target: target.alias || String(target.pane),
-			kind: "request",
-			body: msg.body,
-			meta: {
-				transport: "omp_irc",
-				mesh_delivery_id: msg.deliveryId,
-				mesh_from_pid: msg.fromPid,
-				...(msg.progress ? { progress: true } : {}),
-			},
-		});
-
-		const deliveryMode = target.origin === "mcp_external" ? "inbox_only" : "push_now";
-		const delivery = this.db.createDelivery(record.id, target.pane, deliveryMode, "queued");
-		const inboxItem: InboxItem = {
-			message_id: record.id,
-			delivery_id: delivery.id,
-			thread_id: record.thread_id,
-			in_reply_to: record.in_reply_to,
-			from_pane: record.from_pane,
-			from_label: record.from_label,
-			to_target: record.to_target,
-			target_pane: target.pane,
-			kind: record.kind,
-			body: record.body,
-			meta: record.meta,
-			mode: delivery.mode,
-			status: delivery.status,
-			created_at: record.created_at,
-			pushed_at: delivery.pushed_at,
-			acked_at: delivery.acked_at,
-		};
-
-		const resolvedWaiters = this.scheduler.resolveWaiters(inboxItem, sessionId);
-		this.emitMcpEvent({ type: "history_updated", sessionId, threadId, messageId: record.id });
-		this.emitMcpEvent({ type: "inbox_message", sessionId, targetPane: target.pane, item: inboxItem });
-		if (resolvedWaiters > 0) {
-			this.db.markDeliveriesStatus([delivery.id], "delivered");
-			this.notifyHubChanged();
-			return { to: toAgent, outcome: "injected" };
-		}
-
-		this.notifyHubChanged();
-		if (target.origin === "mcp_external") {
-			return { to: toAgent, outcome: "woken" };
-		}
-
-		const pushed = await this.scheduler.flushPane(target.pane, { sessionId });
-		if (pushed > 0) {
-			return { to: toAgent, outcome: target.state === "working" ? "injected" : "woken" };
-		}
-		const fresh = this.db.getDelivery(delivery.id);
-		if (fresh?.status === "failed") {
-			return { to: toAgent, outcome: "failed", error: fresh.last_error || "Delivery failed" };
-		}
-		return { to: toAgent, outcome: "injected" };
 	}
 
 	async registerExternalAgent(opts: {
@@ -592,18 +364,17 @@ export class IntercomService {
 		sessionId?: SessionId;
 	}): Promise<AgentRecord> {
 		const liveAgents = this.db.listAllLiveAgents();
-		const existingPids = liveAgents.map((a) => a.pane);
-		const pane =
-			opts.pane ??
-			(this.mesh
-				? this.mesh.allocateExternalMcpPid(existingPids)
-				: (() => {
-						const used = new Set(existingPids);
-						while (true) {
-							const candidate = EXTERNAL_MCP_PID_BASE + this.externalSeq++;
-							if (!used.has(candidate)) return candidate;
-						}
-					})());
+		const used = new Set(liveAgents.map((a) => a.pane));
+		let pane = opts.pane;
+		if (pane === undefined) {
+			while (true) {
+				const candidate = EXTERNAL_MCP_PANE_BASE + this.externalSeq++;
+				if (!used.has(candidate)) {
+					pane = candidate;
+					break;
+				}
+			}
+		}
 
 		const cwd = opts.cwd ? canonicalProjectDir(opts.cwd) : null;
 		const resolvedSession =
@@ -615,7 +386,6 @@ export class IntercomService {
 		const record = this.db.upsertExternalAgent({
 			pane,
 			origin: "mcp_external",
-			mesh_pid: pane,
 			session_id: resolvedSession,
 			alias: opts.alias,
 			role: opts.role,
@@ -627,9 +397,6 @@ export class IntercomService {
 			muted: opts.muted,
 			alive: true,
 		});
-		if (this.mesh) {
-			await this.mesh.upsertExternalMcpPeer(record);
-		}
 		this.notifyHubChanged();
 		return record;
 	}
@@ -637,9 +404,6 @@ export class IntercomService {
 	async unregisterExternalAgent(pane: number): Promise<void> {
 		this.db.markExternalAgentOffline(pane);
 		this.scheduler.cancel({ pane });
-		if (this.mesh) {
-			await this.mesh.removeVirtualPeer(pane);
-		}
 		this.notifyHubChanged();
 	}
 
@@ -868,9 +632,6 @@ export class IntercomService {
 		for (const row of rows) {
 			if (sessionId === null || row.session != null) void this.scheduler.onAgentStateChanged(row.pane, row.state);
 		}
-		if (this.mesh) {
-			void this.mesh.syncTernAgents(this.db.listAllLiveAgents());
-		}
 		this.notifyHubChanged();
 		if (Array.isArray(payload.boards)) {
 			let path = this.db.getSettings(sessionId).default_board_path;
@@ -971,7 +732,6 @@ export class IntercomService {
 					}
 					this.tasks.stop(pane, "closed");
 					await this.scheduler.onAgentStateChanged(pane, "exited");
-					if (this.mesh) void this.mesh.syncTernAgents(this.db.listAllLiveAgents());
 					this.notifyHubChanged();
 				}
 				break;
@@ -1032,7 +792,6 @@ export class IntercomService {
 					else if (typeof p.delivery_error === "string" && p.delivery_error) this.tasks.stop(pane, p.delivery_error);
 					else if (newState === "working" || newState === "waiting_input") this.tasks.adopt(pane);
 					await this.scheduler.onAgentStateChanged(pane, newState);
-					if (this.mesh) void this.mesh.syncTernAgents(this.db.listAllLiveAgents());
 					this.notifyHubChanged();
 				}
 				break;
@@ -1180,7 +939,6 @@ export class IntercomService {
 		if (typeof input.alias === "string" && input.alias.trim() !== "") this.tasks.adopt(input.pane);
 		if (parent_pane != null) this.tasks.adopt(parent_pane);
 		if (input.muted === false) void this.scheduler.flushPane(input.pane, { sessionId });
-		if (this.mesh) void this.mesh.syncTernAgents(this.db.listAllLiveAgents());
 		this.notifyHubChanged();
 		return record;
 	}
@@ -1430,8 +1188,8 @@ export class IntercomService {
 			}
 			return { ok: true, pane, muted: updated?.muted ?? input.action === "mute" };
 		}
-		if (agent.origin === "omp_external" || agent.origin === "mcp_external") {
-			if (input.action === "stop" && agent.origin === "mcp_external") {
+		if (agent.origin === "mcp_external") {
+			if (input.action === "stop") {
 				await this.unregisterExternalAgent(pane);
 				return { ok: true, pane, action: "stop" };
 			}
@@ -1602,8 +1360,6 @@ export class IntercomService {
 		}
 		if (!body && !attachments?.length) throw new Error("body or attachment is required");
 
-		const pref: DeliveryPreference = input.delivery ?? "auto";
-
 		// Determine sender label.
 		const senderAgent = input.from_pane ? this.db.getAgent(input.from_pane) : null;
 		const fromLabel = source === "carly" ? "carly" :
@@ -1654,10 +1410,9 @@ export class IntercomService {
 		if (toCarly && source === "carly") throw new Error("Carly cannot send to herself");
 		if (carlyReplyTo && toRaw === "@note") toRaw = replyTo?.from_label || "human";
 		const kind: MessageKind = input.kind ?? (toRaw === "@note" ? "fyi" : input.in_reply_to ? "reply" : "request");
-		const carlyMode: DeliveryMode = pref === "inbox_only" || (pref === "auto" && (kind === "fyi" || kind === "board_event"))
-			? "inbox_only" : pref === "push_when_idle" ? "push_when_idle" : "push_now";
+		const carlyMode: DeliveryMode = "push_now";
 		const carlySource = senderAgent
-			? senderAgent.origin === "mcp_external" || senderAgent.origin === "omp_external" ? "external" : "agent"
+			? senderAgent.origin === "mcp_external" ? "external" : "agent"
 			: source === "chat" ? "chat" : "external";
 		// Resolve or create thread.
 		const replyThread = replyTo?.thread_id;
@@ -1689,7 +1444,7 @@ export class IntercomService {
 		const deliveriesOut: SendDeliveryView[] = [];
 
 		for (const target of targets) {
-			const resolvedMode = this.scheduler.resolveDeliveryMode(kind, pref, { threadId, target });
+			const resolvedMode = this.scheduler.resolveDeliveryMode(kind, { threadId, target });
 			const initialStatus = resolvedMode.skipPushBecauseWaiter ? "delivered" : "queued";
 
 			if (resolvedMode.mode !== "inbox_only") this.tasks.adopt(target.pane);
@@ -1738,7 +1493,7 @@ export class IntercomService {
 				pushes.push(this.scheduler.flushPane(d.target_pane, { sessionId }));
 			}
 		}
-		if (toCarly && carlyMode !== "inbox_only") pushes.push(this.scheduler.flushCarly(sessionId));
+		if (toCarly) pushes.push(this.scheduler.flushCarly(sessionId));
 		if (pushes.length) await Promise.all(pushes);
 
 		// Report the status after the initial dispatch.
@@ -2405,9 +2160,8 @@ export class IntercomService {
 		await this.sendMessage({
 			from_pane: callerPane ?? null,
 			from_label: fromLabel,
-			to: "@all",
+			to: "@note",
 			kind: "board_event",
-			delivery: "inbox_only",
 			body: summary,
 		}, sessionId);
 	}

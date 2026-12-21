@@ -1,6 +1,6 @@
 import type { AgentAction, IntercomService, SendMessageInput, SpawnAgentInput } from "./service.ts";
 import { formatRoomActivity } from "./scheduler.ts";
-import type { DeliveryPreference, MessageKind, SessionId } from "./types.ts";
+import type { MessageKind, SessionId } from "./types.ts";
 import { TASK_AGENTS } from "./managed-tasks.ts";
 
 export interface McpToolDef {
@@ -47,7 +47,7 @@ export const MCP_RESOURCES = [
 	{
 		uri: "intercom://roster",
 		name: "Intercom Roster",
-		description: "Live agents in your Tern session and bound omp IRC mesh peers.",
+		description: "Live agents in your Tern session.",
 		mimeType: "application/json",
 	},
 	{
@@ -80,7 +80,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 				parent: { type: ["integer", "string", "null"], description: "Parent pane ID or exact alias; null makes a root." },
 				alias: { type: "string", description: "Short unique handle (e.g. 'omp-left', 'agy-right', 'reviewer')." },
 				role: { type: "string", description: "Role label (e.g. 'backend', 'luau-plugin', 'qa')." },
-				cwd: { type: "string", description: "Working directory for external non-Tern MCP clients (canonicalized for omp mesh project matching)." },
+				cwd: { type: "string", description: "Working directory for external non-Tern MCP clients (used for project session matching)." },
 				tags: { type: "array", items: { type: "string" } },
 				muted: { type: "boolean", description: "Pause auto-push prompts into your pane." },
 			},
@@ -147,7 +147,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 	},
 	{
 		name: "intercom_send",
-		description: "Write to the session's shared message board. Usually supply only body: @alias, @42 or @all notify agents; explicit @carly addresses Carly separately. No mention means a silent note, or a reply to the original sender (including Carly) with in_reply_to. Escape with \\@; email stays literal. @task(prompt) starts a parked child; only success advances to later tasks and mentions. Example: 首先是@task(查原因)，然后是@task(修复)，@reviewer 注意一下。 Explicit to or targets bypass parsing. All posts are visible in intercom_history.",
+		description: "Write to the session's shared message board. Usually supply only body: @alias, @42 or @all immediately wake/interrupt the addressed agents; explicit @carly wakes Carly separately. To post silently without interrupting anyone, omit mentions (or use @note) to write to the blackboard. With in_reply_to and no mention, replies wake the original sender (including Carly). Escape with \\@; email stays literal. @task(prompt) starts a parked child; only success advances to later tasks and mentions. Example: 首先是@task(查原因)，然后是@task(修复)，@reviewer 注意一下。 Explicit to or targets bypass parsing. All posts are visible in intercom_history.",
 		inputSchema: {
 			type: "object",
 			required: ["body"],
@@ -169,12 +169,7 @@ export const MCP_TOOLS: McpToolDef[] = [
 				kind: {
 					type: "string",
 					enum: ["request", "reply", "fyi", "handoff", "board_event"],
-					description: "Semantic type (default 'reply' if in_reply_to set, else 'request').",
-				},
-				delivery: {
-					type: "string",
-					enum: ["auto", "push_when_idle", "push_now", "inbox_only"],
-					description: "Auto submits actionable @mentions through Tern's native prompt queue for omp and ACP. Use push_when_idle to defer until idle, or inbox_only to stay silent.",
+					description: "Semantic type (default 'reply' if in_reply_to set, else 'request'). Addressed recipients are always woken immediately; omit mentions (or use @note) to post silently to the blackboard.",
 				},
 
 				thread_id: { type: "string", description: "Existing thread id to continue." },
@@ -541,7 +536,6 @@ export async function dispatchMcpTool(
 					meta: args.meta as Record<string, unknown> | undefined,
 					body: String(args.body ?? ""),
 					kind: args.kind as MessageKind | undefined,
-					delivery: args.delivery as DeliveryPreference | undefined,
 					thread_id: typeof args.thread_id === "string" ? args.thread_id : undefined,
 					in_reply_to: typeof args.in_reply_to === "string" ? args.in_reply_to : undefined,
 					idempotency_key: typeof args.idempotency_key === "string" ? args.idempotency_key : undefined,
@@ -778,7 +772,7 @@ export async function handleMcpJsonRpc(
 						version: "0.3.0",
 					},
 					instructions:
-						"Tern Intercom is a session-scoped shared blackboard connecting omp, Tern ACP agents, and external MCP clients. Native omp IRC peers communicate via omp agents v3 mesh; ACP panes use Tern's native pane insertion boundary; external MCP clients receive native MCP SSE event pushes (notifications/message and notifications/resources/updated). Use intercom_whoami or intercom_list_agents to discover peers, intercom_register to bind an alias (external MCP clients can omit pane), intercom_send to message peers or @all, intercom_history/intercom_inbox to read messages, intercom_wait_reply to wait synchronously, and intercom_board_*/intercom_whiteboard for native Tern blocks.",
+						"Tern Intercom is a session-scoped shared blackboard connecting omp, Tern ACP agents, and external MCP clients. Messages with @alias/@paneNumber/@all/@carly mentions (or explicit to/targets or in_reply_to) always wake and interrupt the addressed recipients immediately through Tern's native prompt queue; plain posts without mentions (or @note) write silently to the blackboard without interrupting anyone. Pushed digests and messages read via intercom_history or intercom_inbox are automatically treated as read (no manual ack needed; intercom_mark_read is optional). Use intercom_whoami or intercom_list_agents to discover peers, intercom_register to bind an alias (external MCP clients can omit pane), intercom_send to message peers or post notes, intercom_history/intercom_inbox to read messages, intercom_wait_reply to wait synchronously, intercom_task_read for managed @task results, intercom_read_agent for live transcripts, intercom_spawn_agent to start agents, intercom_board_*/intercom_whiteboard for native shared blocks, and intercom_dashboard_open for on-demand Chat or Control Room.",
 				},
 			};
 		}

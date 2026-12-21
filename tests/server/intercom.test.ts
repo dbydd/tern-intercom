@@ -215,9 +215,10 @@ describe("Tern session isolation", () => {
 		add(1);
 		await sync(1, 1);
 		const other = await service.sendMessage({ from_pane: 21, to: 22, body: "other room" });
+		db.setAgentMuted(12, true);
 		const full = "字".repeat(5000);
-		const first = await service.sendMessage({ from_pane: 11, to: 12, body: full, delivery: "push_when_idle" });
-		const broadcast = await service.sendMessage({ from_pane: 11, to: "@all", body: "everyone", delivery: "push_when_idle" });
+		const first = await service.sendMessage({ from_pane: 11, to: 12, body: full });
+		const broadcast = await service.sendMessage({ from_pane: 11, to: "@all", body: "everyone" });
 		expect(broadcast.deliveries.map(d => d.target_pane)).toEqual([12, 13]);
 		const note = await service.sendMessage({ to: "@note", human: true, body: "remember" }, 1);
 		db.sqlite.exec("UPDATE messages SET created_at = 100");
@@ -410,7 +411,7 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 	const image = await post<Attachment>("attachments/image", { path });
 	expect(image).toMatchObject({ mime: "image/png", width: 1, height: 1 });
 	const result = await post<SendMessageResult>("messages/send", {
-		targets: [1, "one", "two"], body: "", human: true, delivery: "inbox_only",
+		targets: [1, "one", "two"], body: "", human: true,
 		meta: { attachments: [{ id: image.id, path: "/wrong.png" }] },
 	});
 	expect(result.deliveries.map(d => d.target_pane)).toEqual([1, 2]);
@@ -436,7 +437,6 @@ test("forward one managed image to distinct live panes; invalid routes and ids l
 		body: "Standing note with literal @ symbol",
 		human: true,
 		from_label: "human",
-		delivery: "inbox_only",
 	});
 	expect(note.to_target).toBe("@note");
 	expect(note.kind).toBe("fyi");
@@ -471,34 +471,38 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		return { service, sentRpcs, sync, state };
 	}
 
-	test("auto submits actionable messages immediately while working across omp and ACP, without draining deferred or silent messages", async () => {
-		const { service, sentRpcs, state } = await workingRoom();
+	test("addressed messages always interrupt immediately across omp and ACP, while unaddressed @note stays silent on the blackboard", async () => {
+		const { service, sentRpcs } = await workingRoom();
 		const route = { from_pane: 10, to: 20 };
-		await service.sendMessage({ ...route, body: "later", delivery: "push_when_idle" });
-		await service.sendMessage({ ...route, body: "silent", kind: "fyi" });
-		await service.sendMessage({ ...route, body: "board", kind: "board_event" });
-		await service.sendMessage({ ...route, body: "no push", delivery: "inbox_only" });
+
+		// Unaddressed blackboard notes never create deliveries or wake any agent.
+		const silentNote = await service.sendMessage({ from_pane: 10, to: "@note", body: "blackboard note" }, 1);
+		const silentBoard = await service.sendMessage({ from_pane: 10, to: "@note", kind: "board_event", body: "board log" }, 1);
+		expect(silentNote.deliveries).toEqual([]);
+		expect(silentBoard.deliveries).toEqual([]);
+		expect(sentRpcs).toHaveLength(0);
+
+		// Addressed messages ALWAYS wake immediately (`push_now`), including kind="fyi" and kind="board_event".
+		const fyiAddressed = await service.sendMessage({ ...route, body: "addressed fyi", kind: "fyi" });
+		expect(fyiAddressed.deliveries).toMatchObject([{ target_pane: 20, mode: "push_now", status: "delivered" }]);
+		expect(sentRpcs).toHaveLength(1);
+		expect(sentRpcs[0]!.params.text).toContain("addressed fyi");
+
 		const post = await service.sendMessage({ targets: [10, 20, 30], human: true, body: "change direction" }, 1);
 		expect(post.deliveries).toMatchObject([
 			{ target_pane: 10, mode: "push_now", status: "delivered" },
 			{ target_pane: 20, mode: "push_now", status: "delivered" },
 			{ target_pane: 30, mode: "push_now", status: "delivered" },
 		]);
-		expect(sentRpcs.map(r => r.params.pane)).toEqual([10, 20, 30]);
-		expect(sentRpcs[0]).toMatchObject({ method: "agents.ask", params: { session_id: 1 } });
-		expect(sentRpcs[0]!.params.text).toContain("1 message(s)");
-		expect(sentRpcs[0]!.params.text).toContain("change direction");
+		expect(sentRpcs.slice(1).map(r => r.params.pane)).toEqual([10, 20, 30]);
+		expect(sentRpcs[1]).toMatchObject({ method: "agents.ask", params: { session_id: 1 } });
+		expect(sentRpcs[1]!.params.text).toContain("1 message(s)");
+		expect(sentRpcs[1]!.params.text).toContain("change direction");
 
 		await service.sendMessage({ ...route, body: "handover", kind: "handoff" });
 		await service.sendMessage({ ...route, body: "answer", in_reply_to: post.message_id });
-		expect(sentRpcs[3]!.params.text).toContain("handover");
-		expect(sentRpcs[4]!.params.text).toContain("answer");
-
-		// On idle, deferred push_when_idle flushes cleanly; silent messages stay in inbox.
-		await state("idle");
-		expect(sentRpcs).toHaveLength(6);
-		expect(sentRpcs[5]!.params.text).toContain("later");
-		expect(sentRpcs[5]!.params.text).toContain("1 message(s)");
+		expect(sentRpcs[4]!.params.text).toContain("handover");
+		expect(sentRpcs[5]!.params.text).toContain("answer");
 	});
 
 	test("busy auto sends serialize concurrent pushes and drain the next digest on acceptance, without an idle edge", async () => {
@@ -602,7 +606,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 				}
 				return { delivered: true, transport: "agents_ask" };
 			}, { retryDelayMs: 20 });
-			const deferred = await service.sendMessage({ from_pane: 30, to: busy, delivery: "push_when_idle", body: "later" });
+			const note = await service.sendMessage({ from_pane: 30, to: "@note", body: "standing note" }, 1);
 			const post = await service.sendMessage({ from_pane: 30, body: "@all first broadcast" });
 			const stalled = post.deliveries.find(d => d.target_pane === busy)!;
 			const sibling = post.deliveries.find(d => d.target_pane !== busy)!;
@@ -623,10 +627,9 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 			const inbox = String(sentRpcs[2]!.params.text).split("[Blackboard activity")[0]!;
 			expect(inbox).toContain(`[${post.message_id} | thread:`);
 			expect(inbox).toContain("first broadcast");
-			expect(inbox).not.toContain(deferred.message_id);
+			expect(inbox).not.toContain(note.message_id);
 			expect(service.db.getDelivery(paneDeliveryId(stalled))).toMatchObject({ status: "delivered", attempts: 2, last_error: null });
 			expect(service.db.getDelivery(paneDeliveryId(sibling))?.attempts).toBe(1);
-			expect(service.db.getDelivery(paneDeliveryId(deferred.deliveries[0]!))).toMatchObject({ status: "queued", mode: "push_when_idle", attempts: 0 });
 		});
 	}
 
@@ -635,7 +638,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 			if (req.params.pane === 10) throw new WindowBridgeError("PROMPT_PENDING", "native slot occupied");
 			return { delivered: true };
 		}, { retryDelayMs: 60_000 });
-		const deferred = await service.sendMessage({ from_pane: 30, to: 10, body: "later", delivery: "push_when_idle" });
+		const note = await service.sendMessage({ from_pane: 30, to: "@note", body: "silent note" }, 1);
 		const body = "@all " + "完整正文".repeat(100) + " — end of broadcast";
 		const post = await service.sendMessage({ from_pane: 30, body });
 		const refused = post.deliveries.find(d => d.target_pane === 10)!;
@@ -648,10 +651,9 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		expect(inbox).toHaveLength(1);
 		expect(inbox[0]!.text).toContain(body);
 		expect(inbox[0]!.text).toContain(post.message_id);
-		expect(inbox[0]!.text).not.toContain(deferred.message_id);
+		expect(inbox[0]!.text).not.toContain(note.message_id);
 		expect(service.db.getDelivery(paneDeliveryId(refused))).toMatchObject({ status: "delivered", attempts: 1, last_error: null });
 		expect(service.db.getDelivery(paneDeliveryId(sibling))?.attempts).toBe(1);
-		expect(service.db.getDelivery(paneDeliveryId(deferred.deliveries[0]!))?.status).toBe("queued");
 		await sync();
 		expect(digests(await list(10))).toHaveLength(0);
 		expect(sentRpcs).toHaveLength(2);
@@ -674,26 +676,22 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		expect((await who()).content).toHaveLength(1);
 	});
 
-	test("restart restores only refused deliveries with a proven immediate sibling", () => {
+	test("restart upgrades any legacy queued push_when_idle rows to push_now", () => {
 		const file = join(makeTempDir(), "intercom.sqlite");
 		const db = new IntercomDb(file);
 		const thread = db.ensureThread(undefined, null);
 		const request = { thread_id: thread.id, from_label: "human", to_target: "@all", kind: "request" as const, body: "hello" };
 		const message = db.createMessage(request);
-		const blocked = db.createDelivery(message.id, 10, "push_when_idle", "queued");
+		const legacy = db.createDelivery(message.id, 10, "push_now", "queued");
 		const sent = db.createDelivery(message.id, 20, "push_now", "delivered");
-		const later = db.createMessage(request);
-		const deferred = db.createDelivery(later.id, 10, "push_when_idle", "queued");
-		db.createDelivery(later.id, 20, "push_when_idle", "delivered");
-		db.markDeliveriesStatus([blocked.id, deferred.id], "queued", { incrementAttempts: true, error: "pending prompt" });
+		db.sqlite.query("UPDATE deliveries SET mode = 'push_when_idle' WHERE id = ?").run(legacy.id);
 		db.close();
 		const reopened = new IntercomDb(file);
 		try {
 			reopened.registerAgent(10, { alias: "receiver" });
-			expect(reopened.listQueuedPushDeliveries(10, true).map(d => d.message_id)).toEqual([message.id]);
-			expect(reopened.getDelivery(blocked.id)).toMatchObject({ mode: "push_now", status: "queued", attempts: 1 });
+			expect(reopened.listQueuedPushDeliveries(10).map(d => d.message_id)).toEqual([message.id]);
+			expect(reopened.getDelivery(legacy.id)).toMatchObject({ mode: "push_now", status: "queued" });
 			expect(reopened.getDelivery(sent.id)).toEqual(sent);
-			expect(reopened.getDelivery(deferred.id)?.mode).toBe("push_when_idle");
 		} finally { reopened.close(); }
 	});
 
@@ -726,7 +724,7 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 		expect(service.db.getDelivery(paneDeliveryId(result.deliveries[0]!))?.status).toBe("delivered");
 	});
 
-	test("explicit push_when_idle merges into one digest and never pushes while waiting_input", async () => {
+	test("messages queued during waiting_input never push early and merge into one digest on idle", async () => {
 		const dir = makeTempDir();
 		const db = new IntercomDb(join(dir, "intercom.sqlite"));
 		const bridge = new WindowBridge({ heartbeatMs: 0, hubDebounceMs: 10 });
@@ -752,24 +750,14 @@ describe("DeliveryScheduler, waiting_input guard, digest merge, wait_reply", () 
 			conn_id: "c1",
 			agents: [
 				{ pane: 10, cwd: "/tmp", state: "working", program: "omp" },
-				{ pane: 20, cwd: "/tmp", state: "working", command: "tern acp agy" },
+				{ pane: 20, cwd: "/tmp", state: "waiting_input", command: "tern acp agy" },
 			],
 		});
 		service.registerAgent({ pane: 10, alias: "omp-left" });
 		service.registerAgent({ pane: 20, alias: "agy-right" });
 
-		const deferred = { from_pane: 10, to: "agy-right", delivery: "push_when_idle" as const };
-		await service.sendMessage({ ...deferred, body: "First task" });
-		await service.sendMessage({ ...deferred, body: "Second task" });
-		expect(asks.length).toBe(0);
-
-		// Transition to waiting_input -> STILL must NOT push!
-		await service.handleWindowEvent({
-			window_id: "default",
-			conn_id: "c1",
-			type: "agent_state",
-			payload: { pane: 20, old: "working", new: "waiting_input" },
-		});
+		await service.sendMessage({ from_pane: 10, to: "agy-right", body: "First task" });
+		await service.sendMessage({ from_pane: 10, to: "agy-right", body: "Second task" });
 		expect(asks.length).toBe(0);
 
 		// Transition to idle -> merges both messages into ONE digest prompt!
@@ -1119,8 +1107,8 @@ describe("Body-first posts and managed tasks", () => {
 		// Saved result for reaped pane 41 remains readable via intercom_task_read.
 		expect(await read(message_id, 1)).toMatchObject({ status: "done", steps: [{ step: 1, pane: 41, last_message: "result-1" }] });
 
-		// Silent @all board_event (inbox_only) must NOT adopt finished task panes 42/43.
-		await service.sendMessage({ to: "@all", kind: "board_event", delivery: "inbox_only", body: "card moved" }, 1);
+		// Silent @note board_event must NOT adopt finished task panes 42/43.
+		await service.sendMessage({ to: "@note", kind: "board_event", body: "card moved" }, 1);
 		// Read-only intercom_read_agent refreshes 42's grace window without permanently adopting it.
 		const origDue43 = service.db.listTaskReaps().find(r => r.pane === 43)!.reap_after;
 		await service.readAgent({ target: 42 }, 1);
@@ -1329,9 +1317,9 @@ describe("HTTP + SSE + Streamable MCP + Stdio Shim end-to-end", () => {
 			const { service } = server;
 			service.registerAgent({ pane: 12, alias: "reviewer" });
 			service.registerAgent({ pane: 14 });
-			const root = await service.sendMessage({ to: 12, human: true, body: "Review", delivery: "inbox_only" });
+			const root = await service.sendMessage({ to: 12, human: true, body: "Review" });
 			const body = "已核对".repeat(200);
-			await service.sendMessage({ from_pane: 12, to: 14, thread_id: root.thread_id, in_reply_to: root.message_id, body, delivery: "inbox_only" });
+			await service.sendMessage({ from_pane: 12, to: 14, thread_id: root.thread_id, in_reply_to: root.message_id, body });
 			const { messages } = await nextHub();
 			expect(messages[0]).toMatchObject({ from_pane: 12, from_label: "reviewer", in_reply_to: root.message_id, body });
 			expect(messages[1]).toMatchObject({ from_pane: null, in_reply_to: null, id: root.message_id });
@@ -1510,7 +1498,7 @@ describe("Shared blackboard unread activity awareness", () => {
 			const noteThread = await service.sendMessage({ to: "@note", human: true, body: "Release freeze starts at 18:00" }, 1);
 			const fyiThread = await service.sendMessage({
 				from_pane: 20,
-				to: 30,
+				to: "@note",
 				kind: "fyi",
 				body: "Staging DB seeded with test fixtures",
 			}, 1);
@@ -1532,7 +1520,7 @@ describe("Shared blackboard unread activity awareness", () => {
 			expect(digest1).toContain(noteThread.thread_id);
 			expect(digest1).toContain("human -> @note");
 			expect(digest1).toContain(fyiThread.thread_id);
-			expect(digest1).toContain("1 @you");
+			expect(digest1).toContain("Staging DB seeded with test fixtures");
 			expect(digest1).not.toContain("Secret room 2 note");
 
 			// Frontend chooses to open ONLY apiThread -> marks apiThread read without acking fyi delivery or repeating notice.
@@ -1715,16 +1703,16 @@ describe("Shared blackboard unread activity awareness", () => {
 	test("stateless messages: reading own inbox/history or replying cancels pending pushes, while intercom_mark_read covers threads, messages, room, and legacy ack", async () => {
 		const { running, service, asks, request } = await blackboardRoom();
 		try {
-			// Put pane 30 into working so push_when_idle stays queued.
+			// Put pane 30 into waiting_input so pending pushes stay queued until read or idle.
 			await service.handleWindowEvent({
 				window_id: "w1", conn_id: "c1", session_id: 1,
-				type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "working" },
+				type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "waiting_input" },
 			});
 
 			// 1. Thread with an earlier peer message + a queued @frontend message.
 			const peerLead = await service.sendMessage({ from_pane: 10, to: 20, body: "Peer context before tapping frontend" }, 1);
 			const queuedInbox = await service.sendMessage({
-				from_pane: 10, to: 30, thread_id: peerLead.thread_id, body: "Pull this via inbox while working", delivery: "push_when_idle",
+				from_pane: 10, to: 30, thread_id: peerLead.thread_id, body: "Pull this via inbox while waiting_input",
 			}, 1);
 			expect(service.whoami(30).queued_count).toBe(1);
 			expect(service.whoami(30).unread_count).toBe(1);
@@ -1744,14 +1732,14 @@ describe("Shared blackboard unread activity awareness", () => {
 			expect(service.whoami(30).unread_threads.map((t) => t.thread_id)).toEqual([peerLead.thread_id]);
 
 			// 2. Queued push read via intercom_history(thread_id) is also consumed and does NOT push on idle.
-			const queuedHist = await service.sendMessage({ from_pane: 10, to: 30, body: "Read via history while working", delivery: "push_when_idle" }, 1);
+			const queuedHist = await service.sendMessage({ from_pane: 10, to: 30, body: "Read via history while waiting_input" }, 1);
 			expect(service.whoami(30).queued_count).toBe(1);
 			await dispatchMcpTool(service, "intercom_history", { thread_id: queuedHist.thread_id }, { pane: 30 });
 			expect(service.whoami(30).queued_count).toBe(0);
 			expect(service.whoami(30).unread_count).toBe(0);
 
 			// 3. Replying with in_reply_to cancels any pending push on the replied-to message.
-			const queuedReply = await service.sendMessage({ from_pane: 10, to: 30, body: "Need quick answer", delivery: "push_when_idle" }, 1);
+			const queuedReply = await service.sendMessage({ from_pane: 10, to: 30, body: "Need quick answer" }, 1);
 			expect(service.whoami(30).queued_count).toBe(1);
 			await service.sendMessage({
 				from_pane: 30, to: 10, thread_id: queuedReply.thread_id, in_reply_to: queuedReply.message_id, body: "Got it!",
@@ -1762,21 +1750,21 @@ describe("Shared blackboard unread activity awareness", () => {
 			const asksBeforeIdle = asks.filter((a) => a.pane === 30).length;
 			await service.handleWindowEvent({
 				window_id: "w1", conn_id: "c1", session_id: 1,
-				type: "agent_state", payload: { pane: 30, session: 1, old: "working", new: "idle" },
+				type: "agent_state", payload: { pane: 30, session: 1, old: "waiting_input", new: "idle" },
 			});
 			expect(asks.filter((a) => a.pane === 30)).toHaveLength(asksBeforeIdle);
 
 			// 4. intercom_mark_read: empty call errors; thread_id / message_ids / all:true work; session isolation & legacy intercom_ack work.
 			await service.handleWindowEvent({
 				window_id: "w1", conn_id: "c1", session_id: 1,
-				type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "working" },
+				type: "agent_state", payload: { pane: 30, session: 1, old: "idle", new: "waiting_input" },
 			});
 			expect((await dispatchMcpTool(service, "intercom_mark_read", {}, { pane: 30 })).isError).toBe(true);
 
 			const noteA = await service.sendMessage({ to: "@note", human: true, body: "Board note A" }, 1);
 			const noteB = await service.sendMessage({ to: "@note", human: true, body: "Board note B" }, 1);
-			const queuedMark = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via mark_read", delivery: "push_when_idle" }, 1);
-			const queuedLegacy = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via legacy ack", delivery: "push_when_idle" }, 1);
+			const queuedMark = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via mark_read" }, 1);
+			const queuedLegacy = await service.sendMessage({ from_pane: 10, to: 30, body: "Skip via legacy ack" }, 1);
 			const room2Note = await service.sendMessage({ to: "@note", human: true, body: "Room 2 private" }, 2);
 
 			// Mark noteA by thread_id + queuedMark by message_ids via intercom_mark_read.

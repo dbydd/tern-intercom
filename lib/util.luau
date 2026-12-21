@@ -270,14 +270,10 @@ function M.agent_display_name(agent: { [string]: any }): string
 	return "agent · " .. short_id
 end
 
---- Derive a concise agent kind chip (`omp`, `omp · irc`, `omp · mesh`, `mcp · ext`, `acp:agy`, etc.).
+--- Derive a concise agent kind chip (`omp`, `mcp · ext`, `acp:agy`, etc.).
 function M.agent_kind_label(agent: { [string]: any }): string
-	if agent.origin == "omp_external" then
-		return "omp · mesh"
-	elseif agent.origin == "mcp_external" then
+	if agent.origin == "mcp_external" then
 		return "mcp · ext"
-	elseif agent.transport == "omp_irc" then
-		return "omp · irc"
 	end
 	local cmd = if type(agent.command) == "string" then agent.command else ""
 	if cmd ~= "" then

@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	resolveDataDir,
+	resolveOmpExtensionsDir,
 	resolveOmpMcpPath,
 	resolveTernConfigDir,
 	resolveTernPluginsDir,
@@ -52,6 +53,8 @@ describe("cross-platform Tern paths", () => {
 		);
 		expect(resolveOmpMcpPath({}, "/home/alice")).toBe("/home/alice/.omp/agent/mcp.json");
 		expect(resolveOmpMcpPath({ OMP_AGENT_DIR: "/custom/omp" }, "/home/alice")).toBe("/custom/omp/mcp.json");
+		expect(resolveOmpExtensionsDir({}, "/home/alice")).toBe("/home/alice/.omp/agent/extensions");
+		expect(resolveOmpExtensionsDir({ OMP_AGENT_DIR: "/custom/omp" }, "/home/alice")).toBe("/custom/omp/extensions");
 
 		// Legacy Linux ~/.local/share fallback when XDG_STATE_HOME data dir does not exist yet.
 		const home = makeTempDir("tern-linux-");
@@ -73,10 +76,12 @@ describe("one-command setup engine", () => {
 		const binDir = join(home, ".local", "bin");
 		const fakeBun = join(root, "bin", "bun");
 		mkdirSync(join(pluginDir, "bin"), { recursive: true });
+		mkdirSync(join(pluginDir, "omp-extension"), { recursive: true });
 		mkdirSync(join(root, "bin"), { recursive: true });
 		mkdirSync(ternConfig, { recursive: true });
 		writeFileSync(join(pluginDir, "plugin.toml"), 'schema = 1\nid = "tern-intercom"\n');
 		writeFileSync(join(pluginDir, "bin", "tern-intercom.ts"), "#!/usr/bin/env bun\n");
+		writeFileSync(join(pluginDir, "omp-extension", "index.ts"), "export default function () {}\n");
 		writeFileSync(fakeBun, "#!/bin/sh\nexit 0\n");
 		chmodSync(fakeBun, 0o755);
 		return { root, home, pluginDir, ternConfig, binDir, fakeBun };
@@ -141,6 +146,10 @@ describe("one-command setup engine", () => {
 		expect(report.steps.find((s) => s.step === "launcher")?.status).toBe("installed");
 		expect(report.steps.find((s) => s.step === "tern_mcp")?.status).toBe("configured");
 		expect(report.steps.find((s) => s.step === "omp_mcp")?.status).toBe("configured");
+		expect(report.steps.find((s) => s.step === "omp_extension")?.status).toBe("linked");
+		const extLink = join(ompDir, "extensions", "tern-intercom");
+		expect(lstatSync(extLink).isSymbolicLink()).toBe(true);
+		expect(readlinkSync(extLink)).toBe(join(pluginDir, "omp-extension"));
 		expect(report.notes).toEqual([]);
 		expect(ran).toEqual([["/usr/local/bin/tern", "plugin", "link", pluginDir]]);
 
@@ -198,7 +207,24 @@ describe("one-command setup engine", () => {
 		expect(check.steps.find((s) => s.step === "plugin")?.status).toBe("ok");
 		expect(check.steps.find((s) => s.step === "tern_mcp")?.status).toBe("ok");
 		expect(check.steps.find((s) => s.step === "omp_mcp")?.status).toBe("ok");
+		expect(check.steps.find((s) => s.step === "omp_extension")?.status).toBe("ok");
 		expect(formatSetupReport(check)).toContain("tern-intercom setup check");
+
+		// Uninstall cleanly removes the managed omp extension symlink too.
+		const uninstalled = await runSetup({
+			mode: "uninstall",
+			pluginDir,
+			binDir,
+			bunPath: fakeBun,
+			ternPath: "/usr/local/bin/tern",
+			env: { PATH: `${binDir}:/usr/bin` },
+			plat: "darwin",
+			home,
+			runCmd,
+		});
+		expect(uninstalled.ok).toBe(true);
+		expect(uninstalled.steps.find((s) => s.step === "omp_extension")?.status).toBe("removed");
+		expect(existsSync(extLink)).toBe(false);
 	});
 
 	test("dry-run writes nothing, disabled entry is respected without --force, broken path auto-repairs, and uninstall cleans up", async () => {

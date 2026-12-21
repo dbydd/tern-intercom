@@ -97,7 +97,7 @@ Commands:
   agents [--refresh]                               List live Tern agents (omp + ACP)
   register [--alias A] [--role R] [--pane N] [--parent <alias|id|none>]
   send '<body>' [--result inline|handle]              Post body-only with inline @mentions/@task(...)
-  send <target|@all|@carly> <message...> [--kind K] [--delivery D] [--thread T] [--reply-to ID] [--human]
+  send <target|@all|@carly> <message...> [--kind K] [--thread T] [--reply-to ID] [--human]
   inbox [--pane N] [--all]                         Show inbox messages
   activity [--pane N] [--only-unnoticed]           Show unread shared blackboard threads
   mark-read [<msg_id...>] [--thread T] [--all] [--pane N]
@@ -105,7 +105,7 @@ Commands:
   history clear --yes                              Delete this Tern session's chat and pending messages
   spawn <cwd> <prompt...> [--agent omp|agy|...] [--alias A] [--how split|tab] [--parent <alias|id|none>] [--visible|--parked]
   park <alias|id> | unpark <alias|id>              Move an agent into or out of the parked deck
-  flush [--pane N]                                 Flush eligible deliveries (busy panes: push_now only)
+  flush [--pane N]                                 Flush queued deliveries
   hub                                              Peek at Intercom Chat or focus it if open
   board open <path> | read [board] | add <lane> <text> | claim <match>
   whiteboard open | read
@@ -223,7 +223,6 @@ async function main(): Promise<void> {
 				body,
 				task: bodyOnly && typeof flags.result === "string" ? { result: flags.result } : undefined,
 				kind: typeof flags.kind === "string" ? flags.kind : undefined,
-				delivery: typeof flags.delivery === "string" ? flags.delivery : undefined,
 				thread_id: typeof flags.thread === "string" ? flags.thread : undefined,
 				in_reply_to: typeof flags["reply-to"] === "string" ? flags["reply-to"] : undefined,
 				human: flags.human === true,

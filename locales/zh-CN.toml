@@ -121,7 +121,6 @@ role = "角色"
 directory = "目录"
 queue = "队列"
 pane = "窗格"
-irc = "IRC"
 latest = "最新消息"
 
 [chat]

@@ -274,7 +274,6 @@ function M.collect_agent_rows(cx: WindowCx): { { [string]: any } }
 
 		table.insert(rows, {
 			pane = a.pane,
-			pid = nullable(if type(a.pid) == "number" then a.pid else nil),
 			title = if info and type(info.title) == "string" then info.title else "",
 			cwd = if type(a.cwd) == "string" then a.cwd else (if info and type(info.cwd) == "string" then info.cwd else ""),
 			command = nullable(cmd),
@@ -656,27 +655,22 @@ function M.dispatch(
 		return
 	end
 
-	if method == "agents.ask" or method == "agents.insert" then
+	if method == "agents.ask" then
 		local pane = params.pane
 		local text = params.text
-		local typed_only = method == "agents.insert"
 		if type(pane) ~= "number" then
-			reply(false, make_err("INVALID_PARAMS", method .. " requires numeric pane"))
+			reply(false, make_err("INVALID_PARAMS", "agents.ask requires numeric pane"))
 			return
 		end
 		if type(text) ~= "string" or util.trim(text) == "" then
-			reply(false, make_err("INVALID_PARAMS", method .. " requires non-empty text"))
+			reply(false, make_err("INVALID_PARAMS", "agents.ask requires non-empty text"))
 			return
 		end
 
 		local agent = find_agent_info(cx, pane)
 		if agent ~= nil then
 			if agent.state == "exited" then
-				if typed_only then
-					reply(true, { status = "exited", delivered = false, transport = "agents_insert", error = "agent has exited" })
-				else
-					reply(false, make_err("AGENT_EXITED", "agent has exited"))
-				end
+				reply(false, make_err("AGENT_EXITED", "agent has exited"))
 				return
 			end
 			if agent.state == "waiting_input" then
@@ -685,42 +679,8 @@ function M.dispatch(
 			end
 		end
 
-		-- Prefer Tern's native pane/session message insertion API when available.
-		local agents_api: any = cx.agents
-		if type(agents_api.insert) == "function" then
-			local ok, res = pcall(function()
-				return agents_api:insert(pane, text)
-			end)
-			if not ok then
-				local message = tostring(res)
-				reply(false, make_err(map_error_code(message), message))
-				return
-			end
-			local status = if type(res) == "table" and type(res.status) == "string" then res.status else "accepted"
-			local transport = if type(res) == "table" and type(res.transport) == "string" then res.transport else "agents_insert"
-			local err_msg = if type(res) == "table" and type(res.error) == "string" then res.error else nil
-			if typed_only then
-				reply(true, {
-					status = status,
-					delivered = status == "accepted" or status == "queued",
-					transport = transport,
-					error = nullable(err_msg),
-				})
-				return
-			end
-			if status == "busy" then
-				reply(false, make_err("PROMPT_PENDING", err_msg or "agent already has a pending prompt"))
-				return
-			end
-			if status == "exited" then
-				reply(false, make_err("AGENT_EXITED", err_msg or "agent has exited"))
-				return
-			end
-			reply(true, { delivered = true, status = status, transport = transport })
-			return
-		end
-
-		-- Fallback for stock Tern versions without `cx.agents:insert`.
+		-- Tern owns prompt readiness and routing for both omp and ACP. A surface snapshot
+		-- is neither a reliable locator for the composer nor a lock on user input.
 		local ok, err = pcall(function()
 			cx.agents:ask(pane, text)
 		end)
@@ -733,15 +693,10 @@ function M.dispatch(
 			elseif string.find(low, "not ready", 1, true) or string.find(message, "尚未就绪", 1, true) then
 				code = "NOT_READY"
 			end
-			if typed_only and (code == "PROMPT_PENDING" or code == "AGENT_EXITED" or code == "NOT_FOUND") then
-				local mapped_status = if code == "PROMPT_PENDING" then "busy" else "exited"
-				reply(true, { status = mapped_status, delivered = false, transport = "agents_ask", error = message })
-				return
-			end
 			reply(false, make_err(code, message))
 			return
 		end
-		reply(true, { delivered = true, status = "accepted", transport = "agents_ask" })
+		reply(true, { delivered = true, transport = "agents_ask" })
 		return
 	end
 

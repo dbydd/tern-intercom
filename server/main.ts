@@ -1,7 +1,5 @@
 import { appendFileSync } from "node:fs";
 import { startCompanionServer } from "./http.ts";
-import { MeshBridge } from "./mesh-bridge.ts";
-import { createOmpIrcAdapter } from "./omp-mesh.ts";
 import { ensureDataDir, logPath, resolveDataDir } from "./paths.ts";
 
 const dataDir = ensureDataDir(resolveDataDir());
@@ -26,22 +24,6 @@ const running = startCompanionServer({
 		process.exit(0);
 	},
 });
-
-if (process.env.TERN_INTERCOM_DISABLE_OMP_MESH !== "1") {
-	const mesh = new MeshBridge(
-		({ clientPid, initialState }) => createOmpIrcAdapter({ clientPid, initialState }),
-		running.service.createMeshCallbacks(),
-	);
-	void mesh
-		.start()
-		.then(() => {
-			running.service.attachMesh(mesh);
-			log("INFO", "omp IRC mesh bridge connected");
-		})
-		.catch((err) => {
-			log("WARN", `omp IRC mesh unavailable: ${err instanceof Error ? err.message : String(err)}`);
-		});
-}
 
 log("INFO", `companion started on http://${running.info.host}:${running.info.port} (pid=${running.info.pid}, data=${dataDir})`);
 

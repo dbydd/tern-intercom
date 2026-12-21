@@ -22,6 +22,7 @@ export interface CompanionServerOptions {
 	orphanTimeoutMs?: number;
 	retryDelayMs?: number;
 	maxRetryDelayMs?: number;
+	agentPushTimeoutMs?: number;
 	taskReapTtlMs?: number;
 	taskReapMaxRetained?: number;
 	writeServerFile?: boolean;
@@ -90,6 +91,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 		dataDir,
 		retryDelayMs: opts.retryDelayMs,
 		maxRetryDelayMs: opts.maxRetryDelayMs,
+		agentPushTimeoutMs: opts.agentPushTimeoutMs,
 		taskReapTtlMs: opts.taskReapTtlMs,
 		taskReapMaxRetained: opts.taskReapMaxRetained,
 	});
@@ -217,6 +219,92 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 				if (method === "POST" && path === "/bridge/reply") {
 					const body = await readJsonBody<RpcReply>(req);
 					const matched = bridge.handleReply(body);
+					return json({ ok: true, matched });
+				}
+
+				// ---- Direct Agent Extension Push Stream (omp extension) ----
+				if (method === "GET" && path === "/api/agent/stream") {
+					const headerPaneEarly = numericHeader(req, "x-tern-pane");
+					const paneParam = url.searchParams.get("pane");
+					const pane =
+						paneParam && /^\d+$/.test(paneParam) && Number(paneParam) > 0
+							? Number(paneParam)
+							: headerPaneEarly;
+					if (pane === undefined || pane <= 0) {
+						return json({ error: { code: "BAD_REQUEST", message: "Missing numeric pane or X-Tern-Pane" } }, 400);
+					}
+					const encoder = new TextEncoder();
+					let connId = "";
+					let pingTimer: Timer | null = null;
+					let closed = false;
+					const cleanup = () => {
+						if (closed) return;
+						closed = true;
+						if (pingTimer) {
+							clearInterval(pingTimer);
+							pingTimer = null;
+						}
+						if (connId) service.agentPush.detach(pane, connId);
+					};
+					req.signal.addEventListener("abort", cleanup, { once: true });
+					const stream = new ReadableStream<Uint8Array>({
+						start: (controller) => {
+							const send = (event: string, data: unknown): boolean => {
+								if (closed) return false;
+								try {
+									controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+									return true;
+								} catch {
+									cleanup();
+									return false;
+								}
+							};
+							const close = () => {
+								cleanup();
+								try {
+									controller.close();
+								} catch {
+									// Already closed.
+								}
+							};
+							connId = service.agentPush.attach(pane, send, close);
+							controller.enqueue(encoder.encode(": connected\n\n"));
+							send("ready", { conn_id: connId, pane });
+							const hbMs = opts.heartbeatMs ?? 15_000;
+							if (hbMs > 0) {
+								pingTimer = setInterval(() => {
+									try {
+										controller.enqueue(encoder.encode(": ping\n\n"));
+									} catch {
+										cleanup();
+									}
+								}, hbMs);
+							}
+							// Deliver any messages queued while this agent pane was starting or reconnecting.
+							void service.scheduler.flushPane(pane);
+						},
+						cancel: cleanup,
+					});
+					return new Response(stream, {
+						status: 200,
+						headers: {
+							"content-type": "text/event-stream; charset=utf-8",
+							"cache-control": "no-cache, no-transform",
+							connection: "keep-alive",
+						},
+					});
+				}
+
+				if (method === "POST" && path === "/api/agent/ack") {
+					const body = await readJsonBody<{ push_id?: string; ok?: boolean; receipt?: string; error?: string }>(req);
+					if (typeof body.push_id !== "string" || !body.push_id.trim()) {
+						return json({ error: { code: "BAD_REQUEST", message: "push_id is required" } }, 400);
+					}
+					const matched = service.agentPush.ack(body.push_id, {
+						ok: body.ok !== false,
+						receipt: typeof body.receipt === "string" ? body.receipt : undefined,
+						error: typeof body.error === "string" ? body.error : undefined,
+					});
 					return json({ ok: true, matched });
 				}
 
@@ -374,7 +462,6 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						meta: body.meta as Record<string, unknown> | undefined,
 						body: String(body.body ?? ""),
 						kind: body.kind as never,
-						delivery: body.delivery as never,
 						thread_id: typeof body.thread_id === "string" ? body.thread_id : undefined,
 						in_reply_to: typeof body.in_reply_to === "string" ? body.in_reply_to : undefined,
 						idempotency_key: typeof body.idempotency_key === "string" ? body.idempotency_key : undefined,

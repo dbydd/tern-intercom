@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -6,6 +6,7 @@ import {
 	readServerJson,
 	resolveDataDir,
 	resolveOmpAgentDir,
+	resolveOmpExtensionsDir,
 	resolveOmpMcpPath,
 	resolveTernPluginsDir,
 	resolveTernSettingsPath,
@@ -198,6 +199,8 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 	const settingsPath = resolveTernSettingsPath(env, plat, home);
 	const ompAgentDir = resolveOmpAgentDir(env, home);
 	const ompMcpPath = resolveOmpMcpPath(env, home);
+	const ompExtensionsDir = resolveOmpExtensionsDir(env, home);
+	const ompExtensionPath = join(ompExtensionsDir, PLUGIN_ID);
 	const dataDir = resolveDataDir(env, plat, home);
 	const binDir = resolve(opts.binDir?.trim() || join(home, ".local", "bin"));
 	const launcherPath = join(binDir, PLUGIN_ID);
@@ -301,6 +304,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 
 		if (!existsSync(ompAgentDir)) {
 			steps.push({ step: "omp_mcp", status: "skipped", path: ompMcpPath, detail: "omp not detected" });
+			steps.push({ step: "omp_extension", status: "skipped", path: ompExtensionPath, detail: "omp not detected" });
 		} else {
 			try {
 				const { data } = readJsonObject(ompMcpPath);
@@ -326,6 +330,44 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 					step: "omp_mcp",
 					status: "error",
 					path: ompMcpPath,
+					detail: err instanceof Error ? err.message : String(err),
+				});
+			}
+
+			try {
+				let stat = null;
+				try {
+					stat = lstatSync(ompExtensionPath);
+				} catch {
+					stat = null;
+				}
+				if (!stat) {
+					steps.push({
+						step: "omp_extension",
+						status: "missing",
+						path: ompExtensionPath,
+						detail: "direct push extension not installed (falls back to Tern agents.ask)",
+					});
+				} else if (!existsSync(join(ompExtensionPath, "index.ts"))) {
+					steps.push({
+						step: "omp_extension",
+						status: "error",
+						path: ompExtensionPath,
+						detail: stat.isSymbolicLink() ? "broken symlink target (missing index.ts)" : "missing index.ts",
+					});
+				} else {
+					steps.push({
+						step: "omp_extension",
+						status: "ok",
+						path: ompExtensionPath,
+						detail: stat.isSymbolicLink() ? `linked -> ${readlinkSync(ompExtensionPath)}` : "installed",
+					});
+				}
+			} catch (err) {
+				steps.push({
+					step: "omp_extension",
+					status: "error",
+					path: ompExtensionPath,
 					detail: err instanceof Error ? err.message : String(err),
 				});
 			}
@@ -416,8 +458,39 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 					detail: err instanceof Error ? err.message : String(err),
 				});
 			}
+
+			// 3b. omp extension symlink (~/.omp/agent/extensions/tern-intercom)
+			try {
+				let stat = null;
+				try {
+					stat = lstatSync(ompExtensionPath);
+				} catch {
+					stat = null;
+				}
+				if (!stat) {
+					steps.push({ step: "omp_extension", status: "unchanged", path: ompExtensionPath, detail: "not present" });
+				} else if (!stat.isSymbolicLink() && !force) {
+					steps.push({
+						step: "omp_extension",
+						status: "skipped",
+						path: ompExtensionPath,
+						detail: "not a managed symlink (pass --force to remove)",
+					});
+				} else {
+					if (!dryRun) rmSync(ompExtensionPath, { recursive: true, force: true });
+					steps.push({ step: "omp_extension", status: "removed", path: ompExtensionPath });
+				}
+			} catch (err) {
+				steps.push({
+					step: "omp_extension",
+					status: "error",
+					path: ompExtensionPath,
+					detail: err instanceof Error ? err.message : String(err),
+				});
+			}
 		} else {
 			steps.push({ step: "omp_mcp", status: "skipped", path: ompMcpPath });
+			steps.push({ step: "omp_extension", status: "skipped", path: ompExtensionPath });
 		}
 
 		// 4. Tern plugin
@@ -646,14 +719,12 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 	}
 
 	// 4. omp ~/.omp/agent/mcp.json -> mcpServers["tern-intercom"]
+	// 5. omp direct-push extension (~/.omp/agent/extensions/tern-intercom)
 	const ompMode = opts.omp ?? "auto";
 	if (ompMode === "disable" || (ompMode === "auto" && !existsSync(ompAgentDir))) {
-		steps.push({
-			step: "omp_mcp",
-			status: "skipped",
-			path: ompMcpPath,
-			detail: ompMode === "disable" ? "disabled by flag" : "omp not detected (pass --omp to create)",
-		});
+		const skipDetail = ompMode === "disable" ? "disabled by flag" : "omp not detected (pass --omp to create)";
+		steps.push({ step: "omp_mcp", status: "skipped", path: ompMcpPath, detail: skipDetail });
+		steps.push({ step: "omp_extension", status: "skipped", path: ompExtensionPath, detail: skipDetail });
 	} else {
 		try {
 			const { data } = readJsonObject(ompMcpPath);
@@ -695,6 +766,63 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 				path: ompMcpPath,
 				detail: err instanceof Error ? err.message : String(err),
 			});
+		}
+
+		const extSourceDir = join(dirname(dirname(resolvedEntry)), "omp-extension");
+		if (!existsSync(join(extSourceDir, "index.ts"))) {
+			steps.push({
+				step: "omp_extension",
+				status: "skipped",
+				path: ompExtensionPath,
+				detail: "omp-extension/index.ts not found in plugin directory",
+			});
+		} else {
+			try {
+				let stat = null;
+				try {
+					stat = lstatSync(ompExtensionPath);
+				} catch {
+					stat = null;
+				}
+				if (stat && stat.isSymbolicLink()) {
+					const currentTarget = resolve(dirname(ompExtensionPath), readlinkSync(ompExtensionPath));
+					if (currentTarget === resolve(extSourceDir)) {
+						steps.push({ step: "omp_extension", status: "unchanged", path: ompExtensionPath, detail: extSourceDir });
+					} else {
+						if (!dryRun) {
+							rmSync(ompExtensionPath, { recursive: true, force: true });
+							symlinkSync(extSourceDir, ompExtensionPath, "dir");
+						}
+						steps.push({ step: "omp_extension", status: "updated", path: ompExtensionPath, detail: extSourceDir });
+					}
+				} else if (stat && !force) {
+					steps.push({
+						step: "omp_extension",
+						status: "unchanged",
+						path: ompExtensionPath,
+						detail: "existing custom extension preserved (pass --force to replace)",
+					});
+				} else {
+					if (!dryRun) {
+						mkdirSync(ompExtensionsDir, { recursive: true });
+						if (stat) rmSync(ompExtensionPath, { recursive: true, force: true });
+						symlinkSync(extSourceDir, ompExtensionPath, "dir");
+					}
+					steps.push({
+						step: "omp_extension",
+						status: stat ? "updated" : "linked",
+						path: ompExtensionPath,
+						detail: extSourceDir,
+					});
+				}
+			} catch (err) {
+				steps.push({
+					step: "omp_extension",
+					status: "error",
+					path: ompExtensionPath,
+					detail: err instanceof Error ? err.message : String(err),
+				});
+			}
 		}
 	}
 

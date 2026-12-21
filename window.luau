@@ -25,8 +25,6 @@ local SIDEBAR_RATIO_CHAT_KEY = "intercom.sidebar_ratio.chat"
 local SIDEBAR_RATIO_AGENTS_KEY = "intercom.sidebar_ratio.agents"
 local RECONCILE_MS = 30000
 
-local is_macos = tern.runtime.os == "macos"
-local MOD = if is_macos then "cmd+alt+shift" else "ctrl+alt+shift"
 
 -- Runtime state (per Tern window VM)
 local unloading = false
@@ -1168,7 +1166,6 @@ local function prompt_send_to_target(
 			to = target,
 			body = util.trim(text),
 			kind = if thread_id ~= nil then "reply" else "request",
-			delivery = "auto",
 			human = true,
 		}
 		if thread_id ~= nil then
@@ -2170,13 +2167,6 @@ tern.command({
 	end,
 })
 
--- Clean non-colliding chords for on-demand access
-tern.bind(MOD .. "+m", CMD_PREFIX .. "peek_chat")
-tern.bind(MOD .. "+a", CMD_PREFIX .. "peek_agents")
-tern.bind(MOD .. "+i", CMD_PREFIX .. "toggle_chat_sidebar")
-tern.bind(MOD .. "+s", CMD_PREFIX .. "quick_send")
-tern.bind(MOD .. "+j", CMD_PREFIX .. "jump_waiting")
-tern.bind(MOD .. "+n", CMD_PREFIX .. "spawn_agent")
 
 -- The focused pane owns the display label, never the shared session name.
 -- Returning nil restores Tern's title, including any name the user has set.
@@ -2695,7 +2685,6 @@ tern.carly.export("send", {
 		targets = if type(o.targets) == "table" then tern.json.array(o.targets) else o.targets,
 		body = body,
 		kind = kind,
-		delivery = o.delivery or "auto",
 		thread_id = o.thread_id,
 		in_reply_to = o.in_reply_to,
 		idempotency_key = o.idempotency_key,

@@ -237,7 +237,7 @@ Failure:
   - `id INTEGER PRIMARY KEY AUTOINCREMENT`
   - `message_id TEXT NOT NULL`
   - `target_pane INTEGER NOT NULL`
-  - `mode TEXT NOT NULL` (`push_when_idle | push_now | inbox_only`)
+  - `mode TEXT NOT NULL` (`push_now | inbox_only`)
   - `status TEXT NOT NULL` (`queued | pushing | delivered | acked | failed`)
   - `attempts INTEGER NOT NULL DEFAULT 0`
   - `last_error TEXT`
@@ -251,16 +251,15 @@ Failure:
 
 ### 3.2 Delivery Rules
 
-1. **Default Delivery Policy (`delivery = "auto"`)**:
-   - `request`, `handoff` → `push_now` for both native `omp` and ACP. Tern owns prompt submission and queuing. Explicit `delivery` (`push_when_idle`, `inbox_only`) overrides this choice.
-   - `reply` → if the target pane has an active `intercom_wait_reply` waiter on this `thread_id`, resolve it immediately and mark delivery `delivered` without a second prompt; otherwise `push_now`.
-   - `fyi`, `board_event` → `inbox_only` (recorded on the shared blackboard without waking the recipient; surfaced passively via blackboard unread awareness).
+1. **Two-Semantic Delivery Policy**:
+   - **Addressed messages** (`@alias`, `@42`, `@all`, `@carly`, explicit `to`/`targets`, or `in_reply_to`) → always `push_now` for both native `omp` and ACP, regardless of `kind`. Tern owns prompt submission and queuing. The only exception is a `reply` whose target pane already has an active `intercom_wait_reply` waiter on that `thread_id` (resolved immediately and marked `delivered` without a second prompt).
+   - **Unaddressed blackboard notes** (no `@mention` or `@note`) → written to the shared blackboard with zero deliveries; never interrupts or wakes any recipient, and surfaced passively via blackboard unread awareness.
 2. **Per-Pane Serial Lock and Waiting-Input Guard**:
    - Never submit to `waiting_input` or `exited` agents. Tern handles prompt readiness and user input; Intercom does not inspect editor nodes or inject keystrokes.
    - Mute and session pause hold automatic pushes until unmuted, resumed or manually flushed. Managed task panes hold all pushes until result capture finishes.
-   - One `agents.ask` at a time per pane. While `working` only `push_now` is eligible. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
-   - If Tern already has a pending native prompt or reports `NOT_READY`, retry that pane with bounded backoff (`2s` → `5s`) even during a long turn. A refusal never changes the requested delivery mode. Other recipients are not retried.
-   - During native retry backoff, a recipient’s own Intercom MCP result can carry the full pending `push_now` digest. Submission and this fallback are mutually exclusive. Muted, paused, approval-blocked, managed, explicitly deferred and inbox-only deliveries are excluded.
+   - One `agents.ask` at a time per pane. Tern's acceptance completes a busy batch and releases any queued follow-up without a new state event. An idle submission waits for `working` or a `12s` safety timeout after acceptance.
+   - If Tern already has a pending native prompt or reports `NOT_READY`, retry that pane with bounded backoff (`2s` → `5s`) even during a long turn. Other recipients are not retried.
+   - During native retry backoff, a recipient’s own Intercom MCP result can carry the full pending `push_now` digest. Submission and this fallback are mutually exclusive. Muted, paused, approval-blocked and managed panes are excluded.
 
    - Multiple `queued` deliveries for the same pane collapse into ONE structured prompt:
      ```text
@@ -385,7 +384,7 @@ All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent reques
 | `/api/messages/read` | `POST` | `{ pane?: number, message_ids?: string[], thread_id?: string, thread_ids?: string[], all?: boolean }` (compat alias: `/api/messages/ack`) |
 | `/api/messages/wait` | `POST` | `{ pane?: number, thread_id: string, after_message_id?: string, timeout_ms?: number }` |
 | `/api/history/clear` | `POST` | `{ confirm: true }` for the caller’s named session only; deletes threads, messages and deliveries, cancels waiters and pending pushes, increments `history_revision`, reclaims unreferenced managed history files. Returns counts and `attachment_errors`. |
-| `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt eligible agent deliveries (only `push_now` while working). A room-wide flush also attempts eligible Carly requests without overriding the room's pause setting. |
+| `/api/messages/flush` | `POST` | `{ pane?: number }` — force-attempt queued agent deliveries. A room-wide flush also attempts queued Carly requests without overriding the room's pause setting. |
 | `/api/settings` | `POST` | `{ auto_push_paused?, default_board_path? }` |
 | `/api/board/list` | `GET` | List open/discovered Tern boards |
 | `/api/board/open` | `POST` | `{ path: string, how?, set_default?: boolean }` |
@@ -396,6 +395,8 @@ All endpoints except `/healthz` require `X-Intercom-Token`. CLI and agent reques
 | `/api/board/lane` | `POST` | `{ board?: string\|number, op: "add"\|"rename"\|"remove", title?, lane?, position? }` |
 | `/api/whiteboard` | `POST` | `{ op: "open"\|"read"\|"edit", pane?, how?, focus?, query?, edits? }` |
 | `/api/hub/open` | `POST` | `{ how?, focus? }` |
+| `/api/agent/stream` | `GET` | SSE direct push stream for an in-process agent extension (e.g. `omp-extension/index.ts`) identified by `X-Tern-Pane` or `?pane=N`. Emits `ready` and `push` events (`{ push_id, pane, text, items }`). |
+| `/api/agent/ack` | `POST` | `{ push_id, ok, receipt?, error? }` — authoritative receipt from an agent extension confirming `pi.sendMessage` injection (falls back to `agents.ask` on failure/timeout). |
 | `/mcp` | `POST/GET` | Streamable HTTP MCP endpoint |
 
 ---
@@ -413,7 +414,7 @@ Transport:
 4. `intercom_read_agent` — reads target agent's recent conversation (`omp` structured transcript or ACP `last_message` + screen surface text).
 5. `intercom_spawn_agent` — launches a new Tern managed agent (`omp`, `agy`, `claude`, `codex`, `copilot`, or custom command) via `cx.agents:start`, pre-assigns optional `alias`/`role`, returns `{ pane, alias, command, parent_pane, parked, park_error? }`. Omitting `parent` inherits the live `X-Tern-Pane` caller; `null` selects a root. `parked` defaults to true for children and false for roots.
 6. `intercom_control_agent` — `focus`, `park`, `unpark`, `interrupt`, `stop`, `mute`, or `unmute` a target agent.
-7. `intercom_send` — post `body` with inline mentions and ordered tasks (see `Body-first posts and ordered tasks`). Optional `kind` (`request | reply | fyi | handoff | board_event`), `delivery` (`auto | push_when_idle | push_now | inbox_only`), `thread_id`, `in_reply_to`. For literal posts, give `to` (pane, alias, `@all`, `@note` or `@carly`) or `targets` (live panes, exact aliases or `@carly`; use `["@all", "@carly"]` for both), never both. Carly receipts have `target_alias: "carly"`, `target_pane: null` and an opaque string `delivery_id`; agent receipts remain unchanged. A Carly reply is marked with server-set `meta.carly_sender`. Forward up to eight managed images by `meta.attachments[].id`; `body` can be empty with images.
+7. `intercom_send` — post `body` with inline mentions and ordered tasks (see `Body-first posts and ordered tasks`). Addressed recipients always wake immediately (`push_now`); omit mentions (or use `@note`) to post silently to the blackboard. Optional `kind` (`request | reply | fyi | handoff | board_event`), `thread_id`, `in_reply_to`. For literal posts, give `to` (pane, alias, `@all`, `@note` or `@carly`) or `targets` (live panes, exact aliases or `@carly`; use `["@all", "@carly"]` for both), never both. Carly receipts have `target_alias: "carly"`, `target_pane: null` and an opaque string `delivery_id`; agent receipts remain unchanged. A Carly reply is marked with server-set `meta.carly_sender`. Forward up to eight managed images by `meta.attachments[].id`; `body` can be empty with images.
 8. `intercom_inbox` — fetches caller's unread/unpushed or recent messages (filterable by `thread_id`, `unread_only`, `limit`). Reading your own inbox automatically marks returned messages read and cancels pending pushes for them.
 9. `intercom_mark_read` — optionally marks `message_ids`, `thread_id`/`thread_ids`, or `all: true` read for the caller's pane and cancels any pending pushes for them (rarely needed; legacy `intercom_ack` remains accepted as a compatibility alias).
 10. `intercom_wait_reply` — long-polls Companion for a new reply in `thread_id` (default `timeout_ms = 60000`, max `300000`) — ideal for synchronous multi-agent back-and-forth without polling!

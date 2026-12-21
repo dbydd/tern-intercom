@@ -61,7 +61,6 @@ type MockCxOpts = {
 	ask_err: string?,
 	carly_ask_err: string?,
 	carly_ask_fn: ((text: string) -> ())?,
-	insert_fn: ((pane: number, text: string) -> { status: string, transport: string?, error: string? })?,
 	tocarly_fn: ((pane: number | string, event: string, message: string) -> number)?,
 }
 
@@ -70,7 +69,6 @@ local function make_mock_cx(opts: MockCxOpts?)
 	local log: { [string]: any } = {
 		asked = {},
 		carly_asked = {},
-		inserted = {},
 		surface_reads = 0,
 		toasts = {},
 		focused = {},
@@ -197,12 +195,6 @@ local function make_mock_cx(opts: MockCxOpts?)
 				table.insert(log.asked, { pane = pane, text = text })
 				if cfg.ask_err then error(cfg.ask_err) end
 			end,
-			insert = if cfg.insert_fn
-				then function(_self: any, pane: number, text: string)
-					table.insert(log.inserted, { pane = pane, text = text })
-					return cfg.insert_fn(pane, text)
-				end
-				else nil,
 			transcript = function(_self: any, pane: number)
 				if pane == 101 then
 					return { { role = "assistant", text = "structured omp reply", tools = {} } }
@@ -847,54 +839,6 @@ test("native backpressure is not a delivery and never triggers a second send", f
 		assert_eq(refusal, expected, "preserve the native refusal")
 		assert_eq(#log.asked, 1, "no fallback prompt")
 	end
-end)
-
-test("agents.insert and agents.ask prefer native cx.agents:insert with typed outcomes", function()
-	local statuses: { [number]: { status: string, transport: string?, error: string? } } = {
-		[101] = { status = "accepted", transport = "native" },
-		[102] = { status = "queued" },
-		[103] = { status = "busy", error = "pending" },
-		[104] = { status = "exited", error = "gone" },
-	}
-	local mock_agents: { { [string]: any } } = {
-		{ pane = 101, pid = 1708, state = "idle" },
-		{ pane = 102, command = "tern acp agy", state = "working" },
-		{ pane = 103, command = "tern acp agy", state = "working" },
-	}
-	local cx, log = make_mock_cx({
-		agents = mock_agents,
-		insert_fn = function(pane: number, _text: string)
-			return statuses[pane] or { status = "exited", error = "missing" }
-		end,
-	})
-
-	local rows = rpc.collect_agent_rows(cx)
-	assert_eq(rows[1].pid, 1708, "forwards native child pid when Tern exposes it")
-
-	for pane, want in pairs({ [101] = "accepted", [102] = "queued", [103] = "busy", [104] = "exited" }) do
-		local got_ok = false
-		local got_status = nil
-		rpc.dispatch(cx, "agents.insert", { pane = pane, text = "hello" }, hooks, function(ok, res)
-			got_ok = ok
-			got_status = if ok then res.status else nil
-		end)
-		assert_true(got_ok, "agents.insert returns structured result for " .. want)
-		assert_eq(got_status, want, "agents.insert status for pane " .. tostring(pane))
-	end
-
-	local busy_code = nil
-	rpc.dispatch(cx, "agents.ask", { pane = 103, text = "hello" }, hooks, function(ok, err)
-		busy_code = if not ok then err.code else nil
-	end)
-	assert_eq(busy_code, "PROMPT_PENDING", "agents.ask maps typed busy without string matching")
-
-	local exited_code = nil
-	rpc.dispatch(cx, "agents.ask", { pane = 104, text = "hello" }, hooks, function(ok, err)
-		exited_code = if not ok then err.code else nil
-	end)
-	assert_eq(exited_code, "AGENT_EXITED", "agents.ask maps typed exited without string matching")
-	assert_eq(#log.asked, 0, "native insert never falls back to ask")
-	assert_eq(#log.inserted, 6, "all insert calls went through cx.agents:insert")
 end)
 
 test("agents.start notify_carly and agents.watch_carly wire native Agent:tocarly cleanly", function()

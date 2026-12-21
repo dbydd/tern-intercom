@@ -60,6 +60,13 @@ export function resolveOmpMcpPath(
 	return join(resolveOmpAgentDir(env, home), "mcp.json");
 }
 
+export function resolveOmpExtensionsDir(
+	env: Record<string, string | undefined> = process.env,
+	home: string = homedir(),
+): string {
+	return join(resolveOmpAgentDir(env, home), "extensions");
+}
+
 export function resolveDataDir(
 	env: Record<string, string | undefined> = process.env,
 	plat: string = platform(),

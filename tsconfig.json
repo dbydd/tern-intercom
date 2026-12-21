@@ -12,5 +12,5 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["server/**/*.ts", "bin/**/*.ts", "tests/server/**/*.ts"]
+  "include": ["server/**/*.ts", "bin/**/*.ts", "omp-extension/**/*.ts", "tests/server/**/*.ts"]
 }

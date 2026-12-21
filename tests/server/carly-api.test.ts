@@ -516,13 +516,14 @@ describe("Carly public HTTP/service contracts", () => {
 		expect(stDelivered.data.delivery_status).toBe("delivered");
 		expect((stDelivered.data.ack as Record<string, unknown>).delivered_count).toBe(1);
 
-		// 3. Delivered + explicit ack info when recipient reads inbox / marks read (inbox_only path -> acked_at populated).
+		// 3. Delivered + explicit ack info when recipient reads inbox / marks read (muted pane stays accepted until read).
+		comp.service.db.setAgentMuted(21, true);
 		const s2 = await apiJson(comp, "POST", "/api/messages/send", sessionId, {
 			from_label: "carly",
 			to: "busy-peer",
 			body: "Direct fyi",
-			delivery: "inbox_only",
 		});
+		comp.service.db.setAgentMuted(21, false);
 		expect(s2.status).toBe(200);
 		expect(s2.data.delivery_status).toBe("accepted");
 		expect((s2.data.ack as Record<string, unknown>).acked).toBe(false);
@@ -1367,7 +1368,7 @@ describe("Carly public HTTP/service contracts", () => {
 		await win.close();
 	});
 
-	test("inbox_only and paused requests stay accepted and visible in GET /api/carly/inbox without being marked read; resume delivers only paused backlog; cross-session is isolated", async () => {
+	test("paused Carly requests stay accepted and visible in GET /api/carly/inbox without being marked read; resume delivers backlog once; cross-session is isolated", async () => {
 		const comp = startCarlyServer();
 		const sessionId = 6;
 		const otherSessionId = 7;
@@ -1375,34 +1376,16 @@ describe("Carly public HTTP/service contracts", () => {
 		const otherWin = await attachMockWindow(comp, otherSessionId, carlyRpcHandler, { windowId: "win-carly-other" });
 		await Promise.all([win.sync([]), otherWin.sync([])]);
 
-		// 1. inbox_only is accepted, never natively queued, visible, and GET does not mark it read.
-		const inboxOnly = await apiJson(comp, "POST", "/api/messages/send", sessionId, {
-			to: "@carly",
+		// 1. Unaddressed @note stays silent on the blackboard and never enters Carly's inbox.
+		const note = await apiJson(comp, "POST", "/api/messages/send", sessionId, {
+			to: "@note",
 			human: true,
 			from_label: "human",
-			delivery: "inbox_only",
-			body: "inbox only request",
+			body: "blackboard note only",
 		});
-		expect(inboxOnly.status).toBe(200);
-		expect(inboxOnly.data.delivery_status).toBe("accepted");
-		const inboxOnlyDelivery = findCarlyDelivery(inboxOnly.data.deliveries);
-		expect(inboxOnlyDelivery.mode).toBe("inbox_only");
-		expect(inboxOnlyDelivery.delivery_state).toBe("accepted");
-		expect(inboxOnlyDelivery.ack).toMatchObject({ acked: false });
+		expect(note.status).toBe(200);
 		expect(carlyAsks(win)).toHaveLength(0);
-		expect(carlyAsks(otherWin)).toHaveLength(0);
-
-		const firstInbox = await carlyInbox(comp, sessionId);
-		expect(firstInbox.status).toBe(200);
-		expect(inboxMessageIds(firstInbox.items)).toContain(String(inboxOnly.data.message_id));
-		const secondInbox = await carlyInbox(comp, sessionId);
-		expect(inboxMessageIds(secondInbox.items)).toContain(String(inboxOnly.data.message_id));
-		const inboxOnlyStatus = await apiJson(comp, "POST", "/api/messages/status", sessionId, {
-			message_id: inboxOnly.data.message_id,
-		});
-		expect(inboxOnlyStatus.status).toBe(200);
-		expect(inboxOnlyStatus.data.delivery_status).toBe("accepted");
-		expect(ackAcked(inboxOnlyStatus.data)).toBe(false);
+		expect((await carlyInbox(comp, sessionId)).items).toHaveLength(0);
 
 		// 2. Paused auto-push accepts the message without native queueing and keeps it unread in the inbox.
 		const pausedSetting = await apiJson(comp, "POST", "/api/settings", sessionId, { auto_push_paused: true });
@@ -1416,17 +1399,14 @@ describe("Carly public HTTP/service contracts", () => {
 		expect(paused.status).toBe(200);
 		expect(paused.data.delivery_status).toBe("accepted");
 		const pausedDelivery = findCarlyDelivery(paused.data.deliveries);
+		expect(pausedDelivery.mode).toBe("push_now");
 		expect(pausedDelivery.delivery_state).toBe("accepted");
 		expect(pausedDelivery.ack).toMatchObject({ acked: false });
 		expect(carlyAsks(win)).toHaveLength(0);
 		const pausedInbox = await carlyInbox(comp, sessionId);
-		expect(inboxMessageIds(pausedInbox.items)).toEqual(
-			expect.arrayContaining([inboxOnly.data.message_id, paused.data.message_id]),
-		);
+		expect(inboxMessageIds(pausedInbox.items)).toEqual([String(paused.data.message_id)]);
 		const pausedInboxAgain = await carlyInbox(comp, sessionId);
-		expect(inboxMessageIds(pausedInboxAgain.items)).toEqual(
-			expect.arrayContaining([inboxOnly.data.message_id, paused.data.message_id]),
-		);
+		expect(inboxMessageIds(pausedInboxAgain.items)).toEqual([String(paused.data.message_id)]);
 		const pausedStatusBefore = await apiJson(comp, "POST", "/api/messages/status", sessionId, {
 			message_id: paused.data.message_id,
 		});
@@ -1437,7 +1417,6 @@ describe("Carly public HTTP/service contracts", () => {
 		const otherInbox = await carlyInbox(comp, otherSessionId);
 		expect(otherInbox.status).toBe(200);
 		expect(inboxMessageIds(otherInbox.items)).not.toContain(String(paused.data.message_id));
-		expect(inboxMessageIds(otherInbox.items)).not.toContain(String(inboxOnly.data.message_id));
 		const crossReply = await apiJson(comp, "POST", "/api/carly/reply", otherSessionId, {
 			message_id: paused.data.message_id,
 			body: "cross-session hijack",
@@ -1446,7 +1425,7 @@ describe("Carly public HTTP/service contracts", () => {
 		expect(carlyAsks(otherWin)).toHaveLength(0);
 		expect(historyForThread(comp, otherSessionId, paused.data.thread_id as string)).toHaveLength(0);
 
-		// 4. Resume + sync delivers only the paused backlog, once; inbox_only never wakes implicitly.
+		// 4. Resume + sync delivers the paused backlog once.
 		const resumeSetting = await apiJson(comp, "POST", "/api/settings", sessionId, { auto_push_paused: false });
 		expect(resumeSetting.status).toBe(200);
 		await win.sync([]);
@@ -1459,7 +1438,6 @@ describe("Carly public HTTP/service contracts", () => {
 			source: "external",
 			from_pane: null,
 		});
-		expect(resumedAsks.some((r) => r.params.message_id === inboxOnly.data.message_id)).toBe(false);
 		const pausedStatusAfter = await apiJson(comp, "POST", "/api/messages/status", sessionId, {
 			message_id: paused.data.message_id,
 		});
