@@ -205,3 +205,70 @@ describe("parsePost escapes and triggers", () => {
 		]);
 	});
 });
+
+describe("parsePost Carly recipient", () => {
+	test("marks explicit @carly without changing the shape of agent targets", () => {
+		expect(parsePost("@carly hi", agents)).toEqual({
+			body: "@carly hi",
+			stages: [{ text: "@carly hi", targets: [], carly: true }],
+		});
+		expect(parsePost("@right @carly @left", agents).stages).toEqual([
+			{ text: "@right @carly @left", targets: [RIGHT, LEFT], carly: true },
+		]);
+		const nonCarly = parsePost("@right @all hi", agents).stages[0]!;
+		expect(nonCarly.targets).toBe("@all");
+		expect("carly" in nonCarly).toBe(false);
+		const noteStage = parsePost("plain note", agents).stages[0]!;
+		expect(noteStage.targets).toEqual([]);
+		expect("carly" in noteStage).toBe(false);
+		expect(parsePost("@all @carly hi", agents).stages).toEqual([
+			{ text: "@all @carly hi", targets: "@all", carly: true },
+		]);
+		expect(parsePost("@carly @all hi", agents).stages).toEqual([
+			{ text: "@carly @all hi", targets: "@all", carly: true },
+		]);
+		expect(parsePost("@all hi @carly", agents).stages).toEqual([
+			{ text: "@all hi @carly", targets: "@all", carly: true },
+		]);
+	});
+
+	test("recognizes CJK boundaries and duplicates as one explicit Carly recipient", () => {
+		expect(parsePost("请@carly看看，再问@carly。", agents).stages).toEqual([
+			{ text: "请@carly看看，再问@carly。", targets: [], carly: true },
+		]);
+		expect(parsePost("@carly @carly @right @carly", agents).stages).toEqual([
+			{ text: "@carly @carly @right @carly", targets: [RIGHT], carly: true },
+		]);
+		expect(parsePost("@carly... hi", agents).stages).toEqual([
+			{ text: "@carly... hi", targets: [], carly: true },
+		]);
+	});
+
+	test("does not treat escaped, email or task-prompt Carly as explicit recipients", () => {
+		expect(parsePost(String.raw`\@carly hi`, agents)).toEqual({
+			body: "@carly hi",
+			stages: [{ text: "@carly hi", targets: [] }],
+		});
+		expect(parsePost("user@carly x@carly @carly", agents).stages).toEqual([
+			{ text: "user@carly x@carly @carly", targets: [], carly: true },
+		]);
+		expect(parsePost("user@carly x@carly", agents)).toEqual({
+			body: "user@carly x@carly",
+			stages: [{ text: "user@carly x@carly", targets: [] }],
+		});
+		expect(parsePost("@task(ask @carly) hi @carly", agents).stages).toEqual([
+			{ text: "", targets: [] },
+			{ prompt: "ask @carly", text: " hi @carly", targets: [], carly: true },
+		]);
+		expect(parsePost("@carly @task(x) @carly", agents).stages).toEqual([
+			{ text: "@carly ", targets: [], carly: true },
+			{ prompt: "x", text: " @carly", targets: [], carly: true },
+		]);
+	});
+
+	test("rejects unknown Carly-like tokens case-sensitively", () => {
+		expect(() => parsePost("@Carly hi", agents)).toThrow(/Unknown mention @Carly/);
+		expect(() => parsePost("@carly2 hi", agents)).toThrow(/Unknown mention @carly2/);
+		expect(() => parsePost("@carlyx hi", agents)).toThrow(/Unknown mention @carlyx/);
+	});
+});
