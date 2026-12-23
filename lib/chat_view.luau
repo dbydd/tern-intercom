@@ -1122,20 +1122,22 @@ function M.render(ui: any, state: ChatState, hub: Record?, opts: RenderOpts, eff
 			title = i18n.t("chat.filter_title", nil, "Filter by thread (Shift+Tab)"),
 		}),
 	}
+	local head_right: { any } = {}
 	if not opts.connected then
-		table.insert(head, ui.badge(i18n.t("common.offline", nil, "Offline"), "warning"))
+		table.insert(head_right, ui.badge(i18n.t("common.offline", nil, "Offline"), "warning"))
 	elseif hub and hub.settings and hub.settings.auto_push_paused then
-		table.insert(head, ui.badge(i18n.t("common.push_paused", nil, "Push paused"), "warning"))
+		table.insert(head_right, ui.badge(i18n.t("common.push_paused", nil, "Push paused"), "warning"))
 	end
 	if effects.request_briefing ~= nil then
-		table.insert(head, ui.button(if narrow then nil else i18n.t("chat.briefing_btn", nil, "Briefing"), {
+		table.insert(head_right, ui.button(if narrow then nil else i18n.t("chat.briefing_btn", nil, "Briefing"), {
 			icon = "sparkle", title = i18n.t("chat.briefing_title", nil, "Ask Carly for a plain-language briefing"),
 			size = "sm", variant = "quiet", actions = { click = "briefing" },
 		}))
 	end
-	table.insert(head, ui.button(if narrow then nil else i18n.t("common.agents", nil, "Agents"), {
+	table.insert(head_right, ui.button(if narrow then nil else i18n.t("common.agents", nil, "Agents"), {
 		icon = "users", title = i18n.t("chat.agents_title", nil, "Show agents"), size = "sm", variant = "quiet", actions = { click = "agents" },
 	}))
+	table.insert(head, ui.node("row", { key = "actions", align = "center", gap = "xs" }, head_right))
 	local rows: { any } = {}
 	if type(hub) == "table" and type(hub.briefing) == "table" and type(hub.briefing.summary) == "string" and hub.briefing.summary ~= "" then
 		local b = hub.briefing

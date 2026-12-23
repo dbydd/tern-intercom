@@ -12,15 +12,25 @@
 	padding-top: 6px;
 }
 
-/* Keep the log inside the screen region, below the one-line filter. */
+/* Keep the log inside the screen region, below the one-line filter,
+   without setting overflow:hidden on .sf-main (which breaks Tern's wheel routing). */
 .sf-main[data-surface='plugin.tern-intercom.chat'] {
 	position: relative;
 }
 
+.sf-main[data-surface='plugin.tern-intercom.chat'] > :first-child {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+}
+
 .sf-main[data-surface='plugin.tern-intercom.chat'] > .sf-scroll {
 	position: absolute;
-	inset: calc(var(--sf-lh) + 16px) 0 0;
+	inset: calc(var(--sf-lh) + 18px) 0 0;
+	height: auto !important;
+	max-height: none !important;
 	min-height: 0;
+	overscroll-behavior: contain;
 }
 
 #widgetbar .wg-seg[data-plugin='tern-intercom'] {
