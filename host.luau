@@ -636,6 +636,18 @@ local function agent_in_hub(hub: any, pane: number): boolean
 	return false
 end
 
+local function agent_in_all_hub(hub: any, pane: number): boolean
+	if type(hub) ~= "table" or type(hub.all_agents) ~= "table" then
+		return false
+	end
+	for _, a in ipairs(hub.all_agents) do
+		if type(a) == "table" and a.pane == pane then
+			return true
+		end
+	end
+	return false
+end
+
 -- Block 1: `tern-intercom.agents` (Geist sans Roster & Control) ---------------
 
 local function make_agents_effects(cx: BlockCx, window_key: string?): agents_view.AgentsEffects
@@ -650,14 +662,24 @@ local function make_agents_effects(cx: BlockCx, window_key: string?): agents_vie
 
 	return {
 		focus_agent = function(pane: number)
-			if not scoped(pane) then
+			local entry = mounted[cx.pane]
+			if entry ~= nil and agent_in_hub(entry.hub, pane) then
+				companion_api("POST", "/api/agents/control", { target = pane, action = "focus" }, function(_d, err)
+					if err then
+						cx:toast("error", i18n.t("toast.focus_failed", nil, "Focus failed"), err)
+					end
+				end, cx.pane)
 				return
 			end
-			companion_api("POST", "/api/agents/control", { target = pane, action = "focus" }, function(_d, err)
-				if err then
-					cx:toast("error", i18n.t("toast.focus_failed", nil, "Focus failed"), err)
-				end
-			end, cx.pane)
+			if entry ~= nil and agent_in_all_hub(entry.hub, pane) then
+				companion_api("POST", "/api/agents/focus-any", { pane = pane }, function(_d, err)
+					if err then
+						cx:toast("error", i18n.t("toast.focus_failed", nil, "Focus failed"), err)
+					end
+				end, cx.pane)
+				return
+			end
+			cx:toast("warning", i18n.t("toast.agent_not_in_session", nil, "Agent is not in this session"))
 		end,
 		compose_to = function(target)
 			local url = "tern-intercom://focus-chat?pane=" .. tostring(target.pane or target.target)
@@ -718,6 +740,18 @@ local function make_agents_effects(cx: BlockCx, window_key: string?): agents_vie
 		end,
 		render = function()
 			cx:render()
+		end,
+		parse_json = function(text: string): any?
+			return tern.parse.json_tree(text)
+		end,
+		request_briefing = function()
+			companion_api("POST", "/api/briefing", {}, function(_d, err)
+				if err then
+					cx:toast("error", i18n.t("toast.briefing_failed", nil, "Briefing request failed"), err)
+				else
+					cx:toast("info", i18n.t("toast.briefing_requested", nil, "Asked Carly for a plain-language briefing"))
+				end
+			end, cx.pane)
 		end,
 	}
 end
@@ -865,6 +899,18 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 		end,
 		render = function()
 			cx:render()
+		end,
+		parse_json = function(text: string): any?
+			return tern.parse.json_tree(text)
+		end,
+		request_briefing = function()
+			companion_api("POST", "/api/briefing", {}, function(_d, err)
+				if err then
+					cx:toast("error", i18n.t("toast.briefing_failed", nil, "Briefing request failed"), err)
+				else
+					cx:toast("info", i18n.t("toast.briefing_requested", nil, "Asked Carly for a plain-language briefing"))
+				end
+			end, cx.pane)
 		end,
 	}
 end

@@ -364,6 +364,30 @@ export const MCP_TOOLS: McpToolDef[] = [
 			},
 		},
 	},
+	{
+		name: "intercom_list_resources",
+		description:
+			"List live Tern resources in this session (boards, whiteboards, open docs/notes, notebooks, panes, browser/git/db panes, sessions) as #<kind>.<ref> placeholders that can be cited in messages or inspected with intercom_resource_read.",
+		inputSchema: {
+			type: "object",
+			properties: {},
+		},
+	},
+	{
+		name: "intercom_resource_read",
+		description:
+			"Read a Tern native resource referenced by a #<kind>[.<ref>] placeholder (e.g. #board, #board.TODO.md, #whiteboard, #pane.12, #pane.12.sel, #doc.README.md, #doc.README.md.L40, #notebook.18, #notebook.18.cell_2, #browser, #git, #db, #session).",
+		inputSchema: {
+			type: "object",
+			required: ["ref"],
+			properties: {
+				ref: { type: "string", description: "Resource placeholder such as #pane.12, #doc.README.md.L40, #board.TODO.md, #whiteboard, #notebook.18.cell_1." },
+				from: { type: "number", description: "Optional 1-based starting line for #doc reads." },
+				lines: { type: "number", description: "Optional line/row limit (default 120)." },
+				max_chars: { type: "number", description: "Optional character cap (default 12000)." },
+			},
+		},
+	},
 ];
 
 function toolResult(data: unknown, isError = false): { content: Array<{ type: "text"; text: string }>; isError?: boolean } {
@@ -734,6 +758,24 @@ export async function dispatchMcpTool(
 					how: typeof args.how === "string" ? args.how : undefined,
 					focus: typeof args.focus === "boolean" ? args.focus : undefined,
 				}, sessionId);
+				return withRoomActivity(service, identity, sessionId, toolResult(res));
+			}
+
+			case "intercom_list_resources": {
+				const resources = service.listResources(sessionId);
+				return withRoomActivity(service, identity, sessionId, toolResult({ count: resources.length, resources }));
+			}
+
+			case "intercom_resource_read": {
+				const res = await service.readResource(
+					{
+						ref: String(args.ref ?? ""),
+						from: typeof args.from === "number" ? args.from : undefined,
+						lines: typeof args.lines === "number" ? args.lines : undefined,
+						max_chars: typeof args.max_chars === "number" ? args.max_chars : undefined,
+					},
+					sessionId,
+				);
 				return withRoomActivity(service, identity, sessionId, toolResult(res));
 			}
 

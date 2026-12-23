@@ -383,6 +383,15 @@ export class WindowBridge {
 		return true;
 	}
 
+	noteSessionSwitch(connId: string, sessionId: number): void {
+		const conn = this.connections.get(connId);
+		if (!conn) return;
+		conn.sessionId = sessionId;
+		conn.sessionIds ??= new Set();
+		conn.sessionIds.add(sessionId);
+		conn.lastActiveAt = Date.now();
+	}
+
 	scheduleHubBroadcast(provider: HubProvider): void {
 		this.pendingHubProvider = provider;
 		if (this.hubDebounceTimer) return;

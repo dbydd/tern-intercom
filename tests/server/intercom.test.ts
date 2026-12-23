@@ -1806,4 +1806,102 @@ describe("Shared blackboard unread activity awareness", () => {
 			running.stop();
 		}
 	});
+
+	test("push digest truncation, Claude spawn guard, cross-session focus, and Carly briefing", async () => {
+		const dir = makeTempDir();
+		const running = startCompanionServer({
+			dataDir: dir,
+			port: 0,
+			heartbeatMs: 0,
+			orphanTimeoutMs: 0,
+			writeServerFile: false,
+		});
+		runningServers.push(running);
+		const { service, bridge, db } = running;
+
+		// 1. Push digest auto-truncates >3-line bodies with pull hint while keeping short bodies intact
+		const digest = formatInboxDigest(10, [
+			{
+				delivery_id: 1,
+				message_id: "msg_long",
+				thread_id: "thr_long",
+				in_reply_to: null,
+				from_pane: 11,
+				from_label: "debugger",
+				to_target: "10",
+				target_pane: 10,
+				kind: "fyi",
+				body: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6",
+				meta: {},
+				mode: "push_now",
+				status: "queued",
+				created_at: Date.now(),
+				pushed_at: null,
+				acked_at: null,
+			},
+		]);
+		expect(digest).toContain("line 1\nline 2\nline 3");
+		expect(digest).toContain("+3 lines omitted");
+		expect(digest).toContain('intercom_history(thread_id="thr_long")');
+
+		// 2. Claude engineering spawn guard
+		await expect(
+			service.spawnAgent({ agent: "claude", cwd: dir, prompt: "write code" }, 1),
+		).rejects.toThrow(/Claude models are disabled/i);
+		await expect(
+			service.spawnAgent({ command: "tern acp claude", cwd: dir, prompt: "write code" }, 1),
+		).rejects.toThrow(/Claude models are disabled/i);
+
+		// 3. Cross-session flat agents view + focusAgentAcrossSessions + Carly briefing
+		const rpcs: RpcRequest[] = [];
+		attachMockWindow(bridge, {
+			windowId: "w1",
+			connId: "c1",
+			panes: [10],
+			lastActiveAt: Date.now(),
+			handler: (req) => {
+				rpcs.push(req);
+				return { ok: true };
+			},
+		});
+		await service.handleWindowSync({
+			window_id: "w1",
+			conn_id: "c1",
+			session_id: 1,
+			session_name: "proj-a",
+			sessions: [
+				{ id: 1, name: "proj-a" },
+				{ id: 2, name: "proj-b" },
+			],
+			session_ids: [1, 2],
+			pane_sessions: [
+				{ pane: 10, session: 1 },
+				{ pane: 20, session: 2 },
+			],
+			focused_pane: 10,
+			last_active_at: Date.now(),
+			agents: [
+				{ pane: 10, session: 1, command: "omp", cwd: "/work/a", state: "idle", parked: false },
+				{ pane: 20, session: 2, command: "omp", cwd: "/work/b", state: "waiting_input", parked: false },
+			],
+		});
+
+		const snap = db.buildHubSnapshot(1);
+		expect(snap.agents.map((a) => a.pane)).toEqual([10]);
+		expect(snap.all_agents?.map((a) => a.pane)).toEqual([10, 20]);
+		expect(snap.all_agents?.find((a) => a.pane === 20)?.session_name).toBe("proj-b");
+
+		const focused = await service.focusAgentAcrossSessions(20);
+		expect(focused.switched_session).toBe(true);
+		expect(rpcs.some((r) => r.method === "sessions.switch" && r.params.target_session_id === 2)).toBe(true);
+		expect(rpcs.some((r) => r.method === "layout.focus" && r.params.pane === 20)).toBe(true);
+
+		const briefReq = await service.requestBriefing(1);
+		expect(briefReq.requested).toBe(true);
+		expect(rpcs.some((r) => r.method === "carly.briefing")).toBe(true);
+
+		const published = service.publishBriefing("1. proj-b 有 1 个 Agent 等待输入\n2. proj-a 空闲");
+		expect(published.summary).toContain("proj-b");
+		expect(db.buildHubSnapshot(1).briefing?.summary).toContain("proj-b");
+	});
 });

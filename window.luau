@@ -167,6 +167,22 @@ local function collect_session_ids(cx: WindowCx): { number }
 	return tern.json.array(arr)
 end
 
+local function collect_session_metas(cx: WindowCx): { any }
+	local out: { any } = {}
+	local ok, list = pcall(function()
+		return cx.sessions:list()
+	end)
+	if ok and type(list) == "table" then
+		for _, s in ipairs(list) do
+			if type(s.id) == "number" and s.id >= 0 then
+				local sname = if type(s.name) == "string" and s.name ~= "" then s.name else ("#" .. tostring(s.id))
+				table.insert(out, { id = s.id, name = sname })
+			end
+		end
+	end
+	return tern.json.array(out)
+end
+
 --- The hub frame only when it belongs to the tracked current session.
 local function current_hub(): { [string]: any }?
 	local hub = last_hub
@@ -771,6 +787,112 @@ end
 
 -- Upstream Window Sync & Events -----------------------------------------------
 
+local function sanitize_resource_seg(raw: string): string
+	local s = util.trim(raw)
+	s = string.gsub(s, "%s+", "-")
+	s = string.gsub(s, "[#%?%*&<>|\"'`]+", "")
+	s = string.gsub(s, "%.+$", "")
+	return s
+end
+
+local function collect_resources(
+	cx: WindowCx,
+	sid: number?,
+	tab_map: { [number]: number },
+	boards_arr: { any },
+	session_metas: { any }
+): { any }
+	local out: { any } = {}
+	local seen: { [string]: boolean } = {}
+	local function push_res(item: { [string]: any })
+		local key = string.lower(tostring(item.id or ""))
+		if key == "" or seen[key] then
+			return
+		end
+		seen[key] = true
+		table.insert(out, item)
+	end
+
+	local ok_p, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_p and type(panes) == "table" then
+		for _, p in ipairs(panes) do
+			if type(p.pane) ~= "number" then
+				continue
+			end
+			local p_sid = if type(p.tab) == "number" then tab_map[p.tab] else pane_session_cache[p.pane]
+			if sid ~= nil and p_sid ~= nil and p_sid ~= sid then
+				continue
+			end
+			if p.block == BLOCK_AGENTS or p.block == BLOCK_CHAT then
+				continue
+			end
+			local pkind = p.kind
+			local title = util.trim(p.title or "")
+			if pkind == "board" then
+				local seg = sanitize_resource_seg(util.basename(title))
+				if seg == "" then seg = tostring(p.pane) end
+				push_res({ id = "#board." .. seg, kind = "board", label = if title ~= "" then util.basename(title) else ("board:" .. tostring(p.pane)), pane = p.pane, path = if title ~= "" then title else tern.json.null })
+			elseif pkind == "canvas" then
+				push_res({ id = "#whiteboard." .. tostring(p.pane), kind = "whiteboard", label = if title ~= "" then title else ("Whiteboard #" .. tostring(p.pane)), pane = p.pane })
+			elseif pkind == "file" then
+				local base = if title ~= "" then util.basename(title) else tostring(p.pane)
+				local seg = sanitize_resource_seg(base)
+				if seg == "" then seg = tostring(p.pane) end
+				push_res({ id = "#doc." .. seg, kind = "doc", label = base, pane = p.pane, path = if title ~= "" then title else tern.json.null, detail = if type(p.cwd) == "string" and p.cwd ~= "" then util.basename(p.cwd) else tern.json.null })
+			elseif pkind == "notebook" then
+				local base = if title ~= "" then util.basename(title) else tostring(p.pane)
+				local seg = sanitize_resource_seg(base)
+				if seg == "" then seg = tostring(p.pane) end
+				push_res({ id = "#notebook." .. seg, kind = "notebook", label = base, pane = p.pane, path = if title ~= "" then title else tern.json.null })
+			elseif pkind == "browser" then
+				push_res({ id = "#browser." .. tostring(p.pane), kind = "browser", label = if title ~= "" then util.truncate(title, 28) else ("Browser #" .. tostring(p.pane)), pane = p.pane })
+			elseif pkind == "git" then
+				push_res({ id = "#git." .. tostring(p.pane), kind = "git", label = if title ~= "" then util.truncate(title, 28) else ("Git #" .. tostring(p.pane)), pane = p.pane })
+			elseif pkind == "database" then
+				push_res({ id = "#db." .. tostring(p.pane), kind = "db", label = if title ~= "" then util.truncate(title, 28) else ("DB #" .. tostring(p.pane)), pane = p.pane })
+			elseif pkind == "terminal" or pkind == "agent" then
+				local alias = pane_aliases[p.pane]
+				local seg = if type(alias) == "string" and alias ~= "" then sanitize_resource_seg(alias) else tostring(p.pane)
+				local label = if type(alias) == "string" and alias ~= "" then alias elseif title ~= "" then util.truncate(title, 28) else ("pane:" .. tostring(p.pane))
+				push_res({ id = "#pane." .. seg, kind = "pane", label = label, detail = if type(p.program) == "string" and p.program ~= "" then p.program else tern.json.null, pane = p.pane, path = if type(p.cwd) == "string" and p.cwd ~= "" then p.cwd else tern.json.null })
+			end
+		end
+	end
+
+	for _, b in ipairs(boards_arr) do
+		if type(b) == "table" and type(b.path) == "string" and b.path ~= "" then
+			local base = util.basename(b.path)
+			local seg = sanitize_resource_seg(base)
+			if seg ~= "" then
+				push_res({
+					id = "#board." .. seg,
+					kind = "board",
+					label = base,
+					path = b.path,
+					pane = if type(b.pane) == "number" then b.pane else tern.json.null,
+				})
+			end
+		end
+	end
+
+	for _, s in ipairs(session_metas) do
+		if type(s) == "table" and type(s.id) == "number" and type(s.name) == "string" then
+			local seg = sanitize_resource_seg(s.name)
+			if seg == "" then seg = tostring(s.id) end
+			push_res({
+				id = "#session." .. seg,
+				kind = "session",
+				label = s.name,
+				session_id = s.id,
+			})
+		end
+	end
+
+	return tern.json.array(out)
+end
+
 local function post_sync(cx: WindowCx)
 	if unloading then
 		return
@@ -785,6 +907,7 @@ local function post_sync(cx: WindowCx)
 	tab_session_cache = tab_map
 	local pane_sessions = collect_pane_sessions(cx, tab_map)
 	local session_ids = collect_session_ids(cx)
+	local session_metas = collect_session_metas(cx)
 
 	local function send_payload(boards_arr: { any })
 		-- A session switch while the board awaitable ran invalidates this payload.
@@ -795,13 +918,16 @@ local function post_sync(cx: WindowCx)
 			window_id = window_id,
 			conn_id = conn_id,
 			session_id = if sid ~= nil then sid else tern.json.null,
+			session_name = if current_session_name ~= "" then current_session_name else tern.json.null,
 			session_ids = session_ids,
+			sessions = session_metas,
 			pane_sessions = pane_sessions,
 			focused_pane = if focused ~= nil then focused else tern.json.null,
 			last_active_at = if last_active_at > 0 then last_active_at else now_ms(),
 			hub_pane = if active_chat ~= nil then active_chat.pane else tern.json.null,
 			agents = agents,
 			boards = boards_arr,
+			resources = collect_resources(cx, sid, tab_map, boards_arr, session_metas),
 		}, nil, sid)
 	end
 
@@ -1772,6 +1898,125 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			end
 		end)
 		return { handled = true }
+	elseif route == "resource" then
+		local raw_q = string.match(query_part or "", "ref=([^&]+)")
+		if raw_q then
+			local ref = string.gsub(raw_q, "%%(%x%x)", function(h: string): string
+				return string.char(tonumber(h, 16) or 32)
+			end)
+			local kind_raw, tail = string.match(ref, "^#?([A-Za-z]+)%.?(.*)$")
+			local kind = string.lower(kind_raw or "")
+			if kind == "kanban" then kind = "board"
+			elseif kind == "wb" or kind == "canvas" then kind = "whiteboard"
+			elseif kind == "term" or kind == "terminal" then kind = "pane"
+			elseif kind == "note" or kind == "file" then kind = "doc"
+			elseif kind == "nb" then kind = "notebook"
+			elseif kind == "web" then kind = "browser"
+			elseif kind == "database" then kind = "db" end
+			local target = if tail ~= nil and tail ~= "" then tail else nil
+
+			local function focus_pane_or_unpark(pane_id: number)
+				local pinfo = cx.session:pane(pane_id)
+				if pinfo ~= nil and pinfo.parked then
+					pcall(function() cx.layout:unpark(pane_id, { focus = true }) end)
+				else
+					pcall(function() cx.layout:focus(pane_id) end)
+				end
+			end
+
+			if kind == "session" and target ~= nil then
+				local s_spec: any = tonumber(target) or target
+				local ok_sw, sw_err = pcall(function() cx.sessions:switch(s_spec) end)
+				if not ok_sw then cx:toast("error", i18n.t("toast.resource_open_failed", nil, "Cannot open resource"), tostring(sw_err)) end
+				return { handled = true }
+			elseif kind == "board" then
+				local bpath = if target ~= nil and string.match(string.lower(target), "%.md$") then target else nil
+				if bpath == nil then
+					local hub = current_hub()
+					if hub ~= nil and type(hub.board) == "table" and type(hub.board.path) == "string" then
+						bpath = hub.board.path
+					end
+				end
+				local ok_b, b_err = pcall(function() cx.board:open(bpath or "TODO.md", { how = "beside" }) end)
+				if not ok_b then cx:toast("error", i18n.t("toast.resource_open_failed", nil, "Cannot open resource"), tostring(b_err)) end
+				return { handled = true }
+			elseif kind == "whiteboard" then
+				local found_wb: number? = if target ~= nil then tonumber(string.match(target, "^(%d+)")) else nil
+				if found_wb == nil then
+					for _, p in ipairs(cx.session:panes()) do
+						if p.kind == "canvas" then found_wb = p.pane; break end
+					end
+				end
+				if found_wb ~= nil then
+					focus_pane_or_unpark(found_wb)
+				else
+					cx.whiteboard:open({ how = "beside", focus = true }):next(function(_p, err, fresh_cx)
+						if err and fresh_cx then
+							fresh_cx:toast("error", i18n.t("errors.whiteboard_open", nil, "Whiteboard open failed"), err)
+						end
+					end)
+				end
+				return { handled = true }
+			elseif kind == "doc" and target ~= nil then
+				local line_str = string.match(target, "%.L(%d+)$") or string.match(target, ":(%d+)$")
+				local clean_target = string.gsub(string.gsub(target, "%.L%d+$", ""), ":%d+$", "")
+				local pane_num = tonumber(clean_target)
+				if pane_num ~= nil then
+					focus_pane_or_unpark(pane_num)
+					return { handled = true }
+				end
+				for _, p in ipairs(cx.session:panes()) do
+					if p.kind == "file" and (p.title == clean_target or util.basename(p.title or "") == clean_target) then
+						focus_pane_or_unpark(p.pane)
+						return { handled = true }
+					end
+				end
+				local ok_d, d_err = pcall(function()
+					cx.docs:open(clean_target, { how = "beside", line = if line_str then tonumber(line_str) else nil })
+				end)
+				if not ok_d then cx:toast("error", i18n.t("toast.resource_open_failed", nil, "Cannot open resource"), tostring(d_err)) end
+				return { handled = true }
+			elseif kind == "notebook" then
+				local clean_nb = if target ~= nil then string.gsub(target, "%.cell_?%d+$", "") else nil
+				local pane_num = if clean_nb ~= nil then tonumber(clean_nb) else nil
+				if pane_num == nil then
+					for _, p in ipairs(cx.session:panes()) do
+						if p.kind == "notebook" and (clean_nb == nil or util.basename(p.title or "") == clean_nb) then
+							pane_num = p.pane
+							break
+						end
+					end
+				end
+				if pane_num ~= nil then
+					focus_pane_or_unpark(pane_num)
+				elseif clean_nb ~= nil then
+					local ok_n, n_err = pcall(function() cx.notebook:open(clean_nb) end)
+					if not ok_n then cx:toast("error", i18n.t("toast.resource_open_failed", nil, "Cannot open resource"), tostring(n_err)) end
+				end
+				return { handled = true }
+			elseif kind == "pane" or kind == "browser" or kind == "git" or kind == "db" then
+				local clean_t = if target ~= nil then string.gsub(target, "%.sel$", "") else nil
+				local pane_num: number? = if clean_t ~= nil then tonumber(clean_t) else nil
+				if pane_num == nil and clean_t ~= nil then
+					for p_id, alias in pairs(pane_aliases) do
+						if alias == clean_t then pane_num = p_id; break end
+					end
+				end
+				if pane_num == nil then
+					local want_kind = if kind == "db" then "database" else kind
+					for _, p in ipairs(cx.session:panes()) do
+						if p.kind == want_kind then pane_num = p.pane; break end
+					end
+				end
+				if pane_num ~= nil then
+					focus_pane_or_unpark(pane_num)
+				else
+					cx:toast("warning", i18n.t("toast.resource_not_found", { ref = ref }, "Resource not found: {ref}"))
+				end
+				return { handled = true }
+			end
+		end
+		return { handled = true }
 	end
 	return { handled = true }
 end)
@@ -2154,6 +2399,23 @@ tern.command({
 	group = CMD_GROUP,
 	run = function(cx: WindowCx)
 		flow_setup_cli_mcp(cx)
+	end,
+})
+
+tern.command({
+	id = "briefing",
+	title = i18n.t("commands.briefing", nil, "Intercom: Ask Carly for Briefing"),
+	icon = "sparkle",
+	group = CMD_GROUP,
+	run = function(cx: WindowCx)
+		api_request("POST", "/api/briefing", {}, function(_d, err, cb_cx)
+			local active = cb_cx or cx
+			if err then
+				active:toast("error", i18n.t("toast.briefing_failed", nil, "Briefing request failed"), err)
+			else
+				active:toast("info", i18n.t("toast.briefing_requested", nil, "Asked Carly for a plain-language briefing"))
+			end
+		end)
 	end,
 })
 
@@ -2884,15 +3146,11 @@ tern.carly.export("board_close", {
 	})
 end)
 
-tern.carly.export("open_control_room", {
-	sig = "() -> { pane: number }",
-	doc = "Open or focus the dedicated Intercom Control Room tab (Agents + Chat).",
-}, function(cx: WindowCx, _call: ExportCall)
-	local pane, err = open_control_room(cx)
-	if pane == nil then
-		error(err or "failed to open Intercom Control Room")
-	end
-	return { pane = pane }
+tern.carly.export("publish_briefing", {
+	sig = "(summary: string) -> table",
+	doc = "Publish or update the pinned 3-line plain-language briefing shown at the top of Intercom Chat.",
+}, function(summary: any, cx: WindowCx, call: ExportCall)
+	return carly_api(cx, call, "POST", "/api/carly/briefing", { summary = summary, author = "carly" })
 end)
 
 tern.carly.context(function(cx: WindowCx): string?

@@ -33,6 +33,7 @@ export type AgentsState = {
 	selected_pane: number?,
 	show_detail: boolean,
 	detail_touched: boolean,
+	show_all_sessions: boolean,
 	confirm: ConfirmState?,
 	-- Host-owned scope mirror; never persisted by `save`.
 	hub: { [string]: any }?, session_id: number?, history_revision: number?,
@@ -70,6 +71,7 @@ function M.init(saved: any?): AgentsState
 	local selected_pane: number? = nil
 	local show_detail = false
 	local detail_touched = false
+	local show_all_sessions = false
 	if type(saved) == "table" then
 		if type(saved.selected_pane) == "number" then
 			selected_pane = saved.selected_pane
@@ -78,11 +80,15 @@ function M.init(saved: any?): AgentsState
 			show_detail = saved.show_detail
 			detail_touched = true
 		end
+		if type(saved.show_all_sessions) == "boolean" then
+			show_all_sessions = saved.show_all_sessions
+		end
 	end
 	return {
 		selected_pane = selected_pane,
 		show_detail = show_detail,
 		detail_touched = detail_touched,
+		show_all_sessions = show_all_sessions,
 		confirm = nil,
 	}
 end
@@ -91,6 +97,7 @@ function M.save(state: AgentsState): { [string]: any }
 	return {
 		selected_pane = state.selected_pane,
 		show_detail = state.show_detail,
+		show_all_sessions = state.show_all_sessions,
 	}
 end
 
@@ -100,8 +107,9 @@ function M.reconcile(state: AgentsState, hub: { [string]: any }?, change: ScopeC
 		state.confirm = nil
 		return
 	end
+	local source = if state.show_all_sessions and type(hub.all_agents) == "table" then hub.all_agents else hub.agents
 	local panes: { [number]: boolean } = {}
-	for _, a in ipairs(hub.agents) do
+	for _, a in ipairs(source) do
 		if type(a) == "table" and type(a.pane) == "number" then panes[a.pane] = true end
 	end
 	if state.confirm ~= nil and not panes[state.confirm.pane] then state.confirm = nil end
@@ -109,7 +117,7 @@ function M.reconcile(state: AgentsState, hub: { [string]: any }?, change: ScopeC
 		state.selected_pane = nil
 		state.confirm = nil
 	end
-	if change ~= nil and change.session_changed == true then
+	if change ~= nil and change.session_changed == true and not state.show_all_sessions then
 		state.selected_pane = nil
 		state.confirm = nil
 	end
@@ -150,14 +158,20 @@ local function make_tree_prefix(ancestors_have_more: { boolean }, is_last: boole
 end
 
 --- Build a parent-before-child DFS roster with indentation prefixes and safe cycle/orphan handling.
-function M.build_tree(hub: { [string]: any }?): { AgentTreeEntry }
-	if type(hub) ~= "table" or type(hub.agents) ~= "table" then
+function M.build_tree(hub: { [string]: any }?, show_all_sessions: boolean?): { AgentTreeEntry }
+	if type(hub) ~= "table" then
+		return {}
+	end
+	local source = if show_all_sessions == true and type(hub.all_agents) == "table"
+		then hub.all_agents
+		else hub.agents
+	if type(source) ~= "table" then
 		return {}
 	end
 
 	local all_agents: { { [string]: any } } = {}
 	local by_pane: { [number]: { [string]: any } } = {}
-	for _, a in ipairs(hub.agents) do
+	for _, a in ipairs(source) do
 		if type(a) == "table" and type(a.pane) == "number" and by_pane[a.pane] == nil then
 			by_pane[a.pane] = a
 			table.insert(all_agents, a)
@@ -316,8 +330,8 @@ local function target_of(agent: { [string]: any }): { target: number | string, p
 	}
 end
 
-function M.title(_state: AgentsState, hub: { [string]: any }?): string
-	local entries = M.build_tree(hub)
+function M.title(state: AgentsState, hub: { [string]: any }?): string
+	local entries = M.build_tree(hub, state.show_all_sessions)
 	local waiting = 0
 	for _, entry in ipairs(entries) do
 		if entry.agent.state == "waiting_input" then
@@ -330,7 +344,7 @@ function M.title(_state: AgentsState, hub: { [string]: any }?): string
 	return i18n.t("common.agents", nil, "Agents")
 end
 
-local function build_head(ui: any, hub: { [string]: any }?, entries: { AgentTreeEntry }, opts: RenderOpts): any
+local function build_head(ui: any, state: AgentsState, hub: { [string]: any }?, entries: { AgentTreeEntry }, opts: RenderOpts): any
 	local settings = if type(hub) == "table" and type(hub.settings) == "table" then hub.settings else {}
 	local counts = if type(hub) == "table" and type(hub.counts) == "table" then hub.counts else {}
 	local paused = settings.auto_push_paused == true
@@ -387,6 +401,24 @@ local function build_head(ui: any, hub: { [string]: any }?, entries: { AgentTree
 		keys = { "p" },
 		actions = { click = "toggle_pause" },
 	}))
+	local has_other_sessions = type(hub) == "table"
+		and type(hub.all_agents) == "table"
+		and type(hub.agents) == "table"
+		and #hub.all_agents > #hub.agents
+	if has_other_sessions or state.show_all_sessions then
+		local total_all = if type(hub) == "table" and type(hub.all_agents) == "table" then #hub.all_agents else #entries
+		table.insert(right, ui.button(
+			i18n.t("agents.all_sessions", { count = i18n.number(total_all) }, "All ({count})"),
+			{
+				key = "toggle_all_sessions",
+				icon = "users",
+				variant = "quiet",
+				on = state.show_all_sessions,
+				title = i18n.t("agents.all_sessions_title", nil, "Show live agents across all Tern sessions (a)"),
+				actions = { click = "toggle_all_sessions" },
+			}
+		))
+	end
 	table.insert(right, ui.button(i18n.t("common.chat", nil, "Chat"), {
 		key = "open_chat",
 		icon = "message",
@@ -410,7 +442,7 @@ local function build_head(ui: any, hub: { [string]: any }?, entries: { AgentTree
 	})
 end
 
-local function build_table(ui: any, state: AgentsState, entries: { AgentTreeEntry }): any
+local function build_table(ui: any, state: AgentsState, hub: { [string]: any }?, entries: { AgentTreeEntry }): any
 	local cols: { { [string]: any } } = {
 		{ id = "name", head = i18n.t("agents.table_agent", nil, "Agent"), grow = 1, priority = 10, truncate = "end" },
 		{ id = "status", head = i18n.t("common.status", nil, "Status"), priority = 9 },
@@ -436,6 +468,15 @@ local function build_table(ui: any, state: AgentsState, entries: { AgentTreeEntr
 		table.insert(name_spans, ui.span(name, name_tone))
 		if role then
 			table.insert(name_spans, ui.span("  " .. role, "muted"))
+		end
+		if state.show_all_sessions and type(hub) == "table" and a.session_id ~= hub.session_id then
+			local sname = if type(a.session_name) == "string" and a.session_name ~= ""
+				then a.session_name
+				elseif type(a.session_id) == "number" then ("S" .. tostring(a.session_id))
+				else nil
+			if sname ~= nil then
+				table.insert(name_spans, ui.span("  [" .. sname .. "]", "dim"))
+			end
 		end
 		if a.parked == true then
 			table.insert(name_spans, ui.span("  " .. i18n.t("common.parked", nil, "parked"), "dim"))
@@ -710,13 +751,13 @@ local function build_confirm_strip(ui: any, confirm: ConfirmState): any
 end
 
 function M.render(ui: any, state: AgentsState, hub: { [string]: any }?, opts: RenderOpts): { main: any, dock: any? }
-	local entries = M.build_tree(hub)
+	local entries = M.build_tree(hub, state.show_all_sessions)
 	local selected = resolve_selected(state, entries)
 	local is_wide = opts.cols >= WIDE_COLS
 	local show_detail = if state.detail_touched then state.show_detail else is_wide
 
 	local main_kids: { any } = {
-		build_head(ui, hub, entries, opts),
+		build_head(ui, state, hub, entries, opts),
 	}
 
 	-- Offline notice
@@ -787,7 +828,7 @@ function M.render(ui: any, state: AgentsState, hub: { [string]: any }?, opts: Re
 			}))
 		end
 	else
-		local tbl = build_table(ui, state, entries)
+		local tbl = build_table(ui, state, hub, entries)
 		if selected ~= nil and show_detail then
 			local detail = build_detail_card(ui, selected, is_wide)
 			if is_wide then
@@ -889,9 +930,14 @@ function M.on_key(
 		return false
 	end
 
-	local entries = M.build_tree(hub)
+	local entries = M.build_tree(hub, state.show_all_sessions)
 	local selected_entry, idx = resolve_selected(state, entries)
 	local selected = if selected_entry ~= nil then selected_entry.agent else nil
+
+	if name == "a" and not key.ctrl and not key.meta then
+		state.show_all_sessions = not state.show_all_sessions
+		return true
+	end
 
 	if name == "j" or name == "down" then
 		if #entries > 0 then
@@ -981,7 +1027,7 @@ function M.on_event(
 	hub: { [string]: any }?,
 	effects: AgentsEffects
 )
-	local entries = M.build_tree(hub)
+	local entries = M.build_tree(hub, state.show_all_sessions)
 	local selected_entry = resolve_selected(state, entries)
 	local selected = if selected_entry ~= nil then selected_entry.agent else nil
 
@@ -1017,6 +1063,8 @@ function M.on_event(
 	elseif act == "toggle_detail" then
 		state.show_detail = not state.show_detail
 		state.detail_touched = true
+	elseif act == "toggle_all_sessions" then
+		state.show_all_sessions = not state.show_all_sessions
 	elseif act == "refresh" then
 		effects.refresh()
 	elseif act == "spawn" then

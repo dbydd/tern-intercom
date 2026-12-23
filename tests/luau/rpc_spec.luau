@@ -1178,6 +1178,47 @@ test("carly.ask dedups successful session/message pairs within a bounded window"
 	assert_eq(#log_bound.carly_asked, 258, "evicted key calls native ask again")
 end)
 
+test("sessions.switch and carly.briefing RPCs", function()
+	local cx, log = make_mock_cx({ current_session = 4 })
+	local switched_to: { any } = {}
+	;(cx :: any).sessions.switch = function(_self: any, target: any)
+		table.insert(switched_to, target)
+	end
+	local s_ok = false
+	rpc.dispatch(cx, "sessions.switch", { target_session_id = 9 }, hooks, function(ok, _res)
+		s_ok = ok
+	end)
+	assert_true(s_ok and switched_to[1] == 9, "sessions.switch switches to target")
+
+	local b_ok = false
+	rpc.dispatch(cx, "carly.briefing", { digest = { agents = {} } }, hooks, function(ok, _res)
+		b_ok = ok
+	end)
+	assert_true(b_ok and #log.carly_asked == 1, "carly.briefing asks Carly")
+	assert_true(string.find(log.carly_asked[1], "publish_briefing", 1, true) ~= nil, "briefing prompt calls publish_briefing")
+
+	-- resource.read for pane and pane selection
+	;(cx :: any).session.read = function(_self: any, p: any)
+		return "output from pane " .. tostring(p)
+	end
+	;(cx :: any).session.selection = function(_self: any, p: any)
+		return { text = "selected line in " .. tostring(p) }
+	end
+	local r_ok, r_res = false, nil
+	rpc.dispatch(cx, "resource.read", { kind = "pane", pane = 12 }, hooks, function(ok, res)
+		r_ok = ok
+		r_res = res
+	end)
+	assert_true(r_ok and r_res.content == "output from pane 12", "resource.read reads pane content")
+
+	local sel_ok, sel_res = false, nil
+	rpc.dispatch(cx, "resource.read", { kind = "pane", pane = 12, subref = "sel" }, hooks, function(ok, res)
+		sel_ok = ok
+		sel_res = res
+	end)
+	assert_true(sel_ok and sel_res.selection.text == "selected line in 12", "resource.read reads pane selection")
+end)
+
 print(string.format("rpc_spec: %d passed, %d failed", passed, failed))
 print(string.format("rpc_spec: %d passed, %d failed", passed, failed))
 if failed > 0 then

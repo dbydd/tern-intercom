@@ -1,5 +1,6 @@
 import type { AgentPushHub } from "./agent-push.ts";
 import type { IntercomDb } from "./db.ts";
+import { formatResourcesForPush } from "./resources.ts";
 import { WindowBridgeError, type WindowBridge } from "./bridge.ts";
 import type {
 	AgentRecord,
@@ -93,6 +94,30 @@ export function formatRoomActivity(
 	return `[Blackboard activity — ${headline}]\n${lines.join("\n")}\n${inspectHint}`;
 }
 
+export function truncatePushBody(
+	body: string,
+	threadId: string,
+	opts: { maxLines?: number; previewLines?: number; maxChars?: number } = {},
+): string {
+	const maxLines = opts.maxLines ?? 5;
+	const previewLines = opts.previewLines ?? 3;
+	const maxChars = opts.maxChars ?? 600;
+	const normalized = body.replace(/\r\n/g, "\n").trim();
+	if (!normalized) return body;
+	const lines = normalized.split("\n");
+	const chars = Array.from(normalized);
+	if (lines.length <= maxLines && chars.length <= maxChars) return body;
+
+	let preview = lines.slice(0, previewLines).join("\n");
+	const previewChars = Array.from(preview);
+	if (previewChars.length > maxChars) {
+		preview = previewChars.slice(0, maxChars).join("") + "…";
+	}
+	const omittedLines = Math.max(0, lines.length - previewLines);
+	const detail = omittedLines > 0 ? `+${omittedLines} lines omitted` : "truncated";
+	return `${preview}\n... (${detail} — call intercom_history(thread_id="${threadId}") to read full message)`;
+}
+
 export function formatInboxDigest(pane: number, items: InboxItem[], activity?: RoomActivitySummary): string {
 	const header = `[Intercom Inbox — ${items.length} message(s) for pane ${pane}]`;
 	const sections = items.map((item, idx) => {
@@ -100,8 +125,9 @@ export function formatInboxDigest(pane: number, items: InboxItem[], activity?: R
 		const replyTag = item.in_reply_to ? ` | reply_to: ${item.in_reply_to}` : "";
 		return [
 			`${idx + 1}. [${item.message_id} | thread: ${item.thread_id} | from: ${sender} | kind: ${item.kind}${replyTag}]`,
-			item.body,
+			truncatePushBody(item.body, item.thread_id),
 			...(item.meta.attachments ?? []).map((a, i) => `[Attachment ${i + 1} (${a.mime}, ${a.width}x${a.height}): ${a.path}]`),
+			...formatResourcesForPush(item.meta.resources),
 		].join("\n");
 	});
 	const latest = items[items.length - 1]!;

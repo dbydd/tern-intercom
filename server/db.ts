@@ -13,7 +13,9 @@ import type {
 	DeliveryRecord,
 	DeliveryStatus,
 	HubBoardSummary,
+	HubBriefing,
 	HubMessageSummary,
+	HubResourceSummary,
 	HubSnapshot,
 	InboxItem,
 	IntercomSettings,
@@ -53,6 +55,8 @@ export function makeId(prefix: string): string {
 export class IntercomDb {
 	readonly sqlite: Database;
 	private readonly cachedBoards = new Map<SessionId, HubBoardSummary>();
+	private readonly cachedResources = new Map<SessionId, HubResourceSummary[]>();
+	private readonly sessionNames = new Map<number, string>();
 
 	constructor(filename: string) {
 		this.sqlite = new Database(filename, { create: true });
@@ -1720,11 +1724,85 @@ export class IntercomDb {
 		};
 	}
 
+	// ---- Session Names & Plain-Language Briefing (stored in settings, zero new tables) ----
+
+	setSessionName(sessionId: number, name: string | null | undefined): void {
+		if (!Number.isSafeInteger(sessionId) || sessionId < 0) return;
+		const clean = typeof name === "string" ? name.trim() : "";
+		if (!clean) return;
+		if (this.sessionNames.get(sessionId) === clean) return;
+		this.sessionNames.set(sessionId, clean);
+		const record: Record<string, string> = {};
+		for (const [k, v] of this.sessionNames) record[String(k)] = v;
+		this.sqlite
+			.query("INSERT INTO settings(key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json")
+			.run("global/session_names", JSON.stringify(record));
+	}
+
+	getSessionName(sessionId: SessionId): string | null {
+		if (sessionId === null) return null;
+		const cached = this.sessionNames.get(sessionId);
+		if (cached) return cached;
+		const row = this.sqlite
+			.query<{ value_json: string }, [string]>("SELECT value_json FROM settings WHERE key = ?")
+			.get("global/session_names");
+		if (row?.value_json) {
+			try {
+				const parsed = JSON.parse(row.value_json) as Record<string, string>;
+				for (const [k, v] of Object.entries(parsed)) {
+					if (/^\d+$/.test(k) && typeof v === "string" && v.trim()) {
+						this.sessionNames.set(Number(k), v.trim());
+					}
+				}
+			} catch {
+				// Ignore malformed JSON.
+			}
+		}
+		return this.sessionNames.get(sessionId) ?? null;
+	}
+
+	getBriefing(): HubBriefing | null {
+		const row = this.sqlite
+			.query<{ value_json: string }, [string]>("SELECT value_json FROM settings WHERE key = ?")
+			.get("global/briefing");
+		if (!row?.value_json) return null;
+		try {
+			const parsed = JSON.parse(row.value_json) as HubBriefing;
+			if (parsed && typeof parsed.summary === "string" && parsed.summary.trim()) {
+				return parsed;
+			}
+		} catch {
+			// Ignore malformed JSON.
+		}
+		return null;
+	}
+
+	setBriefing(summary: string, author = "carly", now = Date.now()): HubBriefing {
+		const rec: HubBriefing = {
+			summary: summary.replace(/\r\n/g, "\n").trim(),
+			updated_at: now,
+			author: author.trim() || "carly",
+		};
+		this.sqlite
+			.query("INSERT INTO settings(key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json")
+			.run("global/briefing", JSON.stringify(rec));
+		return rec;
+	}
+
+	setCachedResources(resources: HubResourceSummary[], sessionId: SessionId = null): void {
+		this.cachedResources.set(sessionId, resources);
+	}
+
+	getCachedResources(sessionId: SessionId = null): HubResourceSummary[] {
+		return this.cachedResources.get(sessionId) ?? [];
+	}
+
 	// ---- Hub Snapshot ----
 
 	buildHubSnapshot(sessionId: SessionId = null, now = Date.now()): HubSnapshot {
 		const settings = this.getSettings(sessionId);
 		const aliveAgents = this.listAgents({ aliveOnly: true, sessionId });
+		const allLiveAgents = this.listAllLiveAgents();
 		const counts = new Map<number, { unread: number; queued: number }>();
 		for (const row of this.sqlite.query<{ target_pane: number; unread: number; queued: number }, [SessionId]>(`
 			SELECT d.target_pane,
@@ -1760,6 +1838,35 @@ export class IntercomDb {
 			unreadTotal += counts.get(a.pane)?.unread ?? 0;
 		}
 
+		let allWorking = 0;
+		let allWaiting = 0;
+		for (const a of allLiveAgents) {
+			if (a.state === "working") allWorking++;
+			else if (a.state === "waiting_input") allWaiting++;
+		}
+
+		const mapHubAgent = (a: AgentRecord) => ({
+			pane: a.pane,
+			session_id: a.session_id,
+			session_name: this.getSessionName(a.session_id),
+			parent_pane: a.parent_pane,
+			parked: a.parked,
+			alias: a.alias,
+			role: a.role,
+			title: a.title,
+			cwd: a.cwd,
+			program: a.program,
+			command: a.command,
+			model: a.model,
+			origin: a.origin,
+			transport: a.transport,
+			state: a.state,
+			muted: a.muted,
+			queued_count: counts.get(a.pane)?.queued ?? 0,
+			unread_count: counts.get(a.pane)?.unread ?? 0,
+			last_message: a.last_message ? a.last_message.slice(0, 240) : null,
+		});
+
 		return {
 			session_id: sessionId,
 			history_revision: this.historyRevision(sessionId),
@@ -1773,27 +1880,17 @@ export class IntercomDb {
 				queued_deliveries: queuedTotal,
 				unread_messages: unreadTotal,
 			},
-			agents: aliveAgents.map((a) => ({
-				pane: a.pane,
-				parent_pane: a.parent_pane,
-				parked: a.parked,
-				alias: a.alias,
-				role: a.role,
-				title: a.title,
-				cwd: a.cwd,
-				program: a.program,
-				command: a.command,
-				model: a.model,
-				origin: a.origin,
-				transport: a.transport,
-				state: a.state,
-				muted: a.muted,
-				queued_count: counts.get(a.pane)?.queued ?? 0,
-				unread_count: counts.get(a.pane)?.unread ?? 0,
-				last_message: a.last_message ? a.last_message.slice(0, 240) : null,
-			})),
+			all_counts: {
+				agents_online: allLiveAgents.length,
+				agents_working: allWorking,
+				agents_waiting: allWaiting,
+			},
+			agents: aliveAgents.map(mapHubAgent),
+			all_agents: allLiveAgents.map(mapHubAgent),
 			messages: recentMsgs,
 			board: this.getCachedBoard(sessionId),
+			briefing: this.getBriefing(),
+			resources: this.getCachedResources(sessionId),
 		};
 	}
 }

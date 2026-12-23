@@ -8,6 +8,7 @@ import { type WindowBridge, WindowBridgeError } from "./bridge.ts";
 import { IntercomDb, makeId } from "./db.ts";
 import { DeliveryScheduler } from "./scheduler.ts";
 import { parsePost } from "./post.ts";
+import { parseResourceRefs, parseSingleResourceRef, unescapeResourceRefs } from "./resources.ts";
 import { ManagedTasks, type ManagedPlan, type TaskOptions, type TaskView } from "./managed-tasks.ts";
 import type {
 	AgentCompletionResult,
@@ -65,7 +66,15 @@ function resolveSessionForProject(
 }
 
 export function resolveAgentPresetCommand(agent?: string, command?: string): string | undefined {
-	if (command && command.trim().length > 0) return command.trim();
+	if (command && command.trim().length > 0) {
+		const trimmedCmd = command.trim();
+		if (/(?:^|[\s/:-])claude(?:\s|$)/i.test(trimmedCmd)) {
+			throw new Error(
+				"Claude models are disabled for engineering tasks per workspace rule; use omp, agy, codex, copilot, or pi-acp",
+			);
+		}
+		return trimmedCmd;
+	}
 	if (!agent || agent.trim().length === 0) return undefined;
 	switch (agent.trim().toLowerCase()) {
 		case "omp":
@@ -74,7 +83,9 @@ export function resolveAgentPresetCommand(agent?: string, command?: string): str
 		case "antigravity":
 			return "tern acp agy";
 		case "claude":
-			return "tern acp claude";
+			throw new Error(
+				"Claude models are disabled for engineering tasks per workspace rule; use omp, agy, codex, copilot, or pi-acp",
+			);
 		case "codex":
 			return "tern acp codex";
 		case "copilot":
@@ -613,6 +624,19 @@ export class IntercomService {
 		const sessionId = payload.session_id ?? rows.find(a => a.pane === payload.focused_pane || a.focused)?.session ?? null;
 		if (sessionId !== null && !isSessionId(sessionId)) throw new Error("Invalid window session");
 		this.bridge.updateSync(payload, sessionId);
+		if (Array.isArray(payload.sessions)) {
+			for (const s of payload.sessions) {
+				if (isSessionId(s.id) && typeof s.name === "string") {
+					this.db.setSessionName(s.id, s.name);
+				}
+			}
+		}
+		if (sessionId !== null && typeof payload.session_name === "string" && payload.session_name.trim()) {
+			this.db.setSessionName(sessionId, payload.session_name);
+		}
+		if (Array.isArray(payload.resources)) {
+			this.db.setCachedResources(payload.resources, sessionId);
+		}
 		void this.scheduler.flushCarly(sessionId);
 		if (payload.agents) {
 			this.syncAgents(windowId, rows);
@@ -1422,8 +1446,13 @@ export class IntercomService {
 		const threadId = input.thread_id?.trim() || replyThread || makeId("thr");
 		const meta = { ...input.meta };
 		delete meta.carly_sender;
+		const resourceRefs = body.includes("#")
+			? parseResourceRefs(body, this.db.getCachedResources(sessionId), this.db.getCachedBoard(sessionId))
+			: [];
+		body = unescapeResourceRefs(body);
 		if (source === "carly") meta.carly_sender = true;
 		if (attachments) meta.attachments = attachments;
+		if (resourceRefs.length > 0) meta.resources = resourceRefs;
 		if (plan) meta.managed_task = { count: plan.stages.length - 1, result: plan.result };
 		const msg = this.db.sqlite.transaction(() => {
 			this.db.ensureThread(threadId, body.slice(0, 80), Date.now(), sessionId);
@@ -2211,5 +2240,146 @@ export class IntercomService {
 			how: input.how ?? "glimpse",
 			focus: input.focus ?? true,
 		}, { sessionId });
+	}
+
+	async focusAgentAcrossSessions(pane: number): Promise<{
+		ok: true;
+		pane: number;
+		session_id: SessionId;
+		switched_session: boolean;
+	}> {
+		if (!Number.isSafeInteger(pane) || pane <= 0) {
+			throw new Error("Valid numeric pane is required");
+		}
+		const agent = this.db.getAgent(pane);
+		if (!agent || !agent.alive || agent.state === "exited") {
+			throw new Error(`Agent pane:${pane} is not online`);
+		}
+		let switched = false;
+		if (agent.session_id !== null) {
+			const showingConn = this.bridge.selectConnection(pane, agent.session_id, false);
+			if (!showingConn) {
+				const anyConn =
+					this.bridge.selectConnection(pane, agent.session_id, true) ?? this.bridge.selectConnection();
+				if (!anyConn) {
+					throw new WindowBridgeError("NO_WINDOW", "No Tern window is connected to switch sessions");
+				}
+				await this.bridge.callRpc(
+					"sessions.switch",
+					{ target_session_id: agent.session_id },
+					{ connection: anyConn, timeoutMs: 10_000 },
+				);
+				this.bridge.noteSessionSwitch(anyConn.connId, agent.session_id);
+				switched = true;
+			}
+		}
+		await this.controlAgent({ target: pane, action: "focus" }, agent.session_id);
+		return { ok: true, pane, session_id: agent.session_id, switched_session: switched };
+	}
+
+	publishBriefing(summary: string, author = "carly") {
+		const cleaned = typeof summary === "string" ? summary.replace(/\r\n/g, "\n").trim() : "";
+		if (!cleaned) throw new Error("summary is required");
+		if (Array.from(cleaned).length > 1200) throw new Error("summary must be <= 1200 characters");
+		const briefing = this.db.setBriefing(cleaned, author);
+		this.notifyHubChanged();
+		return briefing;
+	}
+
+	async requestBriefing(
+		sessionId: SessionId = null,
+		instructions?: string,
+	): Promise<{ requested: true; window_id: string; agents_online: number }> {
+		const conn =
+			(sessionId != null ? this.bridge.selectConnection(undefined, sessionId, true) : null) ??
+			this.bridge.selectConnection();
+		if (!conn) {
+			throw new WindowBridgeError("NO_WINDOW", "No Tern window is connected to ask Carly");
+		}
+		const allAgents = this.db.listAllLiveAgents();
+		const recentMsgs = this.db.buildHubSnapshot(sessionId).messages.slice(0, 15);
+		const board = this.db.getCachedBoard(sessionId);
+		const digest = {
+			generated_at: Date.now(),
+			current_session_id: sessionId,
+			current_session_name: this.db.getSessionName(sessionId),
+			agents: allAgents.map((a) => ({
+				pane: a.pane,
+				alias: a.alias,
+				role: a.role,
+				session_id: a.session_id,
+				session_name: this.db.getSessionName(a.session_id),
+				state: a.state,
+				parked: a.parked,
+				last_message: a.last_message ? a.last_message.slice(0, 160) : null,
+			})),
+			recent_messages: recentMsgs.map((m) => ({
+				thread_id: m.thread_id,
+				from: m.from_label,
+				to: m.to_target,
+				body: m.body.slice(0, 160),
+			})),
+			board,
+		};
+		await this.bridge.callRpc(
+			"carly.briefing",
+			{
+				session_id: conn.sessionId ?? sessionId,
+				digest,
+				instructions: typeof instructions === "string" && instructions.trim() ? instructions.trim() : null,
+			},
+			{ connection: conn, timeoutMs: 10_000 },
+		);
+		return { requested: true, window_id: conn.windowId, agents_online: allAgents.length };
+	}
+
+	// ---- Native Tern Resource Placeholders (#<kind>.<ref>) ----
+
+	listResources(sessionId: SessionId = null) {
+		return this.db.getCachedResources(sessionId);
+	}
+
+	async readResource(
+		input: { ref: string; lines?: number; from?: number; max_chars?: number },
+		sessionId: SessionId = null,
+	): Promise<Record<string, unknown>> {
+		const parsed = parseSingleResourceRef(input.ref ?? "");
+		if (!parsed) {
+			throw new Error(
+				`Invalid resource ref "${input.ref}". Use #<kind>[.<ref>] where kind is board, whiteboard, pane, doc, notebook, browser, git, db, or session.`,
+			);
+		}
+		const live = this.db.getCachedResources(sessionId);
+		const board = this.db.getCachedBoard(sessionId);
+		const resolvedList = parseResourceRefs(parsed.raw, live, board);
+		const resolved = resolvedList[0];
+		let pane: number | null = resolved?.pane ?? null;
+		let path: string | null = resolved?.path ?? null;
+		if (pane == null && parsed.kind === "pane" && parsed.target) {
+			const agent = this.db.resolveAgent(parsed.target, sessionId);
+			if (agent?.alive) pane = agent.pane;
+		}
+		if (path == null && parsed.kind === "board" && board?.path) {
+			path = board.path;
+		}
+		const res = await this.bridge.callRpc<Record<string, unknown>>(
+			"resource.read",
+			{
+				kind: parsed.kind,
+				target: parsed.target,
+				subref: parsed.subref,
+				pane,
+				path,
+				lines: input.lines,
+				from: input.from,
+				max_chars: input.max_chars,
+			},
+			{ sessionId, pane: pane ?? undefined, timeoutMs: 15_000 },
+		);
+		return {
+			ref: parsed.raw,
+			resolved: resolved?.resolved ?? false,
+			...res,
+		};
 	}
 }

@@ -457,4 +457,147 @@ test("@carly handles dedupe, multiple mentions, CJK, escaped/email, and @all com
 	assert(trace2.sent[1].to == "@note" and trace2.sent[1].delivery == nil)
 end)
 
+test("structured TSP folding folds JSON trees and >6-line logs and renders pinned briefing card", function()
+	local briefed = 0
+	local s = chat.init(nil, nil)
+	local fx: any = {
+		paste_image = function() end,
+		resolve_blob = function() return nil end,
+		send_message = function(_p: Record, done: (boolean, string?) -> ()) done(true, nil) end,
+		ack_messages = function() end,
+		flush_queue = function() end,
+		open_link = function() end,
+		toast = function() end,
+		frame = function() end,
+		render = function() end,
+		parse_json = function(txt: string)
+			if string.sub(txt, 1, 1) == "{" then return node("json", { raw = txt }) end
+			return nil
+		end,
+		request_briefing = function() briefed += 1 end,
+	}
+	local rich_hub: Record = {
+		agents = hub.agents,
+		briefing = { summary = "1. 一切正常", updated_at = 100, author = "carly" },
+		messages = {
+			{
+				id = "m_rich",
+				thread_id = "t1",
+				from_pane = A,
+				from_label = "left",
+				to_target = tostring(B),
+				body = "Inspect:\n```json\n{\"ok\":true}\n```\n```log\n1\n2\n3\n4\n5\n6\n7\n```",
+			},
+		},
+	}
+	local screen = chat.render(ui, s, rich_hub, { cols = 80, rows = 24, connected = true, now_ms = 200 }, fx)
+	local feed = screen.main.c[2]
+	assert(feed.c[1].k == "card" and feed.c[1].p.key == "briefing_card")
+	local msg_kids = feed.c[2].c
+	local folded = 0
+	local has_json = false
+	for _, ch in ipairs(msg_kids) do
+		if ch.k == "section" and ch.p.collapsed == true then
+			folded += 1
+			if ch.c and ch.c[1] and ch.c[1].k == "json" then has_json = true end
+		end
+	end
+	assert(folded == 2 and has_json, "expected 2 collapsed sections including 1 json tree")
+	chat.on_event(s, { ev = "action", act = "briefing" }, rich_hub, fx)
+	assert(briefed == 1, "briefing button invokes request_briefing")
+end)
+
+test("resource # multi-segment autocomplete, decor highlighting, and clickable TSP chips work end-to-end", function()
+	local res_hub: Record = {
+		agents = hub.agents,
+		board = {
+			path = "TODO.md",
+			open_count = 2,
+			done_count = 1,
+			lanes = {
+				{ title = "Todo", count = 1, complete = false },
+				{ title = "Doing", count = 1, complete = false },
+				{ title = "Done", count = 1, complete = true },
+			},
+		},
+		resources = {
+			{ id = "#board.TODO.md", kind = "board", label = "TODO.md", pane = 11 },
+			{ id = "#whiteboard.14", kind = "whiteboard", label = "Design", pane = 14 },
+			{ id = "#pane.12", kind = "pane", label = "zsh", detail = "zsh", pane = 12 },
+			{ id = "#doc.README.md", kind = "doc", label = "README.md", pane = 15 },
+		},
+		messages = {
+			{
+				id = "m_res",
+				thread_id = "t1",
+				from_pane = A,
+				from_label = "left",
+				to_target = tostring(B),
+				body = "Check #board.TODO.md and #pane.12",
+				meta = {
+					resources = {
+						{ raw = "#board.TODO.md", kind = "board", label = "TODO.md", resolved = true },
+						{ raw = "#pane.12", kind = "pane", label = "zsh", resolved = true },
+					},
+				},
+			},
+		},
+	}
+	local _, trace, view, key, event, editor = setup(nil, res_hub)
+	local screen = view(80, true, res_hub)
+	local feed = screen.main.c[2]
+	-- Message renders clickable resource chip row with open_resource actions
+	local chip_row = feed.c[1].c[3]
+	assert(chip_row.k == "row" and #chip_row.c == 2)
+	assert(chip_row.c[1].p.actions.click == "open_resource=#board.TODO.md")
+	event({ ev = "action", act = "open_resource", value = "#board.TODO.md" })
+	assert(trace.links[#trace.links] == "tern-intercom://resource?ref=%23board.TODO.md")
+
+	-- Stage 1 (progressive): `#` ONLY shows top-level categories (`kind.`), never flat-enumerating instances
+	local _, _, view0, key0, _, editor0 = setup(nil, res_hub)
+	key0("paste", "#")
+	local stage1 = view0(80, true, res_hub)
+	assert(stage1.layer ~= nil, "# opens Stage 1 category menu")
+	local stage1_rows = stage1.layer.c[1].c
+	assert(#stage1_rows == 9, "Stage 1 lists only the 9 categories, not every instance (got " .. tostring(#stage1_rows) .. ")")
+	for _, row in ipairs(stage1_rows) do
+		local label = row.c[1].p.text
+		assert(string.sub(label, -1) == ".", "Stage 1 option must be a category ending in dot: " .. tostring(label))
+	end
+	-- Selecting a Stage 1 category keeps cursor after `.` so Stage 2 opens immediately
+	key0("tab")
+	assert(string.sub(editor0().text, -1) == ".", "Completing Stage 1 category keeps trailing dot for Stage 2")
+
+	-- Stage 1 -> Stage 2: typing `#pane.` keeps overlay open with live panes + focused
+	key("paste", "check #pane.")
+	local stage2 = view(80, true, res_hub)
+	assert(stage2.layer ~= nil, "#pane. must open Stage 2 completion overlay")
+	key("tab")
+	assert(editor().text == "check #pane.12 ", "Tab completes #pane.12 from #pane.")
+	assert(#editor().decor >= 1 and editor().decor[1].s == "accent", "resolved #resource highlighted with accent decor")
+
+	-- Stage 3: typing `.` after `#pane.12` offers `#pane.12.sel`
+	key("backspace")
+	key("paste", ".")
+	local stage3 = view(80, true, res_hub)
+	assert(stage3.layer ~= nil, "#pane.12. must open Stage 3 (.sel) completion overlay")
+	key("tab")
+	assert(editor().text == "check #pane.12.sel ", "Tab completes #pane.12.sel")
+
+	-- Stage 2 & 3 on #board.TODO.md. offers lanes (Todo / Doing / Done)
+	local _, _, view2, key2, _, editor2 = setup(nil, res_hub)
+	key2("paste", "#board.TODO.md.")
+	local board3 = view2(80, true, res_hub)
+	assert(board3.layer ~= nil, "#board.TODO.md. must offer board lanes")
+	key2("tab")
+	assert(editor2().text == "#board.TODO.md.Todo ", "Tab completes board lane")
+
+	-- Alias Stage 2: `#wb.` resolves whiteboard resources
+	local _, _, view3, key3, _, editor3 = setup(nil, res_hub)
+	key3("paste", "#wb.")
+	assert(view3(80, true, res_hub).layer ~= nil, "#wb. alias must open whiteboard completions")
+	key3("tab")
+	assert(editor3().text == "#wb.14 ", "Tab completes #wb.14")
+end)
+
 print(string.format("chat_view_spec: %d passed", ok_count))

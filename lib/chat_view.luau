@@ -17,6 +17,8 @@ export type ChatEffects = {
 	toast: (util.ToastKind, string, string?) -> (),
 	frame: ({ any }) -> (),
 	render: () -> (),
+	parse_json: ((string) -> any?)?,
+	request_briefing: (() -> ())?,
 }
 export type RenderOpts = { connected: boolean, cols: number, rows: number, now_ms: number }
 export type ScopeChange = {
@@ -52,6 +54,342 @@ end
 
 local function messages(hub: Record?): { Record }
 	return if hub and type(hub.messages) == "table" then hub.messages else EMPTY
+end
+
+local function resources(hub: Record?): { Record }
+	return if hub and type(hub.resources) == "table" then hub.resources else EMPTY
+end
+
+local RESOURCE_KINDS: { [string]: string } = {
+	board = "board",
+	kanban = "board",
+	whiteboard = "whiteboard",
+	wb = "whiteboard",
+	canvas = "whiteboard",
+	pane = "pane",
+	term = "pane",
+	terminal = "pane",
+	doc = "doc",
+	note = "doc",
+	file = "doc",
+	notebook = "notebook",
+	nb = "notebook",
+	browser = "browser",
+	web = "browser",
+	git = "git",
+	db = "db",
+	database = "db",
+	session = "session",
+}
+
+local function resource_templates(): { { name: string, kind: string, detail: string } }
+	return {
+		{ name = "board.", kind = "board", detail = i18n.t("chat.res.board", nil, "Markdown board") },
+		{ name = "whiteboard.", kind = "whiteboard", detail = i18n.t("chat.res.whiteboard", nil, "Drawing canvas") },
+		{ name = "pane.", kind = "pane", detail = i18n.t("chat.res.pane", nil, "Terminal or agent pane") },
+		{ name = "doc.", kind = "doc", detail = i18n.t("chat.res.doc", nil, "File or session note") },
+		{ name = "notebook.", kind = "notebook", detail = i18n.t("chat.res.notebook", nil, "Jupyter notebook") },
+		{ name = "browser.", kind = "browser", detail = i18n.t("chat.res.browser", nil, "Browser pane") },
+		{ name = "git.", kind = "git", detail = i18n.t("chat.res.git", nil, "Git pane") },
+		{ name = "db.", kind = "db", detail = i18n.t("chat.res.db", nil, "Database pane") },
+		{ name = "session.", kind = "session", detail = i18n.t("chat.res.session", nil, "Named Tern session") },
+	}
+end
+
+local function resource_icon(kind: string): string
+	if kind == "board" then return "kanban"
+	elseif kind == "whiteboard" then return "canvas"
+	elseif kind == "pane" then return "users"
+	elseif kind == "doc" then return "tag"
+	elseif kind == "notebook" then return "columns"
+	elseif kind == "session" then return "broadcast"
+	end
+	return "sparkle"
+end
+
+-- Returns (clean_token_without_trailing_dots, raw_token_preserving_trailing_dots_for_completion).
+local function resource_token_span(text: string, first: number): (string, string)
+	local last = first - 1
+	while last < #text do
+		local byte = string.byte(text, last + 1) :: number
+		if byte < 128 then
+			if not string.match(string.sub(text, last + 1, last + 1), "[%w_%.%-/:@~]") then break end
+			last += 1
+		else
+			local cp = utf8.codepoint(text, last + 1)
+			if cp == 0xa0 or (cp >= 0x2000 and cp <= 0x206f) or (cp >= 0x3000 and cp <= 0x303f)
+				or (cp >= 0xff01 and cp <= 0xff0f) or (cp >= 0xff1a and cp <= 0xff20)
+				or (cp >= 0xff3b and cp <= 0xff40) or (cp >= 0xff5b and cp <= 0xff65) then break end
+			last = (utf8.offset(text, 2, last + 1) or (#text + 1)) - 1
+		end
+	end
+	local raw = string.sub(text, first, last)
+	local clean = string.gsub(raw, "[%.:]+$", "")
+	return clean, raw
+end
+
+local function resource_token(text: string, first: number): string
+	local clean = resource_token_span(text, first)
+	return clean
+end
+
+local function sanitize_seg(raw: string): string
+	local s = util.trim(raw)
+	s = string.gsub(s, "%s+", "-")
+	s = string.gsub(s, "[#%?%*&<>|\"'`]+", "")
+	s = string.gsub(s, "%.+$", "")
+	return s
+end
+
+-- Build live candidate list from hub.resources, enriched with hub.agents (for #pane.) and hub.board (for #board.).
+local function collect_live_resources(hub: Record?): { Record }
+	local out: { Record } = {}
+	local seen: { [string]: boolean } = {}
+	local function add(item: Record)
+		local id = tostring(item.id or "")
+		local key = string.lower(id)
+		if key == "" or seen[key] then return end
+		seen[key] = true
+		table.insert(out, item)
+	end
+	for _, item in ipairs(resources(hub)) do
+		add(item)
+	end
+	-- Fallback: surface live agents as #pane.<alias_or_pane> even before a window sync includes resources.
+	for _, a in ipairs(agents(hub)) do
+		if type(a.pane) == "number" then
+			local seg = if type(a.alias) == "string" and a.alias ~= "" then sanitize_seg(a.alias) else tostring(a.pane)
+			if seg == "" then seg = tostring(a.pane) end
+			local state_text = i18n.t(
+				"state.short",
+				{ state = i18n.state_key(a.state) },
+				"{state, select, waiting_input {waiting} working {working} idle {idle} exited {exited} other {idle}}"
+			)
+			local runtime = util.agent_kind_label(a)
+			add({
+				id = "#pane." .. seg,
+				kind = "pane",
+				label = util.agent_display_name(a),
+				detail = i18n.t("common.runtime_state", { runtime = runtime, state = state_text }, "{runtime} · {state}"),
+				pane = a.pane,
+			})
+		end
+	end
+	-- Fallback: surface default board file from hub.board (lanes expand progressively at Stage 3 under `#board.<file>.`).
+	if type(hub) == "table" and type(hub.board) == "table" and type(hub.board.path) == "string" and hub.board.path ~= "" then
+		local base = util.basename(hub.board.path)
+		local seg = sanitize_seg(base)
+		if seg ~= "" then
+			local open_c = if type(hub.board.open_count) == "number" then hub.board.open_count else 0
+			local done_c = if type(hub.board.done_count) == "number" then hub.board.done_count else 0
+			add({
+				id = "#board." .. seg,
+				kind = "board",
+				label = base,
+				detail = i18n.t(
+					"widget.board.row_summary",
+					{ open = i18n.number(open_c), done = i18n.number(done_c) },
+					"{open} open · {done} done"
+				),
+				path = hub.board.path,
+			})
+		end
+	end
+	return out
+end
+
+local function format_item_detail(item: Record, item_ref: string, hub: Record?): string
+	if item.kind == "session" then
+		if type(hub) == "table" and type(item.session_id) == "number" and item.session_id == hub.session_id then
+			return i18n.t("chat.res.current_session", nil, "current")
+		end
+		return ""
+	end
+	if type(item.detail) == "string" and item.detail ~= "" then
+		return item.detail
+	end
+	if item.kind == "board" and type(hub) == "table" and type(hub.board) == "table" then
+		local open_c = if type(hub.board.open_count) == "number" then hub.board.open_count else 0
+		local done_c = if type(hub.board.done_count) == "number" then hub.board.done_count else 0
+		return i18n.t(
+			"widget.board.row_summary",
+			{ open = i18n.number(open_c), done = i18n.number(done_c) },
+			"{open} open · {done} done"
+		)
+	end
+	local lbl = tostring(item.label or "")
+	if lbl ~= "" and string.lower(lbl) ~= string.lower(item_ref) then
+		return lbl
+	end
+	return ""
+end
+
+local function build_resource_completions(prefix_raw: string, hub: Record?, live_res: { Record }): ({ string }, { [string]: string })
+	local opts: { string } = {}
+	local details: { [string]: string } = {}
+	local seen: { [string]: boolean } = {}
+	local function push(name: string, detail: string)
+		local key = string.lower(name)
+		if seen[key] then return end
+		seen[key] = true
+		table.insert(opts, name)
+		details[name] = detail
+	end
+
+	local dot_pos = string.find(prefix_raw, ".", 1, true)
+	if dot_pos == nil then
+		-- Stage 1 (progressive): `#` or `#<kind-prefix>` ONLY shows top-level categories, never flat-enumerating instances.
+		local pref = string.lower(prefix_raw)
+		local alias_kind = if pref ~= "" then RESOURCE_KINDS[pref] else nil
+		local counts_by_kind: { [string]: number } = {}
+		for _, item in ipairs(live_res) do
+			local k = tostring(item.kind or "")
+			if k ~= "" then
+				counts_by_kind[k] = (counts_by_kind[k] or 0) + 1
+			end
+		end
+		local active: { { name: string, kind: string, detail: string, count: number } } = {}
+		local inactive: { { name: string, kind: string, detail: string, count: number } } = {}
+		for _, tmpl in ipairs(resource_templates()) do
+			local low_t = string.lower(tmpl.name)
+			local matches = pref == ""
+				or string.sub(low_t, 1, #pref) == pref
+				or string.sub(tmpl.kind, 1, #pref) == pref
+				or (alias_kind ~= nil and tmpl.kind == alias_kind)
+			if matches then
+				local cnt = counts_by_kind[tmpl.kind] or 0
+				local entry = { name = tmpl.name, kind = tmpl.kind, detail = tmpl.detail, count = cnt }
+				if cnt > 0 then
+					table.insert(active, entry)
+				else
+					table.insert(inactive, entry)
+				end
+			end
+		end
+		for _, group in ipairs({ active, inactive }) do
+			for _, entry in ipairs(group) do
+				local det = if entry.count > 0
+					then entry.detail .. " · " .. i18n.number(entry.count)
+					else entry.detail
+				push(entry.name, det)
+			end
+		end
+		return opts, details
+	end
+
+	-- Stage 2 & 3: `#<kind>.<rest>` (supports aliases like `#wb.`, `#nb.`, `#note.`, `#term.`, `#kanban.`)
+	local typed_kind = string.sub(prefix_raw, 1, dot_pos - 1)
+	local canonical = RESOURCE_KINDS[string.lower(typed_kind)]
+	if canonical == nil then
+		return opts, details
+	end
+	local rest = string.sub(prefix_raw, dot_pos + 1)
+	local low_rest = string.lower(rest)
+
+	-- Match live instances of this canonical kind (`#<typed_kind>.<target>`).
+	local exact_target: string? = nil
+	local matched_item: Record? = nil
+	for _, item in ipairs(live_res) do
+		if item.kind == canonical then
+			local id_no_hash = string.gsub(tostring(item.id or ""), "^#", "")
+			local item_dot = string.find(id_no_hash, ".", 1, true)
+			local item_ref = if item_dot ~= nil then string.sub(id_no_hash, item_dot + 1) else ""
+			if item_ref ~= "" then
+				local low_ref = string.lower(item_ref)
+				local low_lbl = string.lower(tostring(item.label or ""))
+				local candidate = typed_kind .. "." .. item_ref
+				if low_rest == "" or string.sub(low_ref, 1, #low_rest) == low_rest or string.find(low_lbl, low_rest, 1, true) ~= nil then
+					push(candidate, format_item_detail(item, item_ref, hub))
+				end
+				-- Check Stage 3 trigger: `#<kind>.<item_ref>.<sub_prefix>` (prefer longest matching target)
+				if string.sub(low_rest, 1, #low_ref + 1) == low_ref .. "." and (exact_target == nil or #item_ref > #exact_target) then
+					exact_target = item_ref
+					matched_item = item
+				end
+			end
+		end
+	end
+
+	-- Also offer `#pane.focused` at Stage 2 for `#pane.`
+	if canonical == "pane" and (low_rest == "" or string.sub("focused", 1, #low_rest) == low_rest) then
+		push(typed_kind .. ".focused", i18n.t("chat.res.focused_pane", nil, "Currently focused pane"))
+	end
+
+	-- Stage 3 sub-segment completions when user typed a trailing dot after a target (e.g. `#pane.12.`, `#doc.README.md.`, `#board.TODO.md.`, `#notebook.18.`, `#whiteboard.14.`)
+	local last_dot = string.match(rest, "^(.*)%.([^%.]*)$")
+	local sub_prefix = if last_dot ~= nil then string.lower(string.match(rest, "%.([^%.]*)$") or "") else nil
+	local base_target = exact_target or (if last_dot ~= nil and last_dot ~= "" then last_dot else nil)
+	if base_target ~= nil and sub_prefix ~= nil then
+		if canonical == "pane" then
+			if sub_prefix == "" or string.sub("sel", 1, #sub_prefix) == sub_prefix then
+				push(typed_kind .. "." .. base_target .. ".sel", i18n.t("chat.res.pane_sel", nil, "Selected text in pane"))
+			end
+		elseif canonical == "doc" then
+			-- Only suggest `.L1` when the preceding segment looks like a file/pane (e.g. ends with .md/.ts or matched a live doc).
+			if matched_item ~= nil or string.find(base_target, "%.[%w]+$") ~= nil or tonumber(base_target) ~= nil then
+				if sub_prefix == "" or string.sub("l1", 1, #sub_prefix) == sub_prefix then
+					push(typed_kind .. "." .. base_target .. ".L1", i18n.t("chat.res.doc_line", nil, "Jump/read from line N"))
+				end
+			end
+		elseif canonical == "notebook" then
+			if matched_item ~= nil or string.find(base_target, "%.ipynb$") ~= nil or tonumber(base_target) ~= nil then
+				if sub_prefix == "" or string.sub("cell_1", 1, #sub_prefix) == sub_prefix then
+					push(typed_kind .. "." .. base_target .. ".cell_1", i18n.t("chat.res.nb_cell", nil, "Read notebook cell N"))
+				end
+			end
+		elseif canonical == "whiteboard" then
+			if sub_prefix == "" or string.sub("shape_1", 1, #sub_prefix) == sub_prefix then
+				push(typed_kind .. "." .. base_target .. ".shape_1", i18n.t("chat.res.wb_shape", nil, "Focus whiteboard shape"))
+			end
+		elseif canonical == "board" and type(hub) == "table" and type(hub.board) == "table" and type(hub.board.lanes) == "table" then
+			if matched_item ~= nil or string.match(string.lower(base_target), "%.md$") ~= nil then
+				for _, lane in ipairs(hub.board.lanes) do
+					if type(lane.title) == "string" and lane.title ~= "" then
+						local lseg = sanitize_seg(lane.title)
+						if lseg ~= "" and (sub_prefix == "" or string.sub(string.lower(lseg), 1, #sub_prefix) == sub_prefix) then
+							push(
+								typed_kind .. "." .. base_target .. "." .. lseg,
+								i18n.t(
+									"chat.res.board_lane",
+									{ count = if type(lane.count) == "number" then lane.count else 0 },
+									"{count, plural, one {# card} other {# cards}}"
+								)
+							)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return opts, details
+end
+
+local function extract_resource_chips(m: Record): { Record }
+	if type(m.meta) == "table" and type(m.meta.resources) == "table" and #m.meta.resources > 0 then
+		return m.meta.resources
+	end
+	local body = if type(m.body) == "string" then m.body else ""
+	if string.find(body, "#", 1, true) == nil then
+		return EMPTY
+	end
+	local out: { Record } = {}
+	local seen: { [string]: boolean } = {}
+	for start in string.gmatch(body, "()#") do
+		if start > 1 and string.match(string.sub(body, start - 1, start - 1), "[%w_%.+%-\\]") then continue end
+		local tok = resource_token(body, start + 1)
+		local kind_raw = string.match(tok, "^([A-Za-z]+)")
+		local canonical = if kind_raw then RESOURCE_KINDS[string.lower(kind_raw)] else nil
+		if canonical ~= nil then
+			local raw = "#" .. tok
+			local key = string.lower(raw)
+			if not seen[key] then
+				seen[key] = true
+				table.insert(out, { raw = raw, kind = canonical, label = raw })
+			end
+		end
+	end
+	return out
 end
 
 local function agent_for(hub: Record?, address: Address?): Record?
@@ -303,7 +641,7 @@ end
 -- The same token boundaries drive highlighting, completion and delivery.
 -- Skip `\@` escapes, email addresses, and standalone bare `@` (which only triggers completion while typing).
 local function route(d: Draft, hub: Record?, fallback: Address?): Record
-	local r: Record = { panes = {}, names = {}, decor = {}, options = {} }
+	local r: Record = { panes = {}, names = {}, decor = {}, options = {}, option_details = {}, trigger = "@" }
 	local last, offset = 0, 0
 	for start in string.gmatch(d.text, "()@") do
 		if backslash_run(d.text, start - 1) % 2 == 1 then
@@ -348,6 +686,54 @@ local function route(d: Draft, hub: Record?, fallback: Address?): Record
 			if string.sub(CARLY_HANDLE, 1, #prefix) == prefix then table.insert(r.options, CARLY_HANDLE) end
 		end
 	end
+	-- Scan `#<kind>[.<ref>]` native Tern resource placeholders for highlighting and multi-segment completion.
+	local r_last, r_offset = 0, 0
+	local live_res = collect_live_resources(hub)
+	for start in string.gmatch(d.text, "()#") do
+		if backslash_run(d.text, start - 1) % 2 == 1 then
+			local esc_start = start - 1
+			local from = r_offset + units(string.sub(d.text, r_last + 1, esc_start - 1), esc_start - 1 - r_last)
+			r_offset, r_last = from + 1, esc_start
+			table.insert(r.decor, { from = from, to = r_offset, s = "dim" })
+			continue
+		end
+		if start > 1 and string.match(string.sub(d.text, start - 1, start - 1), "[%w_%.+%-]") then continue end
+		local tok, raw_tok = resource_token_span(d.text, start + 1)
+		local stop = start + #tok
+		local raw_stop = start + #raw_tok
+		local ends_with_dot = string.sub(raw_tok, -1) == "."
+		local kind_raw = string.match(tok, "^([A-Za-z]+)")
+		local canonical = if kind_raw then RESOURCE_KINDS[string.lower(kind_raw)] else nil
+		local matched_live = false
+		if canonical ~= nil then
+			local full_lower = string.lower("#" .. tok)
+			for _, item in ipairs(live_res) do
+				if string.lower(tostring(item.id or "")) == full_lower or (tok == kind_raw and not ends_with_dot and item.kind == canonical) then
+					matched_live = true
+					break
+				end
+			end
+			local from = r_offset + units(string.sub(d.text, r_last + 1, start - 1), start - 1 - r_last)
+			r_offset, r_last = from + 1 + units(tok, #tok), stop
+			table.insert(r.decor, { from = from, to = r_offset, s = if matched_live then "accent" else "info" })
+		end
+		local completed_exact = (d.cursor == raw_stop) and matched_live and not ends_with_dot
+		if not d.dismissed and #r.options == 0 and d.cursor >= start and d.cursor <= raw_stop and not completed_exact then
+			local prefix_raw = string.sub(d.text, start + 1, d.cursor)
+			local comp_opts, comp_details = build_resource_completions(prefix_raw, hub, live_res)
+			if #comp_opts > 0 then
+				r.trigger = "#"
+				r.first, r.last = start - 1, raw_stop
+				for _, opt_name in ipairs(comp_opts) do
+					table.insert(r.options, opt_name)
+					r.option_details[opt_name] = comp_details[opt_name]
+				end
+			end
+		end
+	end
+	if #r.decor > 1 then
+		table.sort(r.decor, function(a, b) return a.from < b.from end)
+	end
 	if r.all then
 		local everyone = i18n.t("common.everyone", nil, "Everyone")
 		r.label = if r.carly then everyone .. ", Carly" else everyone
@@ -366,8 +752,10 @@ end
 
 local function complete(d: Draft, r: Record, name: string)
 	if not table.find(r.options, name) then return end
-	local space = if string.sub(d.text, r.last + 1, r.last + 1) == " " then "" else " "
-	splice(d, r.first, r.last, "@" .. name .. space)
+	local trigger = if r.trigger == "#" then "#" else "@"
+	local trailing_dot = trigger == "#" and string.sub(name, -1) == "."
+	local space = if trailing_dot or string.sub(d.text, r.last + 1, r.last + 1) == " " then "" else " "
+	splice(d, r.first, r.last, trigger .. name .. space)
 end
 
 local function attach(d: Draft, path: string?, effects: ChatEffects, source: string?)
@@ -504,6 +892,105 @@ local function find_message(hub: Record?, id: string): Record?
 	return nil
 end
 
+local function count_lines(text: string): number
+	if text == "" then
+		return 0
+	end
+	local n = 1
+	for _ in string.gmatch(text, "\n") do
+		n += 1
+	end
+	return n
+end
+
+local function folded_section(ui: any, label: string, child: any): any
+	return ui.node("section", { head = { ui.span(label, "muted") }, collapsed = true }, { child })
+end
+
+--- Render messages containing JSON payloads or fenced code/log blocks using native TSP
+--- collapsible json_tree / section nodes. Returns nil for plain prose so standard truncation applies.
+local function render_structured_body(ui: any, raw: string, parse_json: ((string) -> any?)?): { any }?
+	local text = string.gsub(raw, "\r\n", "\n")
+	local trimmed = util.trim(text)
+	if trimmed == "" then
+		return nil
+	end
+
+	-- Whole-body JSON -> collapsed interactive json_tree
+	if parse_json ~= nil then
+		local fc, lc = string.sub(trimmed, 1, 1), string.sub(trimmed, -1)
+		if (fc == "{" and lc == "}") or (fc == "[" and lc == "]") then
+			local ok_j, tree = pcall(parse_json, trimmed)
+			if ok_j and tree ~= nil then
+				local label = i18n.t("chat.fold_json", { lines = i18n.number(count_lines(trimmed)) }, "JSON ({lines} lines)")
+				return { folded_section(ui, label, tree) }
+			end
+		end
+	end
+
+	if string.find(text, "```", 1, true) == nil then
+		return nil
+	end
+
+	local nodes: { any } = {}
+	local pos = 1
+	local matched_fence = false
+	while pos <= #text do
+		local open_s, open_e, lang = string.find(text, "```([%w_%-]*)\n", pos)
+		if open_s == nil or open_e == nil then
+			local tail = util.trim(string.sub(text, pos))
+			if tail ~= "" then
+				table.insert(nodes, ui.md(tail, { run = false }))
+			end
+			break
+		end
+		local before = util.trim(string.sub(text, pos, open_s - 1))
+		if before ~= "" then
+			table.insert(nodes, ui.md(before, { run = false }))
+		end
+		local close_s, close_e = string.find(text, "\n```", open_e + 1, true)
+		if close_s == nil or close_e == nil then
+			table.insert(nodes, ui.md(string.sub(text, open_s), { run = false }))
+			break
+		end
+		matched_fence = true
+		local code_body = string.sub(text, open_e + 1, close_s - 1)
+		local nlines = count_lines(code_body)
+		local low_lang = string.lower(lang or "")
+		local json_node: any = nil
+		if parse_json ~= nil and (low_lang == "json" or low_lang == "") then
+			local ct = util.trim(code_body)
+			local fc, lc = string.sub(ct, 1, 1), string.sub(ct, -1)
+			if (fc == "{" and lc == "}") or (fc == "[" and lc == "]") then
+				local ok_j, tree = pcall(parse_json, ct)
+				if ok_j and tree ~= nil then
+					json_node = tree
+				end
+			end
+		end
+		if json_node ~= nil then
+			local label = i18n.t("chat.fold_json", { lines = i18n.number(nlines) }, "JSON ({lines} lines)")
+			table.insert(nodes, folded_section(ui, label, json_node))
+		elseif nlines > 6 then
+			local lang_tag = if low_lang ~= "" then low_lang else "log"
+			local label = i18n.t(
+				"chat.fold_code",
+				{ lang = lang_tag, lines = i18n.number(nlines) },
+				"Expand {lang} ({lines} lines)"
+			)
+			table.insert(nodes, folded_section(ui, label, ui.node("code", { text = code_body, lang = if low_lang ~= "" then low_lang else nil })))
+		else
+			table.insert(nodes, ui.node("code", { text = code_body, lang = if low_lang ~= "" then low_lang else nil }))
+		end
+		pos = close_e + 1
+	end
+
+	if not matched_fence then
+		return nil
+	end
+	return nodes
+end
+
 local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, prev: Record?, opts: RenderOpts, effects: ChatEffects): any
 	local from_name, destination = sender(hub, m), display(hub, m.to_target)
 	local author = if m.from_alive == false
@@ -523,19 +1010,27 @@ local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, 
 		table.insert(children, ui.node("avatar", { key = "avatar", text = from_name, seed = from_name, size = "sm" }))
 	end
 	local body = m.body :: string
-	local limit = if opts.cols < 56 then 160 else 320
-	local cut = utf8.offset(body, limit + 1)
-	local pos = 1
-	for line = 1, 5 do
-		local newline = string.find(body, "\n", pos, true)
-		if not newline or (cut and newline >= cut) then break end
-		if line == 5 then cut = newline end
-		pos = newline + 1
-	end
-	local long = cut ~= nil and cut <= #body
+	local structured = render_structured_body(ui, body, effects.parse_json)
+	local long = false
 	local expanded = state.expanded[m.id]
-	if long and not expanded then body = string.sub(body, 1, (cut :: number) - 1) .. "…" end
-	if body ~= "" then table.insert(children, ui.md(body, { run = false })) end
+	if structured ~= nil then
+		for _, node in ipairs(structured) do
+			table.insert(children, node)
+		end
+	else
+		local limit = if opts.cols < 56 then 160 else 320
+		local cut = utf8.offset(body, limit + 1)
+		local pos = 1
+		for line = 1, 5 do
+			local newline = string.find(body, "\n", pos, true)
+			if not newline or (cut and newline >= cut) then break end
+			if line == 5 then cut = newline end
+			pos = newline + 1
+		end
+		long = cut ~= nil and cut <= #body
+		if long and not expanded then body = string.sub(body, 1, (cut :: number) - 1) .. "…" end
+		if body ~= "" then table.insert(children, ui.md(body, { run = false })) end
+	end
 	if m.meta and type(m.meta.attachments) == "table" then
 		for i, image in ipairs(m.meta.attachments) do
 			local blob = effects.resolve_blob(image)
@@ -547,6 +1042,29 @@ local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, 
 			if blob then
 				table.insert(children, ui.node("image", { blob = blob, alt = label, w = math.min(image.width, if opts.cols < 56 then 240 else 420), max = { h = "12lines" } }))
 			else table.insert(children, ui.text({ ui.span(label, "muted") })) end
+		end
+	end
+	local chips = extract_resource_chips(m)
+	if #chips > 0 then
+		local chip_nodes: { any } = {}
+		for _, res in ipairs(chips) do
+			local raw_ref = tostring(res.raw or "")
+			if raw_ref ~= "" then
+				local kind = tostring(res.kind or "")
+				local chip_text = if type(res.label) == "string" and res.label ~= "" and res.label ~= raw_ref
+					then raw_ref .. " · " .. util.truncate(res.label, 20)
+					else raw_ref
+				table.insert(chip_nodes, ui.button(chip_text, {
+					icon = resource_icon(kind),
+					variant = "default",
+					size = "sm",
+					title = i18n.t("chat.open_resource_title", { ref = raw_ref }, "Open Tern resource {ref}"),
+					actions = { click = "open_resource=" .. raw_ref },
+				}))
+			end
+		end
+		if #chip_nodes > 0 then
+			table.insert(children, ui.node("row", { gap = "xs", wrap = true }, chip_nodes))
 		end
 	end
 	if long then
@@ -609,10 +1127,31 @@ function M.render(ui: any, state: ChatState, hub: Record?, opts: RenderOpts, eff
 	elseif hub and hub.settings and hub.settings.auto_push_paused then
 		table.insert(head, ui.badge(i18n.t("common.push_paused", nil, "Push paused"), "warning"))
 	end
+	if effects.request_briefing ~= nil then
+		table.insert(head, ui.button(if narrow then nil else i18n.t("chat.briefing_btn", nil, "Briefing"), {
+			icon = "sparkle", title = i18n.t("chat.briefing_title", nil, "Ask Carly for a plain-language briefing"),
+			size = "sm", variant = "quiet", actions = { click = "briefing" },
+		}))
+	end
 	table.insert(head, ui.button(if narrow then nil else i18n.t("common.agents", nil, "Agents"), {
 		icon = "users", title = i18n.t("chat.agents_title", nil, "Show agents"), size = "sm", variant = "quiet", actions = { click = "agents" },
 	}))
 	local rows: { any } = {}
+	if type(hub) == "table" and type(hub.briefing) == "table" and type(hub.briefing.summary) == "string" and hub.briefing.summary ~= "" then
+		local b = hub.briefing
+		local b_time = if type(b.updated_at) == "number" and b.updated_at > 0
+			then i18n.ago(b.updated_at / 1000, opts.now_ms / 1000)
+			else ""
+		table.insert(rows, ui.node("card", {
+			key = "briefing_card",
+			head = { ui.span(i18n.t("chat.briefing_head", nil, "Plain-Language Briefing"), "strong") },
+			icon = "sparkle",
+			meta = b_time,
+			tone = "accent",
+		}, {
+			ui.md(b.summary, { run = false }),
+		}))
+	end
 	local list = messages(hub)
 	local prev: Record? = nil
 	for i = #list, 1, -1 do
@@ -635,14 +1174,20 @@ function M.render(ui: any, state: ChatState, hub: Record?, opts: RenderOpts, eff
 	if #r.options > 0 and not state.menu then
 		local choices: { any } = {}
 		d.pick = math.min(d.pick, #r.options)
+		local trig = if r.trigger == "#" then "#" else "@"
 		for i, name in ipairs(r.options) do
-			local a = agent_for(hub, name)
-			local detail = if name == "all"
-				then i18n.t("common.everyone", nil, "Everyone")
-				elseif a then i18n.t("state.short", { state = i18n.state_key(a.state) }, "{state, select, waiting_input {waiting} working {working} idle {idle} exited {exited} other {idle}}")
-				else nil
+			local detail: string? = nil
+			if trig == "#" then
+				detail = r.option_details[name]
+			else
+				local a = agent_for(hub, name)
+				detail = if name == "all"
+					then i18n.t("common.everyone", nil, "Everyone")
+					elseif a then i18n.t("state.short", { state = i18n.state_key(a.state) }, "{state, select, waiting_input {waiting} working {working} idle {idle} exited {exited} other {idle}}")
+					else nil
+			end
 			table.insert(choices, ui.node("row", { align = "center", justify = "between", actions = { click = "mention=" .. name } }, {
-				ui.button("@" .. name, { on = i == d.pick, variant = "quiet", size = "sm", actions = { click = "mention=" .. name } }),
+				ui.button(trig .. name, { on = i == d.pick, variant = "quiet", size = "sm", actions = { click = "mention=" .. name } }),
 				ui.text({ ui.span(detail or "", "muted") }),
 			}))
 		end
@@ -661,7 +1206,7 @@ function M.render(ui: any, state: ChatState, hub: Record?, opts: RenderOpts, eff
 	else
 		table.insert(meta, ui.text({ ui.span(if d.importing then i18n.t("chat.adding_image", nil, "Adding image…")
 			elseif d.error then d.error
-			elseif #r.options > 0 then i18n.t("chat.mention", nil, "Mention")
+			elseif #r.options > 0 then (if r.trigger == "#" then i18n.t("chat.resource_hint", nil, "Tern resource") else i18n.t("chat.mention", nil, "Mention"))
 			else hint,
 			if d.error then "error" elseif r.all or (r.invalid and #r.options == 0) then "warning" else "muted") }))
 	end
@@ -689,8 +1234,8 @@ function M.render(ui: any, state: ChatState, hub: Record?, opts: RenderOpts, eff
 		key = "composer", text = d.text, cursor = units(d.text, d.cursor), decor = r.decor,
 		maxLines = math.clamp(math.floor(opts.rows / 5), 2, 6), variant = "field",
 		placeholder = if narrow
-			then i18n.t("chat.placeholder_narrow", nil, "Note or @mention…")
-			else i18n.t("chat.placeholder", nil, "Leave a note, or @mention an agent (\\@ for literal)…"),
+			then i18n.t("chat.placeholder_narrow", nil, "Note, @agent, or #resource…")
+			else i18n.t("chat.placeholder", nil, "Message, @mention an agent, or #ref a Tern resource (\\@ / \\# for literal)…"),
 		buttons = {
 			{
 				act = "attach_image",
@@ -748,6 +1293,9 @@ function M.on_event(state: ChatState, ev: any, hub: Record?, effects: ChatEffect
 			local index = tonumber(string.match(ev.id or "", "^dock%.images%.img_(%d+)$") or "")
 			if index and d.images[index] then table.remove(d.images, index); d.error = nil end
 		elseif ev.act == "agents" then effects.open_link("tern-intercom://focus-agents")
+		elseif ev.act == "briefing" and effects.request_briefing ~= nil then effects.request_briefing()
+		elseif ev.act == "open_resource" and type(ev.value) == "string" and ev.value ~= "" then
+			effects.open_link("tern-intercom://resource?ref=" .. util.url_encode(ev.value))
 		elseif ev.act == "cancel_reply" then d.reply = nil
 		elseif ev.act == "clear_target" then
 			local cur_key = tostring(state.target or "")

@@ -109,10 +109,47 @@ export interface BoardDiscoveryRow {
 	open: boolean;
 }
 
+export type TernResourceKind =
+	| "board"
+	| "whiteboard"
+	| "pane"
+	| "doc"
+	| "notebook"
+	| "browser"
+	| "git"
+	| "db"
+	| "session";
+
+export interface HubResourceSummary {
+	id: string;
+	kind: TernResourceKind;
+	label: string;
+	detail?: string | null;
+	pane?: number | null;
+	path?: string | null;
+	session_id?: number | null;
+}
+
+export interface MessageResourceRef {
+	raw: string;
+	kind: TernResourceKind;
+	ref: string | null;
+	target: string | null;
+	subref: string | null;
+	resolved: boolean;
+	label?: string;
+	pane?: number | null;
+	path?: string | null;
+	detail?: string | null;
+}
+
 export interface WindowSyncPayload {
 	session_id?: SessionId;
+	session_name?: string | null;
 	session_ids?: number[];
+	sessions?: Array<{ id: number; name: string }>;
 	pane_sessions?: Array<{ pane: number; session: number }>;
+	resources?: HubResourceSummary[];
 	window_id: string;
 	conn_id: string;
 	focused_pane?: number | null;
@@ -219,7 +256,7 @@ export interface InboxItem {
 	target_pane: number;
 	kind: MessageKind;
 	body: string;
-	meta: { attachments?: Attachment[]; carly_sender?: true };
+	meta: { attachments?: Attachment[]; carly_sender?: true; resources?: MessageResourceRef[] };
 	mode: DeliveryMode;
 	status: DeliveryStatus;
 	created_at: number;
@@ -286,6 +323,8 @@ export interface BoardSnapshot {
 
 export interface HubAgentSummary {
 	pane: number;
+	session_id?: SessionId;
+	session_name?: string | null;
 	parent_pane: number | null;
 	parked: boolean;
 	alias: string | null;
@@ -314,7 +353,7 @@ export interface HubMessageSummary {
 	to_target: string;
 	kind: MessageKind;
 	body: string;
-	meta: { attachments?: Attachment[]; carly_sender?: true };
+	meta: { attachments?: Attachment[]; carly_sender?: true; resources?: MessageResourceRef[] };
 	delivery_status: DeliveryStatus | "none";
 	created_at: number;
 }
@@ -324,6 +363,12 @@ export interface HubBoardSummary {
 	open_count: number;
 	done_count: number;
 	lanes: Array<{ title: string; count: number; complete: boolean }>;
+}
+
+export interface HubBriefing {
+	summary: string;
+	updated_at: number;
+	author: string;
 }
 
 export interface HubSnapshot {
@@ -339,7 +384,15 @@ export interface HubSnapshot {
 		queued_deliveries: number;
 		unread_messages: number;
 	};
+	all_counts?: {
+		agents_online: number;
+		agents_working: number;
+		agents_waiting: number;
+	};
 	agents: HubAgentSummary[];
+	all_agents?: HubAgentSummary[];
 	messages: HubMessageSummary[];
 	board: HubBoardSummary | null;
+	briefing?: HubBriefing | null;
+	resources?: HubResourceSummary[];
 }

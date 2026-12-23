@@ -416,6 +416,44 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 					return json(res);
 				}
 
+				if (method === "POST" && path === "/api/agents/focus-any") {
+					const body = await readJsonBody<{ pane?: number }>(req);
+					const pane = typeof body.pane === "number" ? body.pane : Number(body.pane);
+					const res = await service.focusAgentAcrossSessions(pane);
+					return json(res);
+				}
+
+				if (method === "POST" && path === "/api/briefing") {
+					const body = await readJsonBody<{ instructions?: string | null }>(req);
+					const res = await service.requestBriefing(sessionId, body.instructions ?? undefined);
+					return json({ ok: true, ...res });
+				}
+
+				if (method === "POST" && path === "/api/carly/briefing") {
+					const body = await readJsonBody<{ summary?: string; author?: string }>(req);
+					const briefing = service.publishBriefing(String(body.summary ?? ""), body.author);
+					return json({ ok: true, briefing });
+				}
+
+				if (method === "GET" && path === "/api/resources") {
+					const resources = service.listResources(sessionId);
+					return json({ ok: true, count: resources.length, resources });
+				}
+
+				if (method === "POST" && path === "/api/resources/read") {
+					const body = await readJsonBody<{ ref?: string; lines?: number; from?: number; max_chars?: number }>(req);
+					const res = await service.readResource(
+						{
+							ref: String(body.ref ?? ""),
+							lines: typeof body.lines === "number" ? body.lines : undefined,
+							from: typeof body.from === "number" ? body.from : undefined,
+							max_chars: typeof body.max_chars === "number" ? body.max_chars : undefined,
+						},
+						sessionId,
+					);
+					return json({ ok: true, ...res });
+				}
+
 				// ---- Messages ----
 				if (method === "POST" && path === "/api/attachments/image") {
 					const body = await readJsonBody<{ path?: string }>(req);

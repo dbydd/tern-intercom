@@ -389,6 +389,36 @@ test("reconcile clears selection and confirmation that left the scoped roster", 
 	assert_eq(unbound.confirm, nil, "unbound snapshot clears pending action")
 end)
 
+test("cross-session all_agents toggle shows agents from other sessions with session tag", function()
+	local st = agents_view.init(nil)
+	local multi_hub: { [string]: any } = {
+		session_id = 1,
+		settings = { auto_push_paused = false },
+		counts = { queued_deliveries = 0 },
+		agents = {
+			{ pane = 101, session_id = 1, session_name = "proj-a", alias = "alpha", state = "idle" },
+		},
+		all_agents = {
+			{ pane = 101, session_id = 1, session_name = "proj-a", alias = "alpha", state = "idle" },
+			{ pane = 202, session_id = 2, session_name = "proj-b", alias = "beta", state = "waiting_input" },
+		},
+	}
+	assert_eq(#agents_view.build_tree(multi_hub, false), 1, "default shows current session only")
+	agents_view.on_event(st, { ev = "action", act = "toggle_all_sessions" }, multi_hub, {
+		focus_agent = function() end,
+		compose_to = function() end,
+		control_agent = function() end,
+		toggle_pause = function() end,
+		flush_queue = function() end,
+		refresh = function() end,
+		open_link = function() end,
+		toast = function() end,
+		render = function() end,
+	})
+	assert_true(st.show_all_sessions == true, "toggle enables cross-session view")
+	assert_eq(#agents_view.build_tree(multi_hub, st.show_all_sessions), 2, "all-sessions tree includes other session agent")
+end)
+
 print(string.format("agents_view_spec: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("agents_view_spec failed")
