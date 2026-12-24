@@ -600,4 +600,80 @@ test("resource # multi-segment autocomplete, decor highlighting, and clickable T
 	assert(editor3().text == "#wb.14 ", "Tab completes #wb.14")
 end)
 
+test("harness avatars map agy/codex/claude, omp picks deepseek/codex by session seed, alias & omp overrides win", function()
+	local avatar_blobs: { [string]: string } = {
+		agy = "blob_agy",
+		claude = "blob_claude",
+		codex = "blob_gpt",
+		deepseek = "blob_deepseek",
+		reviewer = "blob_reviewer",
+		human = "blob_human",
+		carly = "blob_carly",
+	}
+	local links: { string } = {}
+	local s = chat.init(nil, nil)
+	local fx: any = {
+		paste_image = function() end,
+		resolve_blob = function() return nil end,
+		resolve_avatar = function(key: string) return avatar_blobs[key] end,
+		send_message = function(_p: Record, done: (boolean, string?) -> ()) done(true, nil) end,
+		ack_messages = function() end,
+		flush_queue = function() end,
+		open_link = function(url: string) table.insert(links, url) end,
+		toast = function() end,
+		frame = function() end,
+		render = function() end,
+	}
+	local av_msgs: { Record } = {
+		{ id = "m7", thread_id = "t1", from_pane = nil, from_label = "carly", meta = { carly_sender = true }, to_target = "human", body = "carly msg" },
+		{ id = "m6", thread_id = "t1", from_pane = nil, from_label = "human", to_target = "@all", body = "human msg" },
+		{ id = "m5", thread_id = "t1", from_pane = 40, from_label = "old-claude", from_alive = false, from_command = "tern acp claude", to_target = "human", body = "exited claude" },
+		{ id = "m4", thread_id = "t1", from_pane = 35, from_label = "codex-w", to_target = "human", body = "codex msg" },
+		{ id = "m3", thread_id = "t1", from_pane = 30, from_label = "reviewer", to_target = "human", body = "alias override" },
+		{ id = "m2", thread_id = "t1", from_pane = 20, from_label = "worker-b", to_target = "human", body = "omp msg" },
+		{ id = "m1", thread_id = "t1", from_pane = 10, from_label = "worker-a", to_target = "human", body = "agy msg" },
+	}
+	local av_hub: Record = {
+		session_id = 3,
+		agents = {
+			{ pane = 10, alias = "worker-a", command = "tern acp agy --model gemini", program = "tern", state = "working" },
+			{ pane = 20, alias = "worker-b", command = "omp --thinking high", program = "omp", state = "idle" },
+			{ pane = 30, alias = "reviewer", command = "tern acp claude", program = "tern", state = "idle" },
+			{ pane = 35, alias = "codex-w", command = "tern acp codex", program = "tern", state = "idle" },
+		},
+		messages = av_msgs,
+	}
+	local screen = chat.render(ui, s, av_hub, { cols = 80, rows = 24, connected = true, now_ms = 500 }, fx)
+	local feed = screen.main.c[2].c
+	-- Chronological order: m1 (agy), m2 (omp seeded), m3 (reviewer alias > claude), m4 (codex -> gpt), m5 (exited claude), m6 (human), m7 (carly)
+	assert(feed[1].c[1].k == "avatar" and feed[1].c[1].p.blob == "blob_agy" and feed[1].c[1].p.variant == "square" and feed[1].c[1].p.size == "md")
+	local omp_blob_s3 = feed[2].c[1].p.blob
+	assert(omp_blob_s3 == "blob_deepseek" or omp_blob_s3 == "blob_gpt", "omp picks deepseek or gpt/codex")
+	assert(feed[3].c[1].p.blob == "blob_reviewer", "alias override wins over harness")
+	assert(feed[4].c[1].p.blob == "blob_gpt", "codex uses gpt avatar")
+	assert(feed[5].c[1].p.blob == "blob_claude", "exited agent still resolves harness via from_command")
+	assert(feed[6].c[1].p.blob == "blob_human" and feed[6].c[1].p.variant == "circle")
+	assert(feed[7].c[1].p.blob == "blob_carly" and feed[7].c[1].p.variant == "square")
+
+	-- Across sessions, omp deterministically yields both deepseek and gpt/codex
+	local saw_ds, saw_gpt = false, false
+	for sid = 0, 19 do
+		av_hub.session_id = sid
+		local b1 = chat.render(ui, s, av_hub, { cols = 80, rows = 24, connected = true, now_ms = 500 }, fx).main.c[2].c[2].c[1].p.blob
+		local b2 = chat.render(ui, s, av_hub, { cols = 80, rows = 24, connected = true, now_ms = 500 }, fx).main.c[2].c[2].c[1].p.blob
+		assert(b1 == b2, "omp avatar must stay stable within the same session")
+		if b1 == "blob_deepseek" then saw_ds = true elseif b1 == "blob_gpt" then saw_gpt = true end
+	end
+	assert(saw_ds and saw_gpt, "omp session-seeded pool spans both deepseek and gpt")
+
+	-- Explicit user override on omp wins over the random pool
+	avatar_blobs.omp = "blob_custom_omp"
+	local custom_omp = chat.render(ui, s, av_hub, { cols = 80, rows = 24, connected = true, now_ms = 500 }, fx).main.c[2].c[2].c[1].p.blob
+	assert(custom_omp == "blob_custom_omp", "explicit omp custom avatar beats session random pool")
+
+	-- Header customize avatars button opens tern-intercom://avatars
+	chat.on_event(s, { ev = "action", act = "avatars" }, av_hub, fx)
+	assert(links[1] == "tern-intercom://avatars", "avatars action opens customize deep link")
+end)
+
 print(string.format("chat_view_spec: %d passed", ok_count))

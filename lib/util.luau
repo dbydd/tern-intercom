@@ -279,6 +279,115 @@ function M.agent_display_name(agent: { [string]: any }): string
 	return "agent · " .. short_id
 end
 
+local function imul32(a: number, b: number): number
+	local a_lo = bit32.band(a, 0xffff)
+	local a_hi = bit32.rshift(a, 16)
+	local b_lo = bit32.band(b, 0xffff)
+	local b_hi = bit32.rshift(b, 16)
+	return bit32.band(a_lo * b_lo + bit32.lshift(bit32.band(a_lo * b_hi + a_hi * b_lo, 0xffff), 16), 0xffffffff)
+end
+
+--- Deterministic 32-bit FNV-1a + Murmur3 finalizer hash for stable seeded selection.
+function M.hash_seed(seed: string): number
+	local h = 2166136261
+	for i = 1, #seed do
+		h = imul32(bit32.bxor(h, string.byte(seed, i)), 16777619)
+	end
+	h = bit32.bxor(h, bit32.rshift(h, 16))
+	h = imul32(h, 0x85ebca6b)
+	h = bit32.bxor(h, bit32.rshift(h, 13))
+	h = imul32(h, 0xc2b2ae35)
+	h = bit32.bxor(h, bit32.rshift(h, 16))
+	return h
+end
+
+--- Deterministic 1-based index in `1..count` derived from `seed`.
+function M.seeded_index(seed: string, count: number): number
+	if count <= 1 then
+		return 1
+	end
+	return (M.hash_seed(seed) % count) + 1
+end
+
+--- Normalize a harness or avatar key (e.g. `antigravity` -> `agy`, `claude-code` -> `claude`).
+function M.normalize_avatar_key(raw: string?): string?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local s = string.lower(M.trim(raw))
+	if s == "" then
+		return nil
+	end
+	if s == "antigravity" then
+		s = "agy"
+	elseif s == "claude-code" or s == "claude_code" then
+		s = "claude"
+	elseif s == "pi" then
+		s = "pi-acp"
+	elseif s == "you" then
+		s = "human"
+	end
+	if #s > 64 or string.find(s, "..", 1, true) ~= nil then
+		return nil
+	end
+	if string.match(s, "^[a-z0-9][a-z0-9%._%-]*$") == nil then
+		return nil
+	end
+	return s
+end
+
+local GENERIC_HARNESS: { [string]: boolean } = {
+	tern = true,
+	agent = true,
+	mcp = true,
+}
+
+--- Derive canonical harness name (`agy`, `omp`, `claude`, `codex`, `copilot`, `pi-acp`, …) from agent metadata.
+function M.agent_harness(agent: { [string]: any }?): string?
+	if type(agent) ~= "table" then
+		return nil
+	end
+	local cmd = if type(agent.command) == "string" then M.trim(agent.command) else ""
+	if cmd ~= "" then
+		local low_cmd = string.lower(cmd)
+		local acp = string.match(low_cmd, "tern%s+acp%s+([%w_%-]+)")
+		if acp ~= nil then
+			local norm = M.normalize_avatar_key(acp)
+			if norm ~= nil then
+				return norm
+			end
+		end
+		local first = string.match(cmd, "^[\"']?([^%s\"']+)")
+		if first ~= nil and first ~= "" then
+			local base = string.match(first, "([^/\\]+)$") or first
+			local norm = M.normalize_avatar_key(base)
+			if norm ~= nil and not GENERIC_HARNESS[norm] then
+				return norm
+			end
+		end
+	end
+	local prog = if type(agent.program) == "string" then M.trim(agent.program) else ""
+	if prog ~= "" then
+		local acp_prog = string.match(string.lower(prog), "^acp:([%w_%-]+)$")
+		if acp_prog ~= nil then
+			local norm = M.normalize_avatar_key(acp_prog)
+			if norm ~= nil then
+				return norm
+			end
+		end
+		local base = string.match(prog, "([^/\\]+)$") or prog
+		local norm = M.normalize_avatar_key(base)
+		if norm ~= nil and not GENERIC_HARNESS[norm] then
+			return norm
+		end
+	end
+	local origin = if type(agent.origin) == "string" then string.lower(agent.origin) else ""
+	if origin == "tern_omp" or origin == "omp_external" then
+		return "omp"
+	end
+	return nil
+end
+
 --- Derive a concise agent kind chip (`omp`, `mcp · ext`, `acp:agy`, etc.).
 function M.agent_kind_label(agent: { [string]: any }): string
 	if agent.origin == "mcp_external" then

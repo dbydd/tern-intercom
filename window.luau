@@ -1737,6 +1737,271 @@ local function flow_clear_history(cx: WindowCx)
 	end)
 end
 
+local function open_avatars_folder(cx: WindowCx, dir_path: string)
+	local target = if dir_path ~= "" then dir_path else (tern.plugin.data .. "/avatars")
+	local ok_mk, mk_err = pcall(function()
+		if not tern.fs.exists(target) then
+			tern.fs.mkdir(target)
+		end
+	end)
+	if not ok_mk then
+		cx:toast("error", i18n.t("toast.avatar_folder_failed", nil, "Failed to open avatars folder"), tostring(mk_err))
+		return
+	end
+	local opener = if tern.runtime.os == "macos"
+		then { "/usr/bin/open", target }
+		elseif tern.runtime.os == "windows" then { "explorer", target }
+		else { "xdg-open", target }
+	local ok_run, run_err = (pcall :: any)(function()
+		tern.process.run(opener, function(res: ProcessResult, fresh_cx: WindowCx?)
+			local active = fresh_cx or cx
+			if res.status == 0 then
+				active:toast("info", i18n.t("toast.avatar_folder_opened", nil, "Opened avatars folder"), target)
+			else
+				active:toast(
+					"error",
+					i18n.t("toast.avatar_folder_failed", nil, "Failed to open avatars folder"),
+					util.first_line(res.stderr, 160)
+				)
+			end
+		end)
+	end)
+	if not ok_run then
+		cx:toast("error", i18n.t("toast.avatar_folder_failed", nil, "Failed to open avatars folder"), tostring(run_err))
+	end
+end
+
+local function flow_customize_avatar_key(cx: WindowCx, key: string, current_entry: any?)
+	local is_custom = type(current_entry) == "table" and current_entry.source == "custom"
+	local actions: { PickItem } = {
+		{
+			label = i18n.t("flow.avatar_set_path", nil, "Set from image file path…"),
+			detail = i18n.t("flow.avatar_set_path_detail", nil, "Supports PNG, JPG, WebP, GIF, HEIC, TIFF"),
+			icon = "image",
+			action = "set_path",
+		},
+		{
+			label = i18n.t("flow.avatar_set_clipboard", nil, "Paste image from clipboard"),
+			detail = i18n.t("flow.avatar_set_clipboard_detail", nil, "Import the image currently copied to your clipboard"),
+			icon = "clipboard",
+			action = "set_clipboard",
+		},
+	}
+	if is_custom then
+		table.insert(actions, {
+			label = i18n.t("flow.avatar_reset_one", nil, "Reset to default"),
+			detail = i18n.t("flow.avatar_reset_one_detail", { key = key }, "Remove custom override for {key}"),
+			icon = "repeat",
+			action = "reset",
+		})
+	end
+
+	cx:pick({
+		items = actions,
+		placeholder = i18n.t("flow.pick_avatar_action", { key = key }, "Customize avatar for {key}…"),
+		icon = "image",
+		action = i18n.t("flow.action.choose", nil, "choose"),
+	}):next(function(choice, err, fresh_cx)
+		if err ~= nil or choice == nil or fresh_cx == nil then
+			return
+		end
+		local act = tostring(choice.action or "")
+		if act == "set_clipboard" then
+			api_request("POST", "/api/avatars", { key = key }, function(_d, serr, cb_cx)
+				local active = cb_cx or fresh_cx
+				if serr then
+					active:toast("error", i18n.t("toast.avatar_update_failed", nil, "Failed to update avatar"), serr)
+				else
+					active:toast("success", i18n.t("toast.avatar_updated", { key = key }, "Updated avatar for {key}"))
+				end
+			end)
+		elseif act == "set_path" then
+			fresh_cx:prompt({
+				placeholder = i18n.t("flow.prompt_avatar_path", { key = key }, "Image file path for {key} (e.g. ~/Pictures/avatar.png)…"),
+				icon = "image",
+				action = i18n.t("flow.action.select", nil, "select"),
+			}):next(function(raw_path, perr, cx2)
+				if perr ~= nil or type(raw_path) ~= "string" or util.trim(raw_path) == "" or cx2 == nil then
+					return
+				end
+				api_request("POST", "/api/avatars", { key = key, path = util.trim(raw_path) }, function(_d, serr, cb_cx)
+					local active = cb_cx or cx2
+					if serr then
+						active:toast("error", i18n.t("toast.avatar_update_failed", nil, "Failed to update avatar"), serr)
+					else
+						active:toast("success", i18n.t("toast.avatar_updated", { key = key }, "Updated avatar for {key}"))
+					end
+				end)
+			end)
+		elseif act == "reset" then
+			api_request("POST", "/api/avatars/reset", { key = key }, function(_d, serr, cb_cx)
+				local active = cb_cx or fresh_cx
+				if serr then
+					active:toast("error", i18n.t("toast.avatar_reset_failed", nil, "Failed to reset avatar"), serr)
+				else
+					active:toast("info", i18n.t("toast.avatar_reset", { key = key }, "Reset avatar for {key}"))
+				end
+			end)
+		end
+	end)
+end
+
+local function flow_customize_avatars(cx: WindowCx)
+	api_request("GET", "/api/avatars", nil, function(data, err, fresh_cx)
+		local active = fresh_cx or cx
+		if err ~= nil or type(data) ~= "table" then
+			active:toast("error", i18n.t("toast.avatar_load_failed", nil, "Failed to load avatars"), err)
+			return
+		end
+		local avatars_map: { [string]: any } = if type(data.avatars) == "table" then data.avatars else {}
+		local custom_dir = if type(data.custom_dir) == "string" and data.custom_dir ~= ""
+			then data.custom_dir
+			else (tern.plugin.data .. "/avatars")
+
+		local function avatar_status_detail(key: string): string
+			local entry = avatars_map[key]
+			if type(entry) == "table" then
+				local file = util.basename(if type(entry.path) == "string" then entry.path else "")
+				if entry.source == "custom" then
+					return i18n.t("flow.avatar_status_custom", { file = file }, "Custom · {file}")
+				end
+				return i18n.t("flow.avatar_status_builtin", { file = file }, "Built-in · {file}")
+			end
+			if key == "omp" then
+				return i18n.t("flow.avatar_status_omp_random", nil, "Session random · deepseek / gpt")
+			end
+			return i18n.t("flow.avatar_status_initials", nil, "Initials")
+		end
+
+		local presets: { { key: string, label: string, icon: string } } = {
+			{ key = "agy", label = "agy (Antigravity)", icon = "sparkle" },
+			{ key = "omp", label = "omp", icon = "app-omp" },
+			{ key = "claude", label = "claude", icon = "sparkle" },
+			{ key = "codex", label = "codex (GPT)", icon = "app-codex" },
+			{ key = "deepseek", label = "deepseek", icon = "sparkle" },
+			{ key = "copilot", label = "copilot", icon = "plug" },
+			{ key = "pi-acp", label = "pi-acp", icon = "pi-mark" },
+			{ key = "carly", label = "carly", icon = "sparkle" },
+			{ key = "human", label = i18n.t("flow.avatar_human", nil, "human (You)"), icon = "user" },
+		}
+
+		local items: { PickItem } = {}
+		local seen: { [string]: boolean } = {}
+		for _, p in ipairs(presets) do
+			seen[p.key] = true
+			table.insert(items, {
+				label = p.label,
+				detail = avatar_status_detail(p.key),
+				icon = p.icon,
+				avatar_key = p.key,
+			})
+		end
+
+		local extra_keys: { string } = {}
+		local custom_count = 0
+		for k, entry in pairs(avatars_map) do
+			if type(entry) == "table" and entry.source == "custom" then
+				custom_count += 1
+			end
+			if type(k) == "string" and not seen[k] then
+				seen[k] = true
+				table.insert(extra_keys, k)
+			end
+		end
+		local hub = current_hub()
+		if type(hub) == "table" and type(hub.agents) == "table" then
+			for _, a in ipairs(hub.agents) do
+				if type(a) == "table" and type(a.alias) == "string" then
+					local norm = util.normalize_avatar_key(a.alias)
+					if norm ~= nil and not seen[norm] then
+						seen[norm] = true
+						table.insert(extra_keys, norm)
+					end
+				end
+			end
+		end
+		table.sort(extra_keys)
+		for _, k in ipairs(extra_keys) do
+			table.insert(items, {
+				label = k,
+				detail = avatar_status_detail(k),
+				icon = "tag",
+				avatar_key = k,
+			})
+		end
+
+		table.insert(items, {
+			label = i18n.t("flow.avatar_custom_key", nil, "Custom harness or alias…"),
+			detail = i18n.t("flow.avatar_custom_key_detail", nil, "Set an avatar for any harness name or agent alias"),
+			icon = "plus",
+			special = "custom_key",
+		})
+		table.insert(items, {
+			label = i18n.t("flow.avatar_open_folder", nil, "Open avatars folder"),
+			detail = util.truncate_middle(custom_dir, 46),
+			icon = "folder",
+			special = "open_folder",
+		})
+		if custom_count > 0 then
+			table.insert(items, {
+				label = i18n.t("flow.avatar_reset_all", nil, "Reset all custom avatars"),
+				detail = i18n.t(
+					"flow.avatar_reset_all_detail",
+					{ count = custom_count },
+					"Remove {count, plural, one {# custom override} other {# custom overrides}}"
+				),
+				icon = "repeat",
+				special = "reset_all",
+			})
+		end
+
+		active:pick({
+			items = items,
+			placeholder = i18n.t("flow.pick_avatar_target", nil, "Choose harness or sender avatar to customize…"),
+			icon = "image",
+			action = i18n.t("flow.action.choose", nil, "choose"),
+		}):next(function(choice, perr, cx2)
+			if perr ~= nil or choice == nil or cx2 == nil then
+				return
+			end
+			if choice.special == "open_folder" then
+				open_avatars_folder(cx2, custom_dir)
+			elseif choice.special == "reset_all" then
+				api_request("POST", "/api/avatars/reset", { all = true }, function(_d, rerr, cb_cx)
+					local target_cx = cb_cx or cx2
+					if rerr then
+						target_cx:toast("error", i18n.t("toast.avatar_reset_failed", nil, "Failed to reset avatar"), rerr)
+					else
+						target_cx:toast("info", i18n.t("toast.avatar_reset_all", nil, "Reset all custom avatars"))
+					end
+				end)
+			elseif choice.special == "custom_key" then
+				cx2:prompt({
+					placeholder = i18n.t(
+						"flow.prompt_avatar_key",
+						nil,
+						"Harness name or agent alias (e.g. agy, omp, claude, reviewer)…"
+					),
+					icon = "tag",
+					action = i18n.t("flow.action.choose", nil, "choose"),
+				}):next(function(raw_key, kerr, cx3)
+					if kerr ~= nil or type(raw_key) ~= "string" or cx3 == nil then
+						return
+					end
+					local norm = util.normalize_avatar_key(raw_key)
+					if norm == nil then
+						cx3:toast("error", i18n.t("toast.avatar_invalid_key", nil, "Invalid avatar name"))
+						return
+					end
+					flow_customize_avatar_key(cx3, norm, avatars_map[norm])
+				end)
+			elseif type(choice.avatar_key) == "string" and choice.avatar_key ~= "" then
+				flow_customize_avatar_key(cx2, choice.avatar_key, avatars_map[choice.avatar_key])
+			end
+		end)
+	end)
+end
+
 local function flow_restart_companion(cx: WindowCx)
 	local ok_kv, cur = pcall(tern.kv.get, RESTART_KEY)
 	local next_val = if ok_kv and type(cur) == "number" then (cur + 1) else 1
@@ -1881,6 +2146,9 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		return { handled = true }
 	elseif route == "focus-agents" then
 		open_panel_with_placement(cx, BLOCK_AGENTS, "glimpse", true)
+		return { handled = true }
+	elseif route == "avatars" then
+		flow_customize_avatars(cx)
 		return { handled = true }
 	elseif route == "dismiss-chat" then
 		dismiss_panel(cx, BLOCK_CHAT)
@@ -2432,6 +2700,16 @@ tern.command({
 				active:toast("info", i18n.t("toast.briefing_requested", nil, "Asked Carly for a plain-language briefing"))
 			end
 		end)
+	end,
+})
+
+tern.command({
+	id = "customize_avatars",
+	title = i18n.t("commands.customize_avatars", nil, "Intercom: Customize Chat Avatars…"),
+	icon = "image",
+	group = CMD_GROUP,
+	run = function(cx: WindowCx)
+		flow_customize_avatars(cx)
 	end,
 })
 

@@ -87,6 +87,7 @@ Send a body-only `intercom_send` (omitting `to`/`targets`) to embed up to 16 seq
 - **Native `#<kind>[.<ref>]` citations:** Type `#` in Chat (or include `#ref` in `intercom_send`) to autocomplete and cite live Tern resources: `#board` (`#board.TODO.md`, `#board.TODO.md.Doing`), `#whiteboard`, `#doc` (`#doc.README.md.L40`), `#pane` (`#pane.12.sel`), `#notebook` (`#notebook.18.cell_2`), `#browser`, `#git`, `#db`, `#session` (escape literal `#` with `\#`). Messages render clickable resource chips that open/focus the native Tern pane, and agents receive inspect hints for `intercom_list_resources` / `intercom_resource_read`.
 - **Native TSP folding:** Chat automatically folds JSON payloads into interactive JSON trees and long fenced code/log blocks into expandable native TSP sections.
 - **Message Carly & Plain-Language Briefing:** Address `@carly` in Chat or `intercom_send` (`@all @carly` includes both; neither `@all` alone nor `@note` wakes Carly). Requests are framed as untrusted data and answered via `plugins['tern-intercom'].reply(message_id, body)` (Carly can inspect pending requests via `inbox({alias = "@carly"})`). Click **Briefing** in Chat (or run `Intercom: Ask Carly for Briefing`) to ask Carly to publish a pinned 3-line plain-language summary at the top of Chat via `plugins['tern-intercom'].publish_briefing(summary)`.
+- **Customizable Harness Avatars:** Chat renders harness avatars from `resources/` (`agy.png`, `claude.png`, `codex.png`, `deepseek.jpg`; `omp` picks deterministically between `deepseek` and `codex` per session seed). Click the avatar icon in Chat (or run `Intercom: Customize Chat Avatars…`) to import custom images from path or clipboard into `<plugin-data>/avatars/` per harness, alias, `carly`, or `human`, with instant live reload and reset.
 
 ### Hierarchy, Parked Deck, Cross-Session Focus & Session Isolation
 - **Lineage & tabs:** An agent’s alias displays on its Tern tab and window title (following the focused split pane; preserving custom tab names). `intercom_spawn_agent` inherits the caller as `parent` and starts children **parked** (`parked: true`) while roots stay visible (`parked: false`). Supports `parent: null` / `--parent none`, cycle-safe rebinding, `park`/`unpark`, and persistent lineage across rename/exit/restart (stopping a parent never stops children).
@@ -96,12 +97,12 @@ Send a body-only `intercom_send` (omitting `to`/`targets`) to embed up to 16 seq
 
 ## Palette Commands & Panel Navigation
 
-All 24 commands live under the **Intercom** group in Tern’s Command Palette and can be bound to any key chord in Tern’s `settings.json` (`keybinds`) as `plugin.tern-intercom.<id>`:
+All 25 commands live under the **Intercom** group in Tern’s Command Palette and can be bound to any key chord in Tern’s `settings.json` (`keybinds`) as `plugin.tern-intercom.<id>`:
 
 - **Panels:** `Intercom: Peek Chat (Floating)` (`peek_chat`), `Peek Agents (Floating)` (`peek_agents`), `Toggle Chat Sidebar` (`toggle_chat_sidebar`), `Toggle Agents Sidebar` (`toggle_agents_sidebar`), `Float Chat (Picture in Picture)` (`float_chat`), `Float Agents (Picture in Picture)` (`float_agents`), `Open Control Room Tab` (`open_control_room`)
 - **Quick Messaging & Briefing:** `Quick Send Message…` (`quick_send`), `Quick Broadcast to All…` (`broadcast`), `Ask Carly for Briefing` (`briefing`), `Pause / Resume Auto-Push` (`toggle_pause`), `Flush Queued Pushes` (`flush_queue`), `Clear This Session's Chat History…` (`clear_history`)
 - **Agents:** `Jump to Waiting Agent…` (`jump_waiting`), `Spawn Agent…` (`spawn_agent`), `Rename Agent Alias…` (`rename_alias`), `Mute / Unmute Agent…` (`toggle_mute_agent`), `Interrupt Agent…` (`interrupt_agent`), `Stop Agent…` (`stop_agent`)
-- **Board, Whiteboard & Setup:** `Quick Add Board Card…` (`quick_board_add`), `Open Shared Board` (`open_board`), `Open Shared Whiteboard` (`open_whiteboard`), `Setup CLI & MCP…` (`setup_cli_mcp`), `Restart Companion` (`restart_companion`)
+- **Board, Whiteboard, Avatars & Setup:** `Quick Add Board Card…` (`quick_board_add`), `Open Shared Board` (`open_board`), `Open Shared Whiteboard` (`open_whiteboard`), `Customize Chat Avatars…` (`customize_avatars`), `Setup CLI & MCP…` (`setup_cli_mcp`), `Restart Companion` (`restart_companion`)
 
 **Panel keys:**
 - **Chat:** `@` / `#` / `Tab` autocomplete mentions or `#resources`, `Shift+Tab` filter threads, `Page Up`/`Page Down` scroll, `End` jump to latest, `Enter` send, `Shift+Enter` newline, `Esc` unwind menus/replies/filters then dismiss, `q` dismiss while browsing.

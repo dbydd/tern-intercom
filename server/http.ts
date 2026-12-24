@@ -15,6 +15,7 @@ import { isSessionId, type RpcReply, type ServerInfo, type WindowEventPayload, t
 
 export interface CompanionServerOptions {
 	dataDir: string;
+	pluginDir?: string;
 	port?: number;
 	host?: string;
 	token?: string;
@@ -89,6 +90,7 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 	const bridge = new WindowBridge({ heartbeatMs: opts.heartbeatMs ?? 15_000 });
 	const service = new IntercomService(db, bridge, {
 		dataDir,
+		pluginDir: opts.pluginDir,
 		retryDelayMs: opts.retryDelayMs,
 		maxRetryDelayMs: opts.maxRetryDelayMs,
 		agentPushTimeoutMs: opts.agentPushTimeoutMs,
@@ -306,6 +308,32 @@ export function startCompanionServer(opts: CompanionServerOptions): RunningCompa
 						error: typeof body.error === "string" ? body.error : undefined,
 					});
 					return json({ ok: true, matched });
+				}
+
+				// ---- Global Avatars (session-independent) ----
+				if (method === "GET" && path === "/api/avatars") {
+					return json({ ok: true, ...service.listAvatars() });
+				}
+
+				if (method === "POST" && path === "/api/avatars") {
+					const body = await readJsonBody<{ key?: string; path?: string }>(req);
+					if (typeof body.key !== "string" || !body.key.trim()) {
+						throw new Error("key is required");
+					}
+					if (body.path !== undefined && (typeof body.path !== "string" || !body.path.trim())) {
+						throw new Error("Expected an image path");
+					}
+					const res = await service.setAvatar(body.key, body.path);
+					return json({ ok: true, ...res });
+				}
+
+				if (method === "POST" && path === "/api/avatars/reset") {
+					const body = await readJsonBody<{ key?: string; all?: boolean }>(req);
+					const res = service.resetAvatar({
+						key: typeof body.key === "string" ? body.key : undefined,
+						all: body.all === true,
+					});
+					return json({ ok: true, ...res });
 				}
 
 				const headerPane = numericHeader(req, "x-tern-pane");

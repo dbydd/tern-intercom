@@ -67,6 +67,8 @@ type BlockLink = {
 	retry_timer: TimerHandle?,
 	closed: boolean,
 	focus_composer: boolean?,
+	avatar_blobs: { [string]: string },
+	avatar_failed_at: { [string]: number },
 }
 
 -- One entry per live mounted block; each owns its own scoped snapshot and stream.
@@ -107,6 +109,118 @@ local function mime_default_ext(mime: string?): string
 		return "webp"
 	end
 	return "png"
+end
+
+local function avatars_dir(): string
+	return data_dir() .. "/avatars"
+end
+
+local function builtin_resources_dir(): string
+	return tern.plugin.dir .. "/resources"
+end
+
+local AVATAR_EXTS: { { ext: string, mime: string } } = {
+	{ ext = "png", mime = "image/png" },
+	{ ext = "jpg", mime = "image/jpeg" },
+	{ ext = "jpeg", mime = "image/jpeg" },
+	{ ext = "webp", mime = "image/webp" },
+	{ ext = "gif", mime = "image/gif" },
+}
+
+local function is_allowed_avatar_path(raw_path: string): boolean
+	if string.find(raw_path, "..", 1, true) ~= nil or string.find(raw_path, "\0", 1, true) ~= nil then
+		return false
+	end
+	local custom_prefix = avatars_dir() .. "/"
+	local builtin_prefix = builtin_resources_dir() .. "/"
+	return string.sub(raw_path, 1, #custom_prefix) == custom_prefix
+		or string.sub(raw_path, 1, #builtin_prefix) == builtin_prefix
+end
+
+local function probe_avatar_in_dir(base_dir: string, norm: string, preferred_mime: string?): (string?, string?)
+	if type(preferred_mime) == "string" and preferred_mime ~= "" then
+		local pref_ext = mime_default_ext(preferred_mime)
+		local p = base_dir .. "/" .. norm .. "." .. pref_ext
+		if tern.fs.exists(p) then
+			return p, preferred_mime
+		end
+	end
+	for _, spec in ipairs(AVATAR_EXTS) do
+		local candidate = base_dir .. "/" .. norm .. "." .. spec.ext
+		if tern.fs.exists(candidate) then
+			return candidate, spec.mime
+		end
+	end
+	return nil, nil
+end
+
+local function resolve_avatar_file(key: string, hub: any): (string?, string?, string?)
+	local norm = util.normalize_avatar_key(key)
+	if norm == nil then
+		return nil, nil, nil
+	end
+	if type(hub) == "table" and type(hub.avatars) == "table" then
+		local item = hub.avatars[norm]
+		if type(item) == "table" then
+			local mime = if type(item.mime) == "string" and item.mime ~= "" then item.mime else "image/png"
+			local ver = if type(item.version) == "string" then item.version else ""
+			if type(item.path) == "string" and is_allowed_avatar_path(item.path) and tern.fs.exists(item.path) then
+				return item.path, mime, ver
+			end
+			local base_dir = if item.source == "custom" then avatars_dir() else builtin_resources_dir()
+			local probed_path, probed_mime = probe_avatar_in_dir(base_dir, norm, mime)
+			if probed_path ~= nil then
+				return probed_path, probed_mime or mime, ver
+			end
+		end
+		return nil, nil, nil
+	end
+	-- Fallback when hub.avatars is unavailable (e.g. companion not yet restarted):
+	-- check user custom dir first, then bundled resources/<harness>.<ext>.
+	for _, base_dir in ipairs({ avatars_dir(), builtin_resources_dir() }) do
+		local probed_path, probed_mime = probe_avatar_in_dir(base_dir, norm, nil)
+		if probed_path ~= nil then
+			return probed_path, probed_mime, ""
+		end
+	end
+	return nil, nil, nil
+end
+
+local function resolve_avatar_blob(cx: BlockCx, key: string, hub: any): string?
+	local entry = mounted[cx.pane]
+	if entry == nil then
+		return nil
+	end
+	local path, mime, ver = resolve_avatar_file(key, hub)
+	if path == nil or mime == nil then
+		return nil
+	end
+	local cache_key = path .. "@" .. tostring(ver or "")
+	local cached = entry.avatar_blobs[cache_key]
+	if cached ~= nil then
+		return cached
+	end
+	local failed_at = entry.avatar_failed_at[cache_key]
+	if failed_at ~= nil and (tern.now() - failed_at) < BLOB_RETRY_COOLDOWN_MS then
+		return nil
+	end
+	local ok_read, bytes = pcall(function()
+		return tern.fs.read(path, MAX_BLOB_BYTES)
+	end)
+	if not ok_read or type(bytes) ~= "string" or #bytes == 0 then
+		entry.avatar_failed_at[cache_key] = tern.now()
+		return nil
+	end
+	local ok_blob, blob_id = pcall(function()
+		return cx:blob(bytes, mime)
+	end)
+	if not ok_blob or type(blob_id) ~= "string" or blob_id == "" then
+		entry.avatar_failed_at[cache_key] = tern.now()
+		return nil
+	end
+	entry.avatar_blobs[cache_key] = blob_id
+	entry.avatar_failed_at[cache_key] = nil
+	return blob_id
 end
 
 local function resolve_managed_attachment_path(attachment: any): string?
@@ -611,6 +725,8 @@ local function mount_block(cx: BlockCx, kind: BlockKind, state: any, saved: any)
 		retry_timer = nil,
 		closed = false,
 		focus_composer = nil,
+		avatar_blobs = {},
+		avatar_failed_at = {},
 	}
 	entry.note = i18n.t("errors.connecting", nil, "Connecting to Intercom companion…")
 	set_block_hub(entry, nil)
@@ -871,6 +987,9 @@ local function make_chat_effects(cx: BlockCx, window_key: string?): chat_view.Ch
 		end,
 		resolve_blob = function(attachment: any): string?
 			return resolve_attachment_blob(cx, attachment)
+		end,
+		resolve_avatar = function(key: string, hub: any): string?
+			return resolve_avatar_blob(cx, key, hub)
 		end,
 		send_message = function(payload: { [string]: any }, cb: (boolean, string?) -> ())
 			companion_api("POST", "/api/messages/send", normalize_send_payload(payload), function(_data, err)

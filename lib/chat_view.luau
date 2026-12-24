@@ -10,6 +10,7 @@ export type ChatTarget = { target: Address, pane: number?, label: string? }
 export type ChatEffects = {
 	paste_image: (string?, (any, string?) -> ()) -> (),
 	resolve_blob: (any) -> string?,
+	resolve_avatar: ((string, Record?) -> string?)?,
 	send_message: (payload: Record, cb: (boolean, string?) -> ()) -> (),
 	ack_messages: ({ string }) -> (),
 	flush_queue: () -> (),
@@ -991,6 +992,64 @@ local function render_structured_body(ui: any, raw: string, parse_json: ((string
 	return nodes
 end
 
+local function sender_avatar_meta(hub: Record?, state: ChatState, m: Record): ({ string }, string?, boolean)
+	local keys: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local function add_key(raw: any)
+		local norm = util.normalize_avatar_key(if type(raw) == "string" then raw else nil)
+		if norm ~= nil and not seen[norm] then
+			seen[norm] = true
+			table.insert(keys, norm)
+		end
+	end
+
+	if type(m.from_pane) == "number" then
+		local a = agent_for(hub, m.from_pane)
+		if a ~= nil then
+			add_key(a.alias)
+		end
+		local harness = util.agent_harness(a)
+		if harness == nil then
+			harness = util.agent_harness({
+				program = m.from_program,
+				command = m.from_command,
+				origin = m.from_origin,
+			})
+		end
+		if harness ~= nil then
+			add_key(harness)
+			if harness == "omp" then
+				local seed_id = if type(hub) == "table" and type(hub.session_id) == "number"
+					then tostring(hub.session_id)
+					elseif type(state.session_id) == "number" then tostring(state.session_id)
+					elseif type(m.from_pane) == "number" then "pane:" .. tostring(m.from_pane)
+					else tostring(m.thread_id or "default")
+				if util.seeded_index("omp:session:" .. seed_id, 2) == 1 then
+					add_key("deepseek")
+					add_key("gpt")
+					add_key("codex")
+				else
+					add_key("gpt")
+					add_key("codex")
+					add_key("deepseek")
+				end
+			elseif harness == "codex" then
+				add_key("gpt")
+			end
+		end
+		return keys, harness, false
+	elseif from_carly(m) then
+		add_key("carly")
+		return keys, "carly", false
+	elseif m.from_label == "human" then
+		add_key("human")
+		return keys, nil, true
+	end
+
+	add_key(m.from_label)
+	return keys, nil, false
+end
+
 local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, prev: Record?, opts: RenderOpts, effects: ChatEffects): any
 	local from_name, destination = sender(hub, m), display(hub, m.to_target)
 	local author = if m.from_alive == false
@@ -1007,7 +1066,29 @@ local function message_node(ui: any, hub: Record?, state: ChatState, m: Record, 
 	local avatar: string? = nil
 	if not continued and opts.cols >= 56 then
 		avatar = "main.feed." .. key .. ".avatar"
-		table.insert(children, ui.node("avatar", { key = "avatar", text = from_name, seed = from_name, size = "sm" }))
+		local av_keys, harness, is_human = sender_avatar_meta(hub, state, m)
+		local av_blob: string? = nil
+		if effects.resolve_avatar ~= nil then
+			for _, k in ipairs(av_keys) do
+				local resolved = effects.resolve_avatar(k, hub)
+				if type(resolved) == "string" and resolved ~= "" then
+					av_blob = resolved
+					break
+				end
+			end
+		end
+		local av_title = if harness ~= nil and string.lower(from_name) ~= harness
+			then from_name .. " (" .. harness .. ")"
+			else from_name
+		table.insert(children, ui.node("avatar", {
+			key = "avatar",
+			text = from_name,
+			seed = from_name,
+			variant = if is_human then "circle" else "square",
+			size = "md",
+			blob = av_blob,
+			title = av_title,
+		}))
 	end
 	local body = m.body :: string
 	local structured = render_structured_body(ui, body, effects.parse_json)
@@ -1134,6 +1215,13 @@ function M.render(ui: any, state: ChatState, hub: Record?, opts: RenderOpts, eff
 			size = "sm", variant = "quiet", actions = { click = "briefing" },
 		}))
 	end
+	table.insert(head_right, ui.button(nil, {
+		icon = "image",
+		title = i18n.t("chat.avatars_title", nil, "Customize chat avatars…"),
+		size = "sm",
+		variant = "quiet",
+		actions = { click = "avatars" },
+	}))
 	table.insert(head_right, ui.button(if narrow then nil else i18n.t("common.agents", nil, "Agents"), {
 		icon = "users", title = i18n.t("chat.agents_title", nil, "Show agents"), size = "sm", variant = "quiet", actions = { click = "agents" },
 	}))
@@ -1295,6 +1383,7 @@ function M.on_event(state: ChatState, ev: any, hub: Record?, effects: ChatEffect
 			local index = tonumber(string.match(ev.id or "", "^dock%.images%.img_(%d+)$") or "")
 			if index and d.images[index] then table.remove(d.images, index); d.error = nil end
 		elseif ev.act == "agents" then effects.open_link("tern-intercom://focus-agents")
+		elseif ev.act == "avatars" then effects.open_link("tern-intercom://avatars")
 		elseif ev.act == "briefing" and effects.request_briefing ~= nil then effects.request_briefing()
 		elseif ev.act == "open_resource" and type(ev.value) == "string" and ev.value ~= "" then
 			effects.open_link("tern-intercom://resource?ref=" .. util.url_encode(ev.value))

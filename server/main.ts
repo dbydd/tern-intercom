@@ -1,8 +1,10 @@
 import { appendFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { startCompanionServer } from "./http.ts";
 import { ensureDataDir, logPath, resolveDataDir } from "./paths.ts";
 
 const dataDir = ensureDataDir(resolveDataDir());
+const pluginDir = process.env.TERN_INTERCOM_PLUGIN_DIR?.trim() || resolve(import.meta.dir, "..");
 const logFile = logPath(dataDir);
 
 function log(level: string, msg: string): void {
@@ -17,6 +19,7 @@ function log(level: string, msg: string): void {
 const portOverride = process.env.TERN_INTERCOM_PORT ? Number(process.env.TERN_INTERCOM_PORT) : 0;
 const running = startCompanionServer({
 	dataDir,
+	pluginDir,
 	port: Number.isFinite(portOverride) ? portOverride : 0,
 	orphanTimeoutMs: process.env.TERN_INTERCOM_NO_ORPHAN_EXIT === "1" ? 0 : 90_000,
 	onShutdown: () => {

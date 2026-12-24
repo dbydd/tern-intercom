@@ -427,11 +427,16 @@ async function defaultReadMacClipboard(tempDir: string): Promise<ClipboardImageR
 	}
 }
 
-async function storeVerifiedBytes(
-	managedReal: string,
+export interface VerifiedImage {
+	bytes: Uint8Array;
+	info: ImageHeaderInfo;
+}
+
+async function resolveVerifiedBytes(
+	tempDir: string,
 	rawBytes: Uint8Array,
 	convertToPng: (srcPath: string, dstPath: string) => Promise<void>
-): Promise<Attachment> {
+): Promise<VerifiedImage> {
 	if (rawBytes.length === 0) {
 		throw new Error("Image file is empty");
 	}
@@ -443,8 +448,8 @@ async function storeVerifiedBytes(
 	let info = inspectImageBytes(finalBytes);
 
 	if (!info && isConvertibleMacImage(rawBytes)) {
-		const tmpSrc = join(managedReal, `.conv_src_${randomBytes(6).toString("hex")}`);
-		const tmpDst = join(managedReal, `.conv_dst_${randomBytes(6).toString("hex")}.png`);
+		const tmpSrc = join(tempDir, `.conv_src_${randomBytes(6).toString("hex")}`);
+		const tmpDst = join(tempDir, `.conv_dst_${randomBytes(6).toString("hex")}.png`);
 		try {
 			writeFileSync(tmpSrc, rawBytes);
 			await convertToPng(tmpSrc, tmpDst);
@@ -474,6 +479,16 @@ async function storeVerifiedBytes(
 		throw new Error("Unsupported or invalid image format (expected PNG, JPEG, GIF, or WebP)");
 	}
 
+	return { bytes: finalBytes, info };
+}
+
+async function storeVerifiedBytes(
+	managedReal: string,
+	rawBytes: Uint8Array,
+	convertToPng: (srcPath: string, dstPath: string) => Promise<void>
+): Promise<Attachment> {
+	const { bytes: finalBytes, info } = await resolveVerifiedBytes(managedReal, rawBytes, convertToPng);
+
 	const id = `att_${randomBytes(8).toString("hex")}`;
 	const finalPath = join(managedReal, `${id}.${info.ext}`);
 	const tmpPath = join(managedReal, `.${id}.${randomBytes(4).toString("hex")}.tmp`);
@@ -499,6 +514,36 @@ async function storeVerifiedBytes(
 		height: info.height,
 		size: finalBytes.length,
 	};
+}
+
+/**
+ * Load and verify an image from an explicit local file path or (when omitted)
+ * the system clipboard, returning verified raster bytes and header metadata.
+ */
+export async function loadVerifiedImage(
+	tempDir: string,
+	path?: string,
+	deps?: ImportImageDeps
+): Promise<VerifiedImage> {
+	mkdirSync(tempDir, { recursive: true });
+	const tempReal = realpathSync(tempDir);
+	const convertToPng = deps?.convertToPng ?? defaultConvertToPng;
+
+	if (typeof path === "string" && path.trim() !== "") {
+		const bytes = readLocalSourceFile(path);
+		return resolveVerifiedBytes(tempReal, bytes, convertToPng);
+	}
+
+	const readClipboard = deps?.readClipboard ?? (() => defaultReadMacClipboard(tempReal));
+	const clip = await readClipboard();
+	if (clip.kind === "empty") {
+		throw new Error("Clipboard does not contain an image");
+	}
+	if (clip.kind === "file") {
+		const bytes = readLocalSourceFile(clip.path);
+		return resolveVerifiedBytes(tempReal, bytes, convertToPng);
+	}
+	return resolveVerifiedBytes(tempReal, clip.bytes, convertToPng);
 }
 
 function readLocalSourceFile(rawPath: string): Uint8Array {

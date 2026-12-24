@@ -166,6 +166,38 @@ test("ensure_mcp_entry appends once without mutating input or overwriting existi
 	assert_eq(kept[1].enabled, false, "disabled preference untouched")
 end)
 
+test("normalize_avatar_key and agent_harness resolve agy, omp, claude and reject invalid keys", function()
+	assert_eq(util.normalize_avatar_key("AGY"), "agy", "uppercase normalized")
+	assert_eq(util.normalize_avatar_key("antigravity"), "agy", "antigravity -> agy")
+	assert_eq(util.normalize_avatar_key("claude-code"), "claude", "claude-code -> claude")
+	assert_eq(util.normalize_avatar_key("pi"), "pi-acp", "pi -> pi-acp")
+	assert_eq(util.normalize_avatar_key("you"), "human", "you -> human")
+	assert_eq(util.normalize_avatar_key("../secret"), nil, "traversal rejected")
+	assert_eq(util.normalize_avatar_key("foo/bar"), nil, "slash rejected")
+	assert_eq(util.normalize_avatar_key(""), nil, "empty rejected")
+
+	assert_eq(util.agent_harness({ command = "tern acp agy --model gemini-4-neon" }), "agy", "acp agy command")
+	assert_eq(util.agent_harness({ command = "tern acp claude" }), "claude", "acp claude command")
+	assert_eq(util.agent_harness({ command = "/opt/bin/omp --thinking high" }), "omp", "omp path command")
+	assert_eq(util.agent_harness({ program = "acp:agy" }), "agy", "acp:agy program")
+	assert_eq(util.agent_harness({ program = "omp" }), "omp", "omp program")
+	assert_eq(util.agent_harness({ program = "claude-code" }), "claude", "claude-code program")
+	assert_eq(util.agent_harness({ origin = "tern_omp" }), "omp", "tern_omp origin")
+	assert_eq(util.agent_harness({ program = "tern", command = "tern acp codex" }), "codex", "acp codex over tern")
+	assert_eq(util.agent_harness({ program = "tern" }), nil, "generic tern has no harness")
+	assert_eq(util.agent_harness({ program = "mcp", origin = "mcp_external" }), nil, "generic mcp has no harness")
+
+	-- seeded_index is deterministic per session seed and spans both choices across sessions
+	assert_eq(util.seeded_index("omp:session:7", 2), util.seeded_index("omp:session:7", 2), "seeded_index deterministic")
+	local saw_1, saw_2 = false, false
+	for sid = 0, 19 do
+		local idx = util.seeded_index("omp:session:" .. tostring(sid), 2)
+		assert_true(idx == 1 or idx == 2, "seeded_index within 1..2")
+		if idx == 1 then saw_1 = true else saw_2 = true end
+	end
+	assert_true(saw_1 and saw_2, "seeded_index spans both choices across sessions")
+end)
+
 print(string.format("util_spec: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("util_spec failed")

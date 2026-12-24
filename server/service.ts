@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { AgentPushHub } from "./agent-push.ts";
 import { removeAttachment, resolveAttachment, type Attachment } from "./attachments.ts";
+import { listAvatars, resetAllCustomAvatars, resetCustomAvatar, setCustomAvatar, type AvatarCatalog } from "./avatars.ts";
 import { isSessionId } from "./types.ts";
 import { BoardQueue, resolveCardInSnapshot } from "./board-queue.ts";
 import { type WindowBridge, WindowBridgeError } from "./bridge.ts";
@@ -322,6 +323,7 @@ export class IntercomService {
 	private agentWaiterSeq = 0;
 
 	private readonly dataDir?: string;
+	private readonly pluginDir?: string;
 
 	constructor(
 		db: IntercomDb,
@@ -334,9 +336,11 @@ export class IntercomService {
 			taskReapTtlMs?: number;
 			taskReapMaxRetained?: number;
 			dataDir?: string;
+			pluginDir?: string;
 		} = {},
 	) {
 		this.dataDir = opts.dataDir;
+		this.pluginDir = opts.pluginDir;
 		this.db = db;
 		this.bridge = bridge;
 		this.agentPush = new AgentPushHub();
@@ -436,11 +440,49 @@ export class IntercomService {
 	}
 
 	notifyHubChanged(): void {
-		this.bridge.scheduleHubBroadcast(id => this.db.buildHubSnapshot(id));
+		this.bridge.scheduleHubBroadcast(id => this.getHubSnapshot(id));
 	}
 
 	getHubSnapshot(sessionId: SessionId = null): HubSnapshot {
-		return this.db.buildHubSnapshot(sessionId);
+		const snap = this.db.buildHubSnapshot(sessionId);
+		if (this.dataDir || this.pluginDir) {
+			const catalog = listAvatars(this.dataDir, this.pluginDir);
+			snap.avatars = catalog.avatars;
+			if (catalog.custom_dir) {
+				snap.avatars_dir = catalog.custom_dir;
+			}
+		}
+		return snap;
+	}
+
+	listAvatars(): AvatarCatalog {
+		return listAvatars(this.dataDir, this.pluginDir);
+	}
+
+	async setAvatar(key: string, path?: string) {
+		if (!this.dataDir) {
+			throw new Error("Companion data directory is not configured");
+		}
+		const avatar = await setCustomAvatar(this.dataDir, key, path);
+		this.notifyHubChanged();
+		return { avatar, ...this.listAvatars() };
+	}
+
+	resetAvatar(opts: { key?: string; all?: boolean }) {
+		if (!this.dataDir) {
+			throw new Error("Companion data directory is not configured");
+		}
+		if (opts.all) {
+			const res = resetAllCustomAvatars(this.dataDir);
+			this.notifyHubChanged();
+			return { removed: res.removed, ...this.listAvatars() };
+		}
+		if (!opts.key || !opts.key.trim()) {
+			throw new Error("key or all=true is required");
+		}
+		const res = resetCustomAvatar(this.dataDir, opts.key);
+		this.notifyHubChanged();
+		return { key: res.key, removed: res.removed ? 1 : 0, ...this.listAvatars() };
 	}
 
 	// A pane is authoritative even when the window switches while the agent is working.

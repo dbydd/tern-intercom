@@ -343,8 +343,19 @@ export interface HubAgentSummary {
 	last_message: string | null;
 }
 
+export interface HubAvatarEntry {
+	key: string;
+	path: string;
+	mime: string;
+	source: "custom" | "builtin";
+	version: string;
+}
+
 export interface HubMessageSummary {
 	from_alive: boolean | null;
+	from_program?: string | null;
+	from_command?: string | null;
+	from_origin?: AgentOrigin | null;
 	id: string;
 	thread_id: string;
 	in_reply_to: string | null;
@@ -395,4 +406,6 @@ export interface HubSnapshot {
 	board: HubBoardSummary | null;
 	briefing?: HubBriefing | null;
 	resources?: HubResourceSummary[];
+	avatars?: Record<string, HubAvatarEntry>;
+	avatars_dir?: string;
 }

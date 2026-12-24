@@ -1426,6 +1426,7 @@ export class IntercomDb {
 		const rows = this.sqlite.query<Row, typeof params>(`
 			SELECT m.id, m.thread_id, m.in_reply_to, m.from_pane, m.from_label, m.to_target, m.kind,
 				CASE WHEN m.from_pane IS NOT NULL THEN COALESCE(a.alive, 0) END AS from_alive,
+				a.program AS from_program, a.command AS from_command, a.origin AS from_origin,
 				${body} AS body, m.created_at, m.meta_json,
 				COALESCE((SELECT d.status FROM deliveries d WHERE d.message_id = m.id ORDER BY d.id DESC LIMIT 1),
 					CASE WHEN c.acked_at IS NOT NULL THEN 'acked' WHEN c.pushed_at IS NOT NULL THEN 'delivered'

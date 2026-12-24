@@ -40,3 +40,8 @@
 #widgetbar .wg-seg[data-plugin='tern-intercom'][data-tone='warn'] {
 	font-weight: 550;
 }
+
+.sf-main[data-surface='plugin.tern-intercom.chat'] .sf-avatar .av-face.sf-thumb-ready {
+	background: var(--bg-1);
+	box-shadow: inset 0 0 0 1px var(--l2);
+}
