@@ -165,6 +165,10 @@ function M.bun_candidates(getenv_fn: (string) -> string?, plugin_dir: string?): 
 	end
 
 	add(getenv_fn("TERN_INTERCOM_BUN"))
+	local bun_install = getenv_fn("BUN_INSTALL")
+	if type(bun_install) == "string" and bun_install ~= "" then
+		add(bun_install .. "/bin/bun")
+	end
 	local home = getenv_fn("HOME")
 	if (type(home) ~= "string" or home == "") and type(plugin_dir) == "string" then
 		local derived = string.match(plugin_dir, "^(/Users/[^/]+)") or string.match(plugin_dir, "^(/home/[^/]+)")
@@ -174,9 +178,14 @@ function M.bun_candidates(getenv_fn: (string) -> string?, plugin_dir: string?): 
 	end
 	if type(home) == "string" and home ~= "" then
 		add(home .. "/.bun/bin/bun")
+		add(home .. "/.local/bin/bun")
+		add(home .. "/.mise/shims/bun")
+		add(home .. "/.asdf/shims/bun")
 	end
 	add("/opt/homebrew/bin/bun")
 	add("/usr/local/bin/bun")
+	add("/home/linuxbrew/.linuxbrew/bin/bun")
+	add("/usr/bin/bun")
 	add("bun")
 	return list
 end

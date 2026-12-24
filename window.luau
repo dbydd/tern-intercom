@@ -1773,16 +1773,32 @@ local function ensure_mcp_configured(cx: WindowCx)
 	if not ok_get then
 		return
 	end
-	local desired: util.McpServerEntry = {
-		name = PLUGIN_ID,
-		enabled = true,
-		transport = "stdio",
-		command = resolve_bun_bin(),
-		args = { entry_path, "mcp" },
-	}
+	local home = tern.getenv("HOME")
+	local launcher = if type(home) == "string" and home ~= "" then (home .. "/.local/bin/" .. PLUGIN_ID) else nil
+	local bun_bin = resolve_bun_bin()
+	local use_launcher = launcher ~= nil and tern.fs.exists(launcher)
+	local desired: util.McpServerEntry = if use_launcher
+		then {
+			name = PLUGIN_ID,
+			enabled = true,
+			transport = "stdio",
+			command = launcher :: string,
+			args = { "mcp" },
+		}
+		else {
+			name = PLUGIN_ID,
+			enabled = true,
+			transport = "stdio",
+			command = bun_bin,
+			args = { entry_path, "mcp" },
+		}
 	local next_list, changed = util.ensure_mcp_entry(existing, desired)
 	if not changed then
 		pcall(tern.kv.set, MCP_AUTO_SETUP_KEY, 1)
+		return
+	end
+	if not use_launcher and string.sub(bun_bin, 1, 1) ~= "/" then
+		-- Avoid locking in a bare "bun" entry before Bun is installed; retry next launch.
 		return
 	end
 	local ok_set, err = pcall(function()

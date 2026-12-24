@@ -336,4 +336,102 @@ describe("one-command setup engine", () => {
 		expect(report.steps.find((s) => s.step === "tern_mcp")?.status).toBe("error");
 		expect(readFileSync(join(ternConfig, "settings.json"), "utf8")).toBe("{ invalid json");
 	});
+
+	test("detects Tern-bundled omp before ~/.omp/agent exists, catches stale args[0], and upgrades managed bun entry to launcher", async () => {
+		const { home, pluginDir, ternConfig, binDir, fakeBun } = makeFakeEnv();
+		const settingsPath = join(ternConfig, "settings.json");
+
+		// Simulate Tern's bundled omp without ~/.omp/agent created yet.
+		mkdirSync(join(ternConfig, "omp", "bin"), { recursive: true });
+		writeFileSync(join(ternConfig, "omp", "bin", "omp"), "#!/bin/sh\nexit 0\n");
+
+		// Simulate window.luau's first-run auto-setup pointing to a deleted old plugin path with live bun.
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				agents: {
+					mcp: [
+						{
+							name: "tern-intercom",
+							enabled: true,
+							transport: "stdio",
+							command: fakeBun,
+							args: ["/deleted/old-plugin/bin/tern-intercom.ts", "mcp"],
+						},
+					],
+				},
+			}),
+		);
+
+		const badCheck = await runSetup({
+			mode: "check",
+			pluginDir,
+			binDir,
+			bunPath: fakeBun,
+			ternPath: null,
+			env: { PATH: `${binDir}:/usr/bin` },
+			plat: "darwin",
+			home,
+			probeHealth: async () => false,
+		});
+		expect(badCheck.ok).toBe(false);
+		expect(badCheck.steps.find((s) => s.step === "tern_mcp")?.status).toBe("error");
+		expect(badCheck.steps.find((s) => s.step === "tern_mcp")?.detail).toContain("entry script not found");
+		expect(badCheck.steps.find((s) => s.step === "omp_mcp")?.status).toBe("missing");
+
+		// Running setup repairs stale args[0], upgrades to launcher, and configures bundled omp + extension.
+		const fixed = await runSetup({
+			pluginDir,
+			noPlugin: true,
+			binDir,
+			bunPath: fakeBun,
+			ternPath: null,
+			env: { PATH: `${binDir}:/usr/bin` },
+			plat: "darwin",
+			home,
+		});
+		expect(fixed.ok).toBe(true);
+		expect(fixed.steps.find((s) => s.step === "tern_mcp")?.status).toBe("updated");
+		expect(fixed.steps.find((s) => s.step === "omp_mcp")?.status).toBe("configured");
+		expect(fixed.steps.find((s) => s.step === "omp_extension")?.status).toBe("linked");
+
+		const launcher = join(binDir, "tern-intercom");
+		expect(JSON.parse(readFileSync(settingsPath, "utf8")).agents.mcp[0]).toEqual({
+			name: "tern-intercom",
+			enabled: true,
+			transport: "stdio",
+			command: launcher,
+			args: ["mcp"],
+		});
+
+		// Even a live window-auto-configured raw bun entry is upgraded to the managed launcher.
+		writeFileSync(
+			settingsPath,
+			JSON.stringify({
+				agents: {
+					mcp: [
+						{
+							name: "tern-intercom",
+							enabled: true,
+							transport: "stdio",
+							command: fakeBun,
+							args: [join(pluginDir, "bin", "tern-intercom.ts"), "mcp"],
+						},
+					],
+				},
+			}),
+		);
+		const upgraded = await runSetup({
+			pluginDir,
+			noPlugin: true,
+			binDir,
+			bunPath: fakeBun,
+			ternPath: null,
+			env: { PATH: `${binDir}:/usr/bin` },
+			plat: "darwin",
+			home,
+		});
+		expect(upgraded.steps.find((s) => s.step === "tern_mcp")?.status).toBe("updated");
+		expect(JSON.parse(readFileSync(settingsPath, "utf8")).agents.mcp[0].command).toBe(launcher);
+	});
 });

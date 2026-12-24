@@ -39,6 +39,7 @@ local retry_delay = 5000
 local last_restart: any = nil
 local unloading = false
 local upgrading = false
+local bun_missing = false
 local prefer_source_entry = false
 local spawn_generation = 0
 local upgrade_retry_at = 0
@@ -480,9 +481,20 @@ connect_block_stream = function(entry: BlockLink)
 	end
 	local info = read_server()
 	if not info then
-		schedule_block_reconnect(entry, nil, "errors.waiting_start", nil, "Waiting for Companion to start…")
+		if bun_missing then
+			schedule_block_reconnect(
+				entry,
+				nil,
+				"errors.bun_missing",
+				nil,
+				"Bun runtime not found — install Bun (https://bun.sh) or set TERN_INTERCOM_BUN"
+			)
+		else
+			schedule_block_reconnect(entry, nil, "errors.waiting_start", nil, "Waiting for Companion to start…")
+		end
 		return
 	end
+	bun_missing = false
 	if info.version ~= EXPECTED_VERSION then
 		schedule_block_reconnect(
 			entry,
@@ -1032,7 +1044,8 @@ local function spawn_companion()
 		log_warn("failed to ensure plugin data dir", data_dir())
 	end
 
-	local argv = { resolve_bun(), entry }
+	local bun_bin = resolve_bun()
+	local argv = { bun_bin, entry }
 	spawn_generation += 1
 	local generation = spawn_generation
 	spawned = true
@@ -1055,6 +1068,20 @@ local function spawn_companion()
 			end
 			spawned = false
 			local uptime = tern.now() - spawned_at
+			if bun_bin == "bun" and uptime < 2000 and (result.status == 127 or result.status < 0) then
+				bun_missing = true
+				for _, link in pairs(mounted) do
+					if link.hub == nil then
+						set_note(
+							link,
+							"errors.bun_missing",
+							nil,
+							"Bun runtime not found — install Bun (https://bun.sh) or set TERN_INTERCOM_BUN"
+						)
+						render_block(link)
+					end
+				end
+			end
 			retry_delay = if uptime < 10000 then math.min(retry_delay * 2, 120000) else 5000
 			retry_at = tern.now() + retry_delay
 			log_warn(
@@ -1070,6 +1097,9 @@ local function spawn_companion()
 	if not ok then
 		if generation == spawn_generation then
 			spawned = false
+			if bun_bin == "bun" then
+				bun_missing = true
+			end
 			retry_at = tern.now() + retry_delay
 		end
 		log_warn("failed to start companion", tostring(err))

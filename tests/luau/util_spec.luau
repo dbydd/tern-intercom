@@ -82,6 +82,17 @@ test("bun_candidates prioritizes env override, HOME, and plugin_dir fallback", f
 		return nil
 	end, "/Users/alice/progs/tern-intercom")
 	assert_eq(derived[1], "/Users/alice/.bun/bin/bun", "derived home fallback")
+
+	local with_bun_install = util.bun_candidates(function(k: string): string?
+		if k == "BUN_INSTALL" then
+			return "/opt/custom-bun"
+		elseif k == "HOME" then
+			return "/home/bob"
+		end
+		return nil
+	end)
+	assert_eq(with_bun_install[1], "/opt/custom-bun/bin/bun", "BUN_INSTALL prioritized")
+	assert_eq(with_bun_install[2], "/home/bob/.bun/bin/bun", "HOME/.bun/bin/bun follows BUN_INSTALL")
 end)
 
 test("resolve_agent_command matches PROTOCOL.md §6 preset table", function()

@@ -8,8 +8,10 @@ import {
 	resolveOmpAgentDir,
 	resolveOmpExtensionsDir,
 	resolveOmpMcpPath,
+	resolveTernConfigDir,
 	resolveTernPluginsDir,
 	resolveTernSettingsPath,
+	resolveTernStateDir,
 } from "./paths.ts";
 
 export const LAUNCHER_MARKER = "# Managed by tern-intercom setup";
@@ -99,7 +101,7 @@ export function renderLauncherScript(entryPath: string, bunPath: string): string
 		LAUNCHER_MARKER,
 		'BUN_BIN="${TERN_INTERCOM_BUN:-}"',
 		'if [ -z "$BUN_BIN" ] || [ ! -x "$BUN_BIN" ]; then',
-		`  for candidate in ${shellQuote(bunPath)} "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun" "/usr/local/bin/bun"; do`,
+		`  for candidate in ${shellQuote(bunPath)} "\${BUN_INSTALL:+\$BUN_INSTALL/bin/bun}" "$HOME/.bun/bin/bun" "$HOME/.local/bin/bun" "$HOME/.mise/shims/bun" "$HOME/.asdf/shims/bun" "/opt/homebrew/bin/bun" "/usr/local/bin/bun" "/home/linuxbrew/.linuxbrew/bin/bun" "/usr/bin/bun"; do`,
 		'    if [ -n "$candidate" ] && [ -x "$candidate" ]; then',
 		'      BUN_BIN="$candidate"',
 		"      break",
@@ -110,7 +112,7 @@ export function renderLauncherScript(entryPath: string, bunPath: string): string
 		'  BUN_BIN="$(command -v bun 2>/dev/null || true)"',
 		"fi",
 		'if [ -z "$BUN_BIN" ]; then',
-		'  echo "tern-intercom: bun not found in PATH or standard locations" >&2',
+		'  echo "tern-intercom: bun not found in PATH or standard locations (install from https://bun.sh or set TERN_INTERCOM_BUN)" >&2',
 		"  exit 127",
 		"fi",
 		`exec "$BUN_BIN" ${shellQuote(entryPath)} "$@"`,
@@ -143,33 +145,133 @@ function readJsonObject(path: string): { exists: boolean; data: Record<string, u
 	return { exists: true, data: parsed as Record<string, unknown> };
 }
 
-function commandExistsOnDisk(command: unknown): boolean {
+function whichInPath(name: string, pathEnv: string | undefined, plat: string): string | null {
+	if (!pathEnv) return null;
+	const sep = plat === "win32" ? ";" : ":";
+	const exts = plat === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+	for (const part of pathEnv.split(sep)) {
+		const dir = part.trim();
+		if (!dir) continue;
+		for (const ext of exts) {
+			const candidate = join(dir, name + ext);
+			if (existsSync(candidate)) return candidate;
+		}
+	}
+	return null;
+}
+
+function commandExistsOnDisk(command: unknown, env: Record<string, string | undefined>, plat: string): boolean {
 	if (typeof command !== "string" || !command.trim()) return false;
 	const trimmed = command.trim();
 	if (trimmed.includes("/") || trimmed.includes("\\")) {
 		return existsSync(trimmed);
 	}
+	if (env.PATH !== undefined) {
+		return whichInPath(trimmed, env.PATH, plat) !== null;
+	}
 	return Bun.which(trimmed) !== null;
+}
+
+function mcpScriptTargetMissing(entry: Record<string, unknown>): string | null {
+	if (!Array.isArray(entry.args) || entry.args.length === 0) return null;
+	const first = entry.args[0];
+	if (typeof first !== "string" || !first.trim()) return null;
+	const trimmed = first.trim();
+	if ((trimmed.includes("/") || trimmed.includes("\\")) && /\.(?:[cm]?[jt]s)$/i.test(trimmed)) {
+		return existsSync(trimmed) ? null : trimmed;
+	}
+	return null;
+}
+
+function isManagedMcpEntry(entry: Record<string, unknown>): boolean {
+	const cmd = typeof entry.command === "string" ? entry.command.trim() : "";
+	if (!cmd) return false;
+	if ((cmd.includes("/") || cmd.includes("\\")) && existsSync(cmd)) {
+		try {
+			const text = readFileSync(cmd, "utf8");
+			if (text.includes(LAUNCHER_MARKER)) return true;
+		} catch {
+			// Ignore non-text or unreadable binaries.
+		}
+	}
+	if (
+		(cmd === "bun" || /[/\\]bun(?:\.exe)?$/i.test(cmd)) &&
+		Array.isArray(entry.args) &&
+		entry.args.length === 2 &&
+		typeof entry.args[0] === "string" &&
+		/[/\\]bin[/\\]tern-intercom\.ts$/i.test(entry.args[0]) &&
+		entry.args[1] === "mcp"
+	) {
+		return true;
+	}
+	return false;
 }
 
 function sameStringArray(a: unknown, b: string[]): boolean {
 	return Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
-function detectBunPath(env: Record<string, string | undefined>, home: string, explicit?: string): string {
+function detectBunPath(
+	env: Record<string, string | undefined>,
+	plat: string,
+	home: string,
+	explicit?: string,
+): string {
 	if (explicit?.trim()) return explicit.trim();
+	const bunInstall = env.BUN_INSTALL?.trim();
 	const candidates = [
 		env.TERN_INTERCOM_BUN?.trim(),
-		Bun.which("bun") ?? undefined,
+		bunInstall ? join(bunInstall, "bin", "bun") : undefined,
+		whichInPath("bun", env.PATH, plat) ?? undefined,
 		join(home, ".bun", "bin", "bun"),
+		join(home, ".local", "bin", "bun"),
+		join(home, ".mise", "shims", "bun"),
+		join(home, ".asdf", "shims", "bun"),
 		"/opt/homebrew/bin/bun",
 		"/usr/local/bin/bun",
+		"/home/linuxbrew/.linuxbrew/bin/bun",
+		"/usr/bin/bun",
 		process.execPath,
 	];
 	for (const candidate of candidates) {
 		if (candidate && existsSync(candidate)) return candidate;
 	}
 	return "bun";
+}
+
+function detectTernPath(env: Record<string, string | undefined>, plat: string, home: string): string | null {
+	const fromPath = whichInPath("tern", env.PATH, plat);
+	if (fromPath) return fromPath;
+	const candidates = [
+		...(plat === "darwin"
+			? [
+					"/Applications/Tern.app/Contents/MacOS/tern",
+					join(home, "Applications", "Tern.app", "Contents", "MacOS", "tern"),
+				]
+			: []),
+		"/opt/homebrew/bin/tern",
+		"/usr/local/bin/tern",
+		join(home, ".local", "bin", "tern"),
+		"/usr/bin/tern",
+	];
+	for (const candidate of candidates) {
+		if (existsSync(candidate)) return candidate;
+	}
+	return null;
+}
+
+function detectOmpInstalled(
+	env: Record<string, string | undefined>,
+	plat: string,
+	home: string,
+	ompAgentDir: string,
+): boolean {
+	if (existsSync(ompAgentDir)) return true;
+	const binName = plat === "win32" ? "omp.exe" : "omp";
+	if (existsSync(join(resolveTernStateDir(env, plat, home), "omp", "bin", binName))) return true;
+	if (existsSync(join(resolveTernConfigDir(env, plat, home), "omp", "bin", binName))) return true;
+	if (whichInPath("omp", env.PATH, plat) !== null) return true;
+	return false;
 }
 
 function resolveInstalledEntry(pluginDir: string, pluginsDir: string, pluginStep: SetupStepResult): string {
@@ -204,8 +306,9 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 	const dataDir = resolveDataDir(env, plat, home);
 	const binDir = resolve(opts.binDir?.trim() || join(home, ".local", "bin"));
 	const launcherPath = join(binDir, PLUGIN_ID);
-	const bunPath = detectBunPath(env, home, opts.bunPath);
-	const ternPath = opts.ternPath !== undefined ? opts.ternPath : Bun.which("tern");
+	const bunPath = detectBunPath(env, plat, home, opts.bunPath);
+	const ternPath = opts.ternPath !== undefined ? opts.ternPath : detectTernPath(env, plat, home);
+	const ompDetected = detectOmpInstalled(env, plat, home, ompAgentDir);
 	const runCmd = opts.runCmd ?? defaultRunCmd;
 	const probeHealth = opts.probeHealth ?? defaultProbeHealth;
 	const dryRun = opts.dryRun === true;
@@ -222,7 +325,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 	if (mode === "check") {
 		steps.push({
 			step: "bun",
-			status: commandExistsOnDisk(bunPath) ? "ok" : "missing",
+			status: commandExistsOnDisk(bunPath, env, plat) ? "ok" : "missing",
 			path: bunPath,
 		});
 
@@ -283,12 +386,19 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 				steps.push({ step: "tern_mcp", status: "missing", path: settingsPath, detail: "no tern-intercom entry in agents.mcp" });
 			} else if (found.enabled === false) {
 				steps.push({ step: "tern_mcp", status: "warn", path: settingsPath, detail: "configured but disabled (enabled: false)" });
-			} else if (!commandExistsOnDisk(found.command)) {
+			} else if (!commandExistsOnDisk(found.command, env, plat)) {
 				steps.push({
 					step: "tern_mcp",
 					status: "error",
 					path: settingsPath,
 					detail: `command not found: ${String(found.command ?? "")}`,
+				});
+			} else if (mcpScriptTargetMissing(found)) {
+				steps.push({
+					step: "tern_mcp",
+					status: "error",
+					path: settingsPath,
+					detail: `entry script not found: ${mcpScriptTargetMissing(found)}`,
 				});
 			} else {
 				steps.push({ step: "tern_mcp", status: "ok", path: settingsPath, detail: String(found.command) });
@@ -302,7 +412,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 			});
 		}
 
-		if (!existsSync(ompAgentDir)) {
+		if (!ompDetected) {
 			steps.push({ step: "omp_mcp", status: "skipped", path: ompMcpPath, detail: "omp not detected" });
 			steps.push({ step: "omp_extension", status: "skipped", path: ompExtensionPath, detail: "omp not detected" });
 		} else {
@@ -315,12 +425,19 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 				const found = servers[PLUGIN_ID];
 				if (!found) {
 					steps.push({ step: "omp_mcp", status: "missing", path: ompMcpPath, detail: "no tern-intercom entry in mcpServers" });
-				} else if (!commandExistsOnDisk(found.command)) {
+				} else if (!commandExistsOnDisk(found.command, env, plat)) {
 					steps.push({
 						step: "omp_mcp",
 						status: "error",
 						path: ompMcpPath,
 						detail: `command not found: ${String(found.command ?? "")}`,
+					});
+				} else if (mcpScriptTargetMissing(found)) {
+					steps.push({
+						step: "omp_mcp",
+						status: "error",
+						path: ompMcpPath,
+						detail: `entry script not found: ${mcpScriptTargetMissing(found)}`,
 					});
 				} else {
 					steps.push({ step: "omp_mcp", status: "ok", path: ompMcpPath, detail: String(found.command) });
@@ -687,7 +804,12 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 						path: settingsPath,
 						detail: "disabled by user (pass --force to overwrite)",
 					});
-				} else if (!force && commandExistsOnDisk(existing.command)) {
+				} else if (
+					!force &&
+					commandExistsOnDisk(existing.command, env, plat) &&
+					!mcpScriptTargetMissing(existing) &&
+					!isManagedMcpEntry(existing)
+				) {
 					steps.push({
 						step: "tern_mcp",
 						status: "unchanged",
@@ -721,7 +843,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 	// 4. omp ~/.omp/agent/mcp.json -> mcpServers["tern-intercom"]
 	// 5. omp direct-push extension (~/.omp/agent/extensions/tern-intercom)
 	const ompMode = opts.omp ?? "auto";
-	if (ompMode === "disable" || (ompMode === "auto" && !existsSync(ompAgentDir))) {
+	if (ompMode === "disable" || (ompMode === "auto" && !ompDetected)) {
 		const skipDetail = ompMode === "disable" ? "disabled by flag" : "omp not detected (pass --omp to create)";
 		steps.push({ step: "omp_mcp", status: "skipped", path: ompMcpPath, detail: skipDetail });
 		steps.push({ step: "omp_extension", status: "skipped", path: ompExtensionPath, detail: skipDetail });
@@ -744,7 +866,12 @@ export async function runSetup(opts: SetupOptions): Promise<SetupReport> {
 				steps.push({ step: "omp_mcp", status: "configured", path: ompMcpPath, detail: mcpCommand });
 			} else if (existing.command === desiredEntry.command && sameStringArray(existing.args, desiredEntry.args)) {
 				steps.push({ step: "omp_mcp", status: "unchanged", path: ompMcpPath, detail: mcpCommand });
-			} else if (!force && commandExistsOnDisk(existing.command)) {
+			} else if (
+				!force &&
+				commandExistsOnDisk(existing.command, env, plat) &&
+				!mcpScriptTargetMissing(existing) &&
+				!isManagedMcpEntry(existing)
+			) {
 				steps.push({
 					step: "omp_mcp",
 					status: "unchanged",

@@ -153,12 +153,15 @@ async function main(): Promise<void> {
 
 	if (cmd === "config-snippets") {
 		const entry = resolve(import.meta.dir, "tern-intercom.ts");
-		const bunBin = Bun.which("bun") ?? "/opt/homebrew/bin/bun";
+		const extDir = resolve(import.meta.dir, "..", "omp-extension");
+		const bunBin = Bun.which("bun") ?? process.execPath;
 		console.log("=== Tern settings.json -> agents.mcp entry ===");
 		console.log(
 			JSON.stringify(
 				{
 					name: "tern-intercom",
+					enabled: true,
+					transport: "stdio",
 					command: bunBin,
 					args: [entry, "mcp"],
 				},
@@ -177,6 +180,8 @@ async function main(): Promise<void> {
 				2,
 			),
 		);
+		console.log("\n=== Optional omp direct-push extension ===");
+		console.log(`mkdir -p ~/.omp/agent/extensions && ln -sfn '${extDir}' ~/.omp/agent/extensions/tern-intercom`);
 		return;
 	}
 
